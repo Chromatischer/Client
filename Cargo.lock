@@ -4270,6 +4270,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pomme-shader"
+version = "0.1.0"
+
+[[package]]
 name = "pomme-singleplayer"
 version = "0.1.0"
 dependencies = [
