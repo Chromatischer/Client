@@ -1,0 +1,6 @@
+error[E0408]: the outputs of `surface` do not match the color targets of pass `world`
+  --> pomme-shader.toml:20:11
+   |
+20 | surface = "surface"
+   |           ^^^^^^^^^
+note: `@location(1)` is missing; target `normal` (rgba16float) takes vec4<f32>

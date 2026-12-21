@@ -266,6 +266,9 @@ pub struct Library<'a> {
     /// Every resource the manifest declares, for E0402.
     /// `pack::pass` item names with the name the manifest gives each.
     pub resources: &'a BTreeMap<String, String>,
+    /// Whether the shader is a geometry pass's, which changes the catalog
+    /// modules it may import ([`catalog::available`]).
+    pub geometry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -481,6 +484,18 @@ impl<'a> Composer<'a> {
             if let Some(generated) = self.lib.generated.get(module) {
                 Text::Generated(generated.clone())
             } else if let Some(catalog) = catalog::module(module) {
+                if !catalog::available(module, self.lib.geometry) {
+                    let (kind, other) = if self.lib.geometry {
+                        ("geometry", "full-screen and compute")
+                    } else {
+                        ("full-screen and compute", "geometry")
+                    };
+                    return Err(Diagnostic::new(
+                        "E0303",
+                        format!("`{module}` is for {other} passes, not {kind} passes"),
+                    )
+                    .at(at));
+                }
                 Text::Generated(catalog.to_owned())
             } else if let Some(path) = module
                 .strip_prefix("pack::")

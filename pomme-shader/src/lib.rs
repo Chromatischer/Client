@@ -7,6 +7,7 @@
 //! checked in plain tests.
 
 pub mod catalog;
+pub mod classes;
 pub mod diagnostic;
 pub mod graph;
 pub mod ir;

@@ -7,7 +7,9 @@
 //! [`Lifetime`] says whether its contents outlive the frame. A pass is
 //! engine work run by name, which the engine records and the graph only
 //! knows the accesses of, or a shader pass, a copy, that the executor
-//! records itself from the graph's [`ShaderModule`]s.
+//! records itself from the graph's [`ShaderModule`]s. A geometry pass draws
+//! the engine's geometry with the graph's shaders: the executor binds each
+//! class's pipeline and the engine draws the class.
 
 /// Index into [`FrameGraph::resources`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,7 +22,7 @@ pub struct FrameGraph {
     pub label: String,
     pub resources: Vec<Resource>,
     pub passes: Vec<Pass>,
-    /// What full-screen and compute passes run.
+    /// What full-screen, compute and geometry passes run.
     pub shaders: Vec<ShaderModule>,
 }
 
@@ -335,6 +337,17 @@ pub enum PassKind {
     },
     /// A filtered blit of one color mip into another, scaled to fit.
     Copy { from: Access, to: Access },
+    /// The engine's geometry of each class in `draws`, in order, through
+    /// the class's stages, into the color targets over the depth target.
+    Geometry { draws: Vec<GeometryDraw> },
+}
+
+/// One class a geometry pass draws, and the stages it draws with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryDraw {
+    pub class: crate::classes::Class,
+    pub vertex: ShaderId,
+    pub fragment: ShaderId,
 }
 
 /// Index into [`FrameGraph::shaders`].
@@ -375,7 +388,9 @@ pub struct ShaderModule {
 }
 
 /// One `@group(g) @binding(b)` of a shader. Group 0 holds the engine's
-/// values ([`EngineBinding`]), group 1 the pass's resources.
+/// values ([`EngineBinding`]), group 1 the pass's resources, and groups 2
+/// and 3 of a geometry class what the engine binds per draw
+/// ([`DrawBinding`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binding {
     pub group: u32,
@@ -390,6 +405,20 @@ pub enum BindingSource {
     Sampled(Access),
     /// One of a compute pass's writes.
     Storage(Access),
+    /// What the engine binds with the geometry it draws.
+    Draw(DrawBinding),
+}
+
+/// What a geometry class's groups 2 and 3 bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawBinding {
+    /// Group 2: terrain's quad records.
+    Records,
+    /// Group 3: the draw's texture and its sampler.
+    Texture,
+    Sampler,
+    /// Group 3: the block atlas's sprite rectangles, for terrain.
+    Sprites,
 }
 
 /// What group 0 binds, at its index.
@@ -401,16 +430,19 @@ pub enum EngineBinding {
     NearestClamp,
     LinearRepeat,
     NearestRepeat,
+    /// `pomme::view::view`.
+    View,
 }
 
 impl EngineBinding {
     /// Every engine binding, at its binding number.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Frame,
         Self::LinearClamp,
         Self::NearestClamp,
         Self::LinearRepeat,
         Self::NearestRepeat,
+        Self::View,
     ];
 }
 

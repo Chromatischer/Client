@@ -1,0 +1,5 @@
+error[E0407]: `surface` must take one `Surface`: `fn surface(s: Surface) -> Out`
+  --> pomme-shader.toml:16:11
+   |
+16 | surface = "surface"
+   |           ^^^^^^^^^

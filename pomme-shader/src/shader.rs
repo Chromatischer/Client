@@ -241,12 +241,12 @@ pub fn entry_index(module: &naga::Module, name: &str, stage: Stage) -> Option<us
 }
 
 /// SPIR-V for entry point `entry`, renamed `main`, with the bindings it
-/// uses: group 0 the engine's, group 1 `pass_bindings`.
+/// uses: group 0 the engine's, the others from `bindings`.
 pub fn emit(
     composed: &Composed,
     validated: &Validated,
     entry: usize,
-    pass_bindings: &[Binding],
+    bindings_of: &[Binding],
     label: String,
     at: Option<Span>,
 ) -> Result<ShaderModule, Diagnostic> {
@@ -268,11 +268,10 @@ pub fn emit(
             0 => EngineBinding::ALL
                 .get(resource.binding as usize)
                 .map(|b| BindingSource::Engine(*b)),
-            1 => pass_bindings
+            group => bindings_of
                 .iter()
-                .find(|b| b.binding == resource.binding)
+                .find(|b| b.group == group && b.binding == resource.binding)
                 .map(|b| b.source.clone()),
-            _ => None,
         };
         let Some(source) = source else {
             return Err(Diagnostic::new(

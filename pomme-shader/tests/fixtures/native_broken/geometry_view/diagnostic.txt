@@ -1,0 +1,5 @@
+error[E0106]: `view` must be `camera`; `shadow` is part of the native format, but this engine draws only the camera's view yet
+  --> pomme-shader.toml:20:8
+   |
+20 | view = "shadow"
+   |        ^^^^^^^^
