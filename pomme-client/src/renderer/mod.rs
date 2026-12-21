@@ -1820,19 +1820,31 @@ impl Renderer {
     }
 
     /// The selected shader pack's `block.properties`, while the block ids
-    /// its terrain programs read haven't been built from them.
-    pub fn pack_block_ids_wanted(&self) -> Option<Arc<crate::shaderpack::block_ids::BlockIds>> {
+    /// its terrain programs read haven't been built from them for `table`'s
+    /// states and `tags`, the world's.
+    pub(crate) fn pack_block_ids_wanted(
+        &self,
+        table: crate::world::block::BlockStateTable,
+        tags: &Arc<crate::world::block::BlockTags>,
+    ) -> Option<Arc<crate::shaderpack::block_ids::BlockIds>> {
         let (pack, _) = self.shader_pack.as_ref()?;
         let built = self
             .pack_block_ids
             .as_ref()
-            .is_some_and(|ids| Arc::ptr_eq(&ids.source, &pack.block_ids));
+            .is_some_and(|ids| ids.built_from(&pack.block_ids, table, tags));
         (!built).then(|| Arc::clone(&pack.block_ids))
     }
 
     /// Sets the block ids the shader pack's terrain programs read, built
-    /// from its [`Self::pack_block_ids_wanted`].
+    /// from its [`Self::pack_block_ids_wanted`]. A pack already built over
+    /// other ids is dropped, to be built over these on its next frame.
     pub fn set_pack_block_ids(&mut self, ids: Arc<crate::shaderpack::block_ids::PackBlockIds>) {
+        if let Some((_, built)) = &mut self.shader_pack
+            && let Some(mut pack) = built.take()
+        {
+            self.ctx.device.wait_idle();
+            pack.destroy(&self.ctx.device);
+        }
         self.pack_block_ids = Some(ids);
     }
 
@@ -3041,6 +3053,8 @@ impl Drop for Renderer {
         if let Some((_, Some(mut pack))) = self.shader_pack.take() {
             pack.destroy(&self.ctx.device);
         }
+        // Its record groups have the chunk store's layout.
+        self.moving_block_buffers.destroy(&self.ctx.device);
         self.chunk_buffers.destroy(&self.ctx.device);
         self.chunk_pipeline.destroy(&self.ctx.device);
         self.destroy_distant();
@@ -3058,7 +3072,6 @@ impl Drop for Renderer {
         self.book_preview.destroy(&self.ctx.device);
         self.entity_renderer.destroy(&self.ctx.device);
         self.entity_shadow_pipeline.destroy(&self.ctx.device);
-        self.moving_block_buffers.destroy(&self.ctx.device);
         self.block_entity_pipeline.destroy(&self.ctx.device);
         self.chunk_border_pipeline.destroy(&self.ctx.device);
         self.item_entity_pipeline.destroy(&self.ctx.device);

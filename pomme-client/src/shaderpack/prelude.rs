@@ -55,7 +55,8 @@ layout(std140, set = 0, binding = 1) uniform PommeFrame {
     // x: fog start, y: fog end, in blocks; zw unused.
     vec4 pomme_fog;
     vec4 pomme_fog_color;
-    // x: a block quad's face shade with directional shading off.
+    // x: a block quad's face shade with directional shading off; y: the
+    // states `pomme_block_ids` holds.
     vec4 pomme_terrain;
 };
 ";
@@ -337,7 +338,9 @@ const TERRAIN_SETUP: &str = "
     vec4 pomme_tint_shade = pomme_unorm8x4(pomme_quads[pomme_quad * 3u + 1u]);
     float pomme_ao = pomme_unorm8x4(pomme_quads[pomme_quad * 3u + 2u])[uint(gl_VertexIndex) & 3u];
     // Iris's unpacking: the block id, then whether the quad is a fluid's.
-    uint pomme_entity = pomme_block_ids[pomme_block & 0x7FFFFFFFu] | uint(pomme_fluid);
+    uint pomme_state = pomme_block & 0x7FFFFFFFu;
+    uint pomme_entity = (pomme_state < uint(pomme_terrain.y) ? pomme_block_ids[pomme_state] : 0u)
+        | uint(pomme_fluid);
     pomme_mc_Entity = vec4(float(int(pomme_entity >> 1u) - 1), float(pomme_entity & 1u), 0.0, 1.0);
 ";
 

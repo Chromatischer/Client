@@ -289,7 +289,8 @@ struct FrameUniform {
     atlas_size: [f32; 4],
     fog: [f32; 4],
     fog_color: [f32; 4],
-    /// x: the face shade of a block's quads with directional shading off.
+    /// x: the face shade of a block's quads with directional shading off;
+    /// y: the states `block_ids` has an id for.
     terrain: [f32; 4],
 }
 
@@ -405,6 +406,7 @@ pub struct PackRenderer {
     terrain_group: rhi::backend::BindGroup,
     /// The `mc_Entity` of each block state, as [`PackBlockIds`] packs it.
     block_ids: rhi::backend::Buffer,
+    block_id_count: usize,
     albedo_layout: rhi::backend::BindGroupLayout,
     /// The atlas as a set-3 albedo group.
     atlas_group: rhi::backend::BindGroup,
@@ -602,6 +604,7 @@ impl PackRenderer {
             ],
         );
         let states = block_ids.states();
+        let block_id_count = states.len();
         let block_ids = rhi::backend::Buffer::with_data(
             device,
             "pack_block_ids",
@@ -657,6 +660,7 @@ impl PackRenderer {
             terrain_layout,
             terrain_group,
             block_ids,
+            block_id_count,
             albedo_layout,
             atlas_group,
             geometry: BTreeMap::new(),
@@ -1063,7 +1067,7 @@ impl PackRenderer {
             atlas_size: [data.atlas_size as f32, data.atlas_size as f32, 0.0, 0.0],
             fog: [data.fog[0], data.fog[1], 0.0, 0.0],
             fog_color: data.fog_color.extend(1.0).to_array(),
-            terrain: [flat_shade, 0.0, 0.0, 0.0],
+            terrain: [flat_shade, self.block_id_count as f32, 0.0, 0.0],
         };
         self.frame_buffers[frame].write(bytemuck::bytes_of(&frame_uniform(
             data.view,

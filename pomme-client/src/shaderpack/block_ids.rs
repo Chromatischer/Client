@@ -222,17 +222,38 @@ impl BlockIds {
 pub struct PackBlockIds {
     /// The entries these came from, to tell when a pack changes.
     pub source: Arc<BlockIds>,
+    /// The state table and block tags they were resolved against, which a
+    /// server with another protocol, or new tags, replaces.
+    table_slot: usize,
+    tags: Arc<BlockTags>,
     states: Vec<u32>,
 }
 
 impl PackBlockIds {
-    pub fn new(source: Arc<BlockIds>, table: BlockStateTable, tags: &BlockTags) -> Self {
+    pub fn new(source: Arc<BlockIds>, table: BlockStateTable, tags: &Arc<BlockTags>) -> Self {
         let states = source
             .state_ids(table, tags)
             .into_iter()
             .map(|id| ((id + 1) as u32) << 1)
             .collect();
-        Self { source, states }
+        Self {
+            source,
+            table_slot: table.table_slot(),
+            tags: Arc::clone(tags),
+            states,
+        }
+    }
+
+    /// Whether these are `source`'s ids for `table`'s states with `tags`.
+    pub fn built_from(
+        &self,
+        source: &Arc<BlockIds>,
+        table: BlockStateTable,
+        tags: &Arc<BlockTags>,
+    ) -> bool {
+        Arc::ptr_eq(&self.source, source)
+            && self.table_slot == table.table_slot()
+            && Arc::ptr_eq(&self.tags, tags)
     }
 
     /// Each state's packed id, by raw state id.
@@ -288,6 +309,21 @@ mod tests {
         assert_eq!(id("grass_block", &[("snowy", "true")]), 20);
         assert_eq!(id("stone", &[]), 20);
         assert_eq!(id("dirt", &[]), -1);
+    }
+
+    #[test]
+    fn ids_rebuild_for_another_pack_table_or_tags() {
+        let source = Arc::new(BlockIds::legacy());
+        let table = BlockStateTable::native();
+        let tags = Arc::new(BlockTags::default());
+        let ids = PackBlockIds::new(Arc::clone(&source), table, &tags);
+        assert!(ids.built_from(&source, table, &tags));
+        assert_eq!(ids.states().len(), table.state_count());
+        assert!(!ids.built_from(&Arc::new(BlockIds::legacy()), table, &tags));
+        assert!(!ids.built_from(&source, table, &Arc::new(BlockTags::default())));
+        let other = BlockStateTable::for_protocol(776);
+        assert_ne!(other.table_slot(), table.table_slot());
+        assert!(!ids.built_from(&source, other, &tags));
     }
 
     #[test]

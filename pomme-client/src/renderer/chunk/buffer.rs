@@ -1639,11 +1639,6 @@ impl ChunkBufferStore {
             return;
         }
         self.record_pending(encoder, self.frame_seq + MAX_FRAMES_IN_FLIGHT as u64);
-        // A shader pack's vertex shaders read the records as storage.
-        encoder.transition_buffers_many(&[
-            (rhi::BufferUse::CopyDst, rhi::BufferUse::DrawInput),
-            (rhi::BufferUse::CopyDst, rhi::BufferUse::ShaderRead),
-        ]);
     }
 
     fn has_pending(&self) -> bool {
@@ -1661,8 +1656,18 @@ impl ChunkBufferStore {
 
     /// Records the pending staging copies, the staging buffers they read
     /// busy until `busy_until`, then compaction's moves, which may read what
-    /// the copies wrote, retiring the slices they moved out of.
+    /// the copies wrote, retiring the slices they moved out of. Draws after
+    /// it, in this submission or a later one, see what they wrote.
     fn record_pending(&mut self, encoder: &rhi::backend::CommandEncoder, busy_until: u64) {
+        self.record_copies_and_moves(encoder, busy_until);
+        // A shader pack's vertex shaders read the records as storage.
+        encoder.transition_buffers_many(&[
+            (rhi::BufferUse::CopyDst, rhi::BufferUse::DrawInput),
+            (rhi::BufferUse::CopyDst, rhi::BufferUse::ShaderRead),
+        ]);
+    }
+
+    fn record_copies_and_moves(&mut self, encoder: &rhi::backend::CommandEncoder, busy_until: u64) {
         record_grouped(encoder, &self.arenas, &mut self.pending_copies, |slot| {
             self.staging_used[slot] = (0, 0);
             self.staging_busy[slot] = busy_until;
@@ -3418,6 +3423,19 @@ mod tests {
     use std::collections::hash_map::Entry;
 
     use super::*;
+
+    #[test]
+    fn arenas_hold_whole_quads_and_a_record_each() {
+        let size = ArenaSize::new(4099);
+        assert_eq!((size.vertices, size.indices), (4096, 6144));
+        assert_eq!(record_bytes(4096), 1024 * RECORD_SIZE);
+        assert_eq!(
+            size.bytes(),
+            4096 * VERTEX_SIZE + 6144 * INDEX_SIZE + 1024 * RECORD_SIZE
+        );
+        // The quad at vertex 8 has the third record.
+        assert_eq!(record_bytes(8), 2 * RECORD_SIZE);
+    }
 
     #[test]
     fn a_batch_may_upload_for_a_quarter_of_the_gap_between_frames() {

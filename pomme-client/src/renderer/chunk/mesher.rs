@@ -1980,11 +1980,13 @@ fn mesh_chunk_snapshot(
                             }
                         }
                     }
-                    let fluid = snapshot
-                        .block_state_table
-                        .fluid_block(block_state_data.fluid());
-                    for vertex in &mut sink.vertices[first_vertex..model_start] {
-                        vertex.block = u32::from(fluid) | QUAD_FLUID;
+                    if first_vertex < model_start {
+                        let fluid = snapshot
+                            .block_state_table
+                            .fluid_block(block_state_data.fluid());
+                        for vertex in &mut sink.vertices[first_vertex..model_start] {
+                            vertex.block = u32::from(fluid) | QUAD_FLUID;
+                        }
                     }
                     for vertex in &mut sink.vertices[model_start..] {
                         vertex.block = u32::from(state);

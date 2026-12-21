@@ -6174,13 +6174,14 @@ pub fn update_game(
             shader_pack.unwrap_or_default().display()
         );
     }
-    // TODO: rebuild after a datapack reload replaces the block tags.
-    if let Some(block_ids) = gfx.renderer.pack_block_ids_wanted() {
+    let (table, tags) = (
+        game.block_registry.block_state_table(),
+        game.block_registry.tags(),
+    );
+    if let Some(block_ids) = gfx.renderer.pack_block_ids_wanted(table, tags) {
         gfx.renderer
             .set_pack_block_ids(Arc::new(crate::shaderpack::block_ids::PackBlockIds::new(
-                block_ids,
-                game.block_registry.block_state_table(),
-                game.block_registry.tags(),
+                block_ids, table, tags,
             )));
     }
     gfx.renderer.set_skin_parts(game.player.skin_parts);

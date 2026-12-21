@@ -5323,7 +5323,7 @@ fn create_outline_pipeline(
                 "entity outline",
                 shader::include_shader!("entity.vert"),
                 shader::include_shader!("entity_outline.frag"),
-                &INSTANCED_BUFFERS,
+                Source::Entity.vertex_buffers(),
             )
         },
     )
