@@ -212,6 +212,36 @@ impl Device {
         let _ = self.raw.wait_idle();
     }
 
+    /// Whether optimally tiled `format` textures support every use in
+    /// `usage`, copies as blits, and linear filtering if `filter`.
+    pub fn supports(&self, format: TextureFormat, usage: TextureUsages, filter: bool) -> bool {
+        let features = self
+            .physical_device
+            .get_format_properties(texture_format(format))
+            .optimal_tiling_features;
+        let attachment = match format {
+            TextureFormat::Depth32Float => vk::FormatFeatureFlags::DepthStencilAttachment,
+            _ => vk::FormatFeatureFlags::ColorAttachment,
+        };
+        let needed = [
+            (
+                TextureUsages::TEXTURE_BINDING,
+                vk::FormatFeatureFlags::SampledImage,
+            ),
+            (TextureUsages::RENDER_ATTACHMENT, attachment),
+            (
+                TextureUsages::STORAGE_BINDING,
+                vk::FormatFeatureFlags::StorageImage,
+            ),
+            (TextureUsages::COPY_SRC, vk::FormatFeatureFlags::BlitSrc),
+            (TextureUsages::COPY_DST, vk::FormatFeatureFlags::BlitDst),
+        ];
+        needed
+            .into_iter()
+            .all(|(use_, feature)| !usage.contains(use_) || features.contains(feature))
+            && (!filter || features.contains(vk::FormatFeatureFlags::SampledImageFilterLinear))
+    }
+
     /// Drops the framebuffers holding any of `textures`, made outside the RHI
     /// and about to be destroyed. [`Texture::destroy`] does this itself.
     pub fn forget_targets(&self, textures: &[TextureHandle]) {
@@ -1266,7 +1296,7 @@ impl TextureUse {
                     | vk::PipelineStageFlags::LateFragmentTests,
             ),
             Self::ColorAttachment => (
-                vk::AccessFlags::ColorAttachmentWrite,
+                vk::AccessFlags::ColorAttachmentRead | vk::AccessFlags::ColorAttachmentWrite,
                 vk::PipelineStageFlags::ColorAttachmentOutput,
             ),
             Self::Present => (

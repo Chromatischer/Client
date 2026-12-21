@@ -113,6 +113,12 @@ pub struct Plan {
     pub owned_final: Vec<(ResourceId, u32, Use)>,
 }
 
+/// Whether `usage` writes outside a render pass, so nothing but a barrier
+/// orders it after an earlier use the same.
+pub fn unordered_write(usage: Use) -> bool {
+    matches!(usage, Use::StorageWrite | Use::CopyDst)
+}
+
 /// The use the RHI knows `usage` as: a depth attachment that is only tested
 /// is in the attachment layout.
 fn attached(usage: Use) -> Use {
@@ -191,8 +197,14 @@ pub fn plan(
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
             return Err(format!("pass `{name}` draws without targets"));
         }
-        // Moving between equal uses needs no barrier: these are attachment
-        // writes, which render pass dependencies order, and reads.
+        if cp.color.len() > crate::renderer::rhi::MAX_COLOR_TARGETS {
+            return Err(format!(
+                "pass `{name}` has more color targets than a render pass can"
+            ));
+        }
+        // Moving between equal uses needs no barrier for reads, nor for
+        // attachment writes, which render pass dependencies order. Storage
+        // writes and copies run outside render passes and need one.
         let transitions: Vec<Transition> = cp
             .barriers
             .iter()
@@ -202,7 +214,7 @@ pub fn plan(
                     Use::Undefined => From::Entry,
                     from => From::Use(attached(from)),
                 };
-                (from != From::Use(to)).then_some(Transition {
+                (from != From::Use(to) || unordered_write(to)).then_some(Transition {
                     image: b.subresource.resource,
                     mip: b.subresource.mip,
                     from,
@@ -658,6 +670,51 @@ mod tests {
             ]
         );
         assert!(plan.engine_final.is_empty());
+    }
+
+    /// Two compute passes writing one texture, and two copies into one
+    /// mip, each wait on the one before: no render pass orders them. The
+    /// texture ends the frame in the write, which the next frame's first
+    /// write waits on too.
+    #[test]
+    fn repeated_storage_writes_and_copies_keep_their_barriers() {
+        let compute = |name: &str| Pass {
+            kind: PassKind::Compute {
+                shader: ShaderId(0),
+                dispatch: Dispatch::Groups([1, 1, 1]),
+            },
+            writes: vec![Access::base(ResourceId(0))],
+            ..Pass::engine(name)
+        };
+        let copy = |name: &str| Pass {
+            kind: PassKind::Copy {
+                from: Access::base(ResourceId(0)),
+                to: Access::base(ResourceId(1)),
+            },
+            ..Pass::engine(name)
+        };
+        let graph = FrameGraph {
+            resources: vec![owned("accumulate", 1), owned("copy", 1)],
+            passes: vec![
+                compute("first"),
+                compute("second"),
+                copy("one"),
+                copy("two"),
+            ],
+            ..FrameGraph::default()
+        };
+        let plan = planned(&graph);
+        let moved = |pass: usize, image: u32, usage: Use| {
+            plan.passes[pass].transitions.contains(&Transition {
+                image: ResourceId(image),
+                mip: None,
+                from: From::Use(usage),
+                to: usage,
+            })
+        };
+        assert!(moved(1, 0, Use::StorageWrite));
+        assert!(moved(3, 1, Use::CopyDst));
+        assert!(plan.owned_final.contains(&(ResourceId(1), 0, Use::CopyDst)));
     }
 
     #[test]

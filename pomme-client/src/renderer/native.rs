@@ -18,6 +18,8 @@ pub fn is_native(path: &Path) -> bool {
 
 pub struct NativePack {
     pub name: String,
+    /// The pack's own graph, before it joins the frame.
+    graph: pomme_shader::ir::FrameGraph,
     graphs: NativeGraphs,
     activated: Instant,
     last_frame: Instant,
@@ -35,6 +37,7 @@ impl NativePack {
         let now = Instant::now();
         Ok(Self {
             name: format!("{} {}", pack.name, pack.version),
+            graph: pack.graph,
             graphs,
             activated: now,
             last_frame: now,
@@ -62,6 +65,17 @@ impl NativePack {
         self.last_frame = now;
         self.frames = self.frames.wrapping_add(1);
         frame
+    }
+
+    /// Whether the pack's textures can be made at frame size `size`.
+    pub fn fits(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+        super::graph::gpu::fits(device, &self.graph, size, size)
+    }
+
+    /// The swapchain was made again, its depth with it, and `resized`: drop
+    /// what names the old views. The GPU is idle.
+    pub fn swapchain_recreated(&mut self, device: &backend::Device, resized: bool) {
+        self.graphs.forget_views(device, resized);
     }
 
     /// Frees the pack's GPU objects, which the GPU must be done with.

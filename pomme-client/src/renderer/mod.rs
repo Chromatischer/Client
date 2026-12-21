@@ -1239,6 +1239,7 @@ impl Renderer {
         self.ctx.device.wait_idle();
 
         let old_targets = self.swapchain.targets();
+        let old_extent = self.swapchain.extent;
         self.swapchain.rebuild(
             &self.ctx,
             &mut self.frames,
@@ -1319,6 +1320,11 @@ impl Renderer {
             .resize(&self.ctx.device, self.swapchain.extent);
         self.post_effects
             .resize(&self.ctx.device, self.swapchain.extent);
+        // Its bind groups name the old depth's view, and its textures the
+        // old size.
+        if let Some(pack) = &mut self.native_pack {
+            pack.swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
+        }
         if let Some((_, slot)) = &mut self.shader_pack
             && let Some(pack) = slot
         {
@@ -2994,8 +3000,15 @@ impl Renderer {
             return (shape, None);
         };
         shape.pack = self.pack_draws(mode);
-        shape.native =
-            self.native_pack.is_some() && !shape.pack && self.camera.top_down().is_none();
+        // A window too small for the pack's textures draws vanilla until it
+        // grows again.
+        let extent = self.swapchain.extent;
+        shape.native = !shape.pack
+            && self.camera.top_down().is_none()
+            && self
+                .native_pack
+                .as_ref()
+                .is_some_and(|p| p.fits(&self.ctx.device, [extent.width, extent.height]));
         let eye = self.camera_render_position();
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;

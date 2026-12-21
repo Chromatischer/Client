@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 
 use pomme_shader::ir::{
-    Access, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph, Lifetime, Load, Pass,
-    PassKind, Resource, ResourceId, ResourceKind, ShaderId, TextureDesc,
+    Access, Binding, BindingSource, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph,
+    Lifetime, Load, Pass, PassKind, Resource, ResourceId, ResourceKind, ShaderId, ShaderModule,
+    TextureDesc,
 };
 
 use super::{EngineMode, Executor};
@@ -296,7 +297,27 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
             }),
         })
         .collect();
-    b.graph.shaders.extend(pack.shaders.iter().cloned());
+    // The shaders' bindings name the pack's resources too.
+    let shaders: Vec<ShaderModule> = pack
+        .shaders
+        .iter()
+        .map(|shader| ShaderModule {
+            bindings: shader
+                .bindings
+                .iter()
+                .map(|binding| Binding {
+                    source: match &binding.source {
+                        BindingSource::Sampled(a) => BindingSource::Sampled(access(*a)),
+                        BindingSource::Storage(a) => BindingSource::Storage(access(*a)),
+                        engine @ BindingSource::Engine(_) => engine.clone(),
+                    },
+                    ..binding.clone()
+                })
+                .collect(),
+            ..shader.clone()
+        })
+        .collect();
+    b.graph.shaders.extend(shaders);
     b.graph.passes.extend(passes);
     Ok(())
 }
@@ -453,6 +474,14 @@ impl NativeGraphs {
 
     pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
         self.built.get_mut(&shape)
+    }
+
+    /// Drops every executor's bind groups, and its textures if `textures`.
+    /// The GPU must be done with them.
+    pub fn forget_views(&mut self, device: &crate::renderer::rhi::backend::Device, textures: bool) {
+        for executor in self.built.values_mut() {
+            executor.forget_views(device, textures);
+        }
     }
 
     /// Frees every executor's GPU objects, which the GPU must be done with.
@@ -695,6 +724,19 @@ mod tests {
             to: Use::DepthAttachment,
         }));
         assert_eq!(names(&plan, true).last(), Some(&"hand"));
+        // The shaders' bindings name the joined graph's resources.
+        let present = graph
+            .passes
+            .iter()
+            .find(|p| p.name == "present")
+            .expect("present");
+        let PassKind::Fullscreen { fragment, .. } = present.kind else {
+            panic!("present is full-screen");
+        };
+        assert_eq!(
+            graph.shader(fragment).bindings[1].source,
+            BindingSource::Sampled(present.reads[0])
+        );
     }
 
     #[test]

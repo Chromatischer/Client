@@ -224,7 +224,17 @@ impl Gpu {
         engine.buffers[frame.in_flight].write(&values.to_bytes());
 
         self.passes.resize_with(graph.passes.len(), || None);
+        // Replacing a pipeline or group waits for the GPU once a frame.
+        let mut idle = false;
         for (index, pass) in graph.passes.iter().enumerate() {
+            if let Some(counts) = dispatch_counts(graph, index, frame)
+                && counts.iter().any(|c| *c > MAX_GROUPS)
+            {
+                return Err(format!(
+                    "pass `{}` dispatches {counts:?} workgroups; at most {MAX_GROUPS} per axis",
+                    pass.name
+                ));
+            }
             let shaders = match pass.kind {
                 PassKind::Fullscreen { vertex, fragment } => {
                     [Some(graph.shader(vertex)), Some(graph.shader(fragment))]
@@ -244,7 +254,9 @@ impl Gpu {
                 .as_ref()
                 .is_some_and(|p| p.formats != formats);
             if stale && let Some(old) = self.passes[index].take() {
-                device.wait_idle();
+                if !std::mem::replace(&mut idle, true) {
+                    device.wait_idle();
+                }
                 old.destroy(device);
             }
             if self.passes[index].is_none() {
@@ -273,7 +285,9 @@ impl Gpu {
             {
                 if let Some((_, old)) = shader_pass.group.take() {
                     // The previous frames may still sample through it.
-                    device.wait_idle();
+                    if !std::mem::replace(&mut idle, true) {
+                        device.wait_idle();
+                    }
                     old.destroy(device);
                 }
                 let bindings: Vec<(u32, backend::BindingResource)> =
@@ -315,39 +329,34 @@ impl Gpu {
         graph: &FrameGraph,
         frame: &ShaderFrame,
     ) -> Result<(), String> {
-        if self.owned.iter().any(Option::is_some) {
+        let groups = self.passes.iter().flatten().any(|p| p.group.is_some());
+        if groups || self.owned.iter().any(Option::is_some) {
             // Earlier frames may still use the old textures.
             device.wait_idle();
         }
-        for owned in self.owned.drain(..).flatten() {
-            owned.texture.destroy(device);
-        }
+        self.forget_views(device, true);
         for (index, resource) in graph.resources.iter().enumerate() {
             let ResourceKind::Texture(desc) = &resource.kind else {
                 self.owned.push(None);
                 continue;
             };
-            let size = desc.size.resolve(frame.screen, frame.output);
-            let mips = mip_count(desc.mips, size);
-            let chain = mip_count(Mips::Full, size);
-            if mips > chain {
+            let (size, mips) = sized(device, &resource.name, desc, frame.screen, frame.output)?;
+            let format = texture_format(desc.format);
+            let usage = usages(graph, ResourceId(index as u32));
+            // Copies are linear blits.
+            let filter = usage.contains(rhi::TextureUsages::COPY_SRC);
+            if !device.supports(format, usage, filter) {
                 return Err(format!(
-                    "texture `{}` has {mips} mips, but at {}×{} it can have {chain}",
-                    resource.name, size[0], size[1]
+                    "this GPU can't use `{}` ({}) as the pack does",
+                    resource.name,
+                    desc.format.name()
                 ));
             }
-            let format = texture_format(desc.format);
             let texture = backend::Texture::try_new(
                 device,
                 &rhi::TextureDesc {
                     mip_levels: mips,
-                    ..rhi::TextureDesc::new(
-                        &resource.name,
-                        size[0],
-                        size[1],
-                        format,
-                        usages(graph, ResourceId(index as u32)),
-                    )
+                    ..rhi::TextureDesc::new(&resource.name, size[0], size[1], format, usage)
                 },
             )?;
             self.owned.push(Some(Owned {
@@ -360,6 +369,24 @@ impl Gpu {
         self.made_for = Some((frame.screen, frame.output));
         self.fresh = true;
         Ok(())
+    }
+
+    /// Drops every bind group, and the textures too if `textures`, after
+    /// the swapchain or the frame size changed: a view made again can have
+    /// a destroyed one's handle, so groups are never kept across that. The
+    /// GPU must be done with them.
+    pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
+        for pass in self.passes.iter_mut().flatten() {
+            if let Some((_, group)) = pass.group.take() {
+                group.destroy(device);
+            }
+        }
+        if textures {
+            for owned in self.owned.drain(..).flatten() {
+                owned.texture.destroy(device);
+            }
+            self.made_for = None;
+        }
     }
 
     /// Draws full-screen pass `index` into the open render pass.
@@ -400,20 +427,8 @@ impl Gpu {
         let (Pipeline::Compute(pipeline), Some((_, group))) = (&pass.pipeline, &pass.group) else {
             return;
         };
-        let PassKind::Compute { shader, dispatch } = &graph.passes[index].kind else {
+        let Some(counts) = dispatch_counts(graph, index, frame) else {
             return;
-        };
-        let workgroup = graph.shader(*shader).workgroup_size;
-        let counts = match dispatch {
-            Dispatch::Groups(groups) => *groups,
-            Dispatch::Invocations(size) => {
-                let [w, h] = size.resolve(frame.screen, frame.output);
-                [
-                    w.div_ceil(workgroup[0].max(1)),
-                    h.div_ceil(workgroup[1].max(1)),
-                    1,
-                ]
-            }
         };
         let target = graph.passes[index]
             .writes
@@ -446,6 +461,72 @@ impl Gpu {
     }
 }
 
+/// The size and mips texture `name` has at render size `screen` and output
+/// size `output`, or why the device can't make it.
+fn sized(
+    device: &backend::Device,
+    name: &str,
+    desc: &pomme_shader::ir::TextureDesc,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> Result<([u32; 2], u32), String> {
+    let size = desc.size.resolve(screen, output);
+    let mips = mip_count(desc.mips, size);
+    let chain = mip_count(Mips::Full, size);
+    if mips > chain {
+        return Err(format!(
+            "texture `{name}` has {mips} mips, but at {}×{} it can have {chain}",
+            size[0], size[1]
+        ));
+    }
+    let most = device.max_texture_size_for(texture_format(desc.format));
+    if size.into_iter().any(|v| v > most) {
+        return Err(format!(
+            "texture `{name}` is {}×{} at this frame size; this GPU makes at most {most}×{most}",
+            size[0], size[1]
+        ));
+    }
+    Ok((size, mips))
+}
+
+/// Whether every texture `graph` owns can be made at render size `screen`
+/// and output size `output`: a tiny window can leave too few texels for a
+/// texture's mips.
+pub fn fits(
+    device: &backend::Device,
+    graph: &FrameGraph,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> bool {
+    graph.resources.iter().all(|r| match &r.kind {
+        ResourceKind::Texture(desc) => sized(device, &r.name, desc, screen, output).is_ok(),
+        ResourceKind::Engine { .. } => true,
+    })
+}
+
+/// Workgroups a compute pass dispatches, the most every Vulkan device runs
+/// per axis.
+const MAX_GROUPS: u32 = 65_535;
+
+/// How many workgroups compute pass `index` dispatches this frame.
+fn dispatch_counts(graph: &FrameGraph, index: usize, frame: &ShaderFrame) -> Option<[u32; 3]> {
+    let PassKind::Compute { shader, dispatch } = &graph.passes[index].kind else {
+        return None;
+    };
+    let workgroup = graph.shader(*shader).workgroup_size;
+    Some(match dispatch {
+        Dispatch::Groups(groups) => *groups,
+        Dispatch::Invocations(size) => {
+            let [w, h] = size.resolve(frame.screen, frame.output);
+            [
+                w.div_ceil(workgroup[0].max(1)),
+                h.div_ceil(workgroup[1].max(1)),
+                1,
+            ]
+        }
+    })
+}
+
 fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     [w, h, 1.0 / w, 1.0 / h]
@@ -461,8 +542,23 @@ impl EngineGroup {
                 _ => rhi::BindGroupLayoutEntry::sampler(all),
             })
             .collect();
-        let layout = backend::create_bind_group_layout(device, &entries);
-        let mut samplers = Vec::new();
+        // Filled as it is made, so a failure frees what was made.
+        let mut group = Self {
+            layout: backend::create_bind_group_layout(device, &entries),
+            buffers: Vec::new(),
+            groups: Vec::new(),
+            samplers: Vec::new(),
+        };
+        match group.fill(device) {
+            Ok(()) => Ok(group),
+            Err(e) => {
+                group.destroy(device);
+                Err(e)
+            }
+        }
+    }
+
+    fn fill(&mut self, device: &backend::Device) -> Result<(), String> {
         for binding in &EngineBinding::ALL[1..] {
             // Every mip a texture has: linear ones blend between them,
             // nearest ones take the nearest.
@@ -478,10 +574,9 @@ impl EngineGroup {
                     ..rhi::SamplerDesc::NEAREST_REPEAT
                 },
             };
-            samplers.push(backend::try_create_sampler(device, &desc)?);
+            self.samplers
+                .push(backend::try_create_sampler(device, &desc)?);
         }
-        let mut buffers = Vec::new();
-        let mut groups = Vec::new();
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
             let buffer = backend::Buffer::try_new(
                 device,
@@ -494,22 +589,18 @@ impl EngineGroup {
                 backend::BindingResource::uniform(&buffer, catalog::Frame::SIZE as u64),
             )
             .chain(
-                samplers
+                self.samplers
                     .iter()
                     .map(|s| backend::BindingResource::Sampler(*s)),
             )
             .enumerate()
             .map(|(i, r)| (i as u32, r))
             .collect();
-            groups.push(device.create_bind_group(layout, &bindings));
-            buffers.push(buffer);
+            self.groups
+                .push(device.create_bind_group(self.layout, &bindings));
+            self.buffers.push(buffer);
         }
-        Ok(Self {
-            layout,
-            buffers,
-            groups,
-            samplers,
-        })
+        Ok(())
     }
 
     fn destroy(self, device: &backend::Device) {
@@ -539,6 +630,14 @@ impl ShaderPass {
         let [vertex, Some(main)] = shaders else {
             return Err("it has no shader".to_owned());
         };
+        // The layout has the 16 bytes of `pomme::pass`, and no more.
+        if vertex
+            .into_iter()
+            .chain([main])
+            .any(|s| s.push_constants > 16)
+        {
+            return Err("its shader reads more push constants than `pomme::pass`".to_owned());
+        }
         let visibility = stages(main.stage);
         let entries: Vec<rhi::BindGroupLayoutEntry> = pass
             .reads

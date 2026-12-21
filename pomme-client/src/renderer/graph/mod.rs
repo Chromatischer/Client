@@ -132,6 +132,15 @@ impl Executor {
         })
     }
 
+    /// Drops the bind groups the executor made, and its textures if
+    /// `textures`, which the GPU must be done with: the views they name
+    /// changed.
+    pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.forget_views(device, textures);
+        }
+    }
+
     /// Frees what the executor made on the GPU, which must be done with it.
     pub fn destroy(&mut self, device: &backend::Device) {
         if let Some(gpu) = &mut self.gpu {
@@ -434,16 +443,18 @@ fn push_barriers(
 }
 
 /// Whether moving from `from` to `to` needs a barrier. None is needed
-/// between uses the RHI knows as one, nor into an attachment its render
-/// pass `cleared` when the pass's dependency covers what the image was in:
-/// it starts from `Undefined` and waits on earlier attachment writes, but
-/// not on shader reads, transfers or presentation.
+/// between uses the RHI knows as one, except storage writes and copies,
+/// which no render pass orders; nor into an attachment its render pass
+/// `cleared` when the pass's dependency covers what the image was in: it
+/// starts from `Undefined` and waits on earlier attachment writes, but not
+/// on shader reads, transfers or presentation.
 fn needs_barrier(from: Use, to: Use, cleared: bool) -> bool {
     let covered = matches!(
         from,
         Use::Undefined | Use::ColorAttachment | Use::DepthAttachment | Use::DepthTest
     );
-    texture_use(from) != texture_use(to) && !(cleared && covered)
+    let moves = texture_use(from) != texture_use(to) || plan::unordered_write(to);
+    moves && !(cleared && covered)
 }
 
 fn store(store: StoreOp) -> rhi::StoreOp {
@@ -526,12 +537,16 @@ mod tests {
             for to in ALL.into_iter().filter(|u| *u != Use::Undefined) {
                 assert_eq!(
                     needs_barrier(from, to, false),
-                    texture_use(from) != texture_use(to),
+                    texture_use(from) != texture_use(to) || plan::unordered_write(to),
                     "{from:?} -> {to:?}"
                 );
             }
         }
         assert!(!needs_barrier(Use::DepthTest, Use::DepthAttachment, false));
+        // Last frame's storage write or copy, and this frame's, on one
+        // texture: nothing else orders them.
+        assert!(needs_barrier(Use::StorageWrite, Use::StorageWrite, false));
+        assert!(needs_barrier(Use::CopyDst, Use::CopyDst, false));
         assert!(needs_barrier(Use::DepthAttachment, Use::DepthRead, false));
     }
 }
