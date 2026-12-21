@@ -623,7 +623,7 @@ impl<'a> Lowering<'a> {
     fn include_span(&self, error: &IncludeError) -> Option<Span> {
         let (file, missing) = match error {
             IncludeError::Missing { from, path } => (from.as_str(), Some(path.as_str())),
-            IncludeError::TooDeep(file) => (file.as_str(), None),
+            IncludeError::TooDeep(file) | IncludeError::TooLarge(file) => (file.as_str(), None),
         };
         let text = self.pack.read(file)?;
         let name = missing.and_then(|p| p.rsplit('/').next());

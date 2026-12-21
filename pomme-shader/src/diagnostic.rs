@@ -36,7 +36,8 @@
 //! | E0408 | a full-screen shader's outputs don't match its targets |
 //! | E0703 | a pack exceeds a loading limit |
 //! | E1000 | an Iris pack has no `shaders/` folder or can't be read |
-//! | E1101 | an Iris program's `#include` can't be found or nests too deep |
+//! | E1101 | an Iris program's `#include` can't be found |
+//! | E1102 | an Iris program's includes nest too deep or grow too large |
 //! | E1201 | an Iris program's GLSL doesn't parse |
 //! | E1203 | an Iris program uses GLSL Pomme can't translate |
 //! | E1302 | an Iris program draws into a buffer Pomme doesn't have |

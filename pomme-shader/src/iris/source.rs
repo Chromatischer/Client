@@ -1,8 +1,15 @@
 //! A pack's `shaders/` tree, read from a folder or straight out of its zip.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+/// The most files a pack's zip or folder may hold.
+const MAX_FILES: usize = 10_000;
+/// The largest file a pack may hold.
+const MAX_FILE: u64 = 64 << 20;
+/// The most a zipped pack's `shaders/` may hold, unpacked.
+const MAX_TOTAL: u64 = 256 << 20;
 
 pub enum PackSource {
     /// The pack folder's `shaders/` directory.
@@ -19,6 +26,8 @@ pub enum SourceError {
     Zip(#[from] zip::result::ZipError),
     #[error("no shaders/ folder")]
     NoShaders,
+    #[error("{0}")]
+    TooLarge(String),
 }
 
 impl PackSource {
@@ -32,6 +41,12 @@ impl PackSource {
             };
         }
         let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+        if archive.len() > MAX_FILES {
+            return Err(SourceError::TooLarge(format!(
+                "the zip has {} entries; a pack has at most {MAX_FILES}",
+                archive.len()
+            )));
+        }
         // Some zips nest the pack in a folder: take the shallowest `shaders/`.
         let prefix = (0..archive.len())
             .filter_map(|i| {
@@ -46,6 +61,7 @@ impl PackSource {
             .min_by_key(|p| p.len())
             .ok_or(SourceError::NoShaders)?;
         let mut files = HashMap::new();
+        let mut total = 0;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
             let name = file.name()?;
@@ -57,7 +73,20 @@ impl PackSource {
             }
             // The entry's declared size isn't trusted for the allocation.
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            (&mut file).take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+            total += bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE {
+                return Err(SourceError::TooLarge(format!(
+                    "`{rel}` is larger than {} MiB",
+                    MAX_FILE >> 20
+                )));
+            }
+            if total > MAX_TOTAL {
+                return Err(SourceError::TooLarge(format!(
+                    "the pack's shaders are larger than {} MiB",
+                    MAX_TOTAL >> 20
+                )));
+            }
             files.insert(rel, bytes);
         }
         Ok(Self::Zip(files))
@@ -66,7 +95,13 @@ impl PackSource {
     /// The file at `path`, relative to `shaders/` with `/` separators.
     pub fn read(&self, path: &str) -> Option<String> {
         let bytes = match self {
-            Self::Dir(root) => std::fs::read(root.join(inside(path)?)).ok()?,
+            Self::Dir(root) => {
+                let path = root.join(inside(path)?);
+                if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
+                    return None;
+                }
+                std::fs::read(path).ok()?
+            }
             Self::Zip(files) => files.get(path)?.clone(),
         };
         Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -78,8 +113,16 @@ impl PackSource {
             Self::Dir(root) => {
                 let mut files = Vec::new();
                 let mut dirs = vec![root.clone()];
+                // Each folder once, however symlinks lead back to it.
+                let mut seen = HashSet::new();
                 while let Some(dir) = dirs.pop() {
+                    if !std::fs::canonicalize(&dir).is_ok_and(|real| seen.insert(real)) {
+                        continue;
+                    }
                     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                        if files.len() >= MAX_FILES {
+                            break;
+                        }
                         let path = entry.path();
                         if path.is_dir() {
                             dirs.push(path);
@@ -145,6 +188,19 @@ mod tests {
         let source = PackSource::open(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(source.unwrap().exists("final.fsh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loops_list_once() {
+        let root = std::env::temp_dir().join(format!("pomme_pack_loop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("shaders/lib")).unwrap();
+        std::fs::write(root.join("shaders/final.fsh"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("shaders"), root.join("shaders/lib/loop")).unwrap();
+        let files = PackSource::open(&root).unwrap().files();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(files, ["final.fsh"]);
     }
 
     #[test]

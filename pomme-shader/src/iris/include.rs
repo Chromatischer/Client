@@ -5,6 +5,9 @@ use super::source::PackSource;
 
 /// Deeper than any pack nests, shallow enough to stop a cycle.
 const MAX_DEPTH: usize = 32;
+/// The largest a program grows with its includes, 16 MiB: a file included twice
+/// by each of a chain of files doubles with each.
+const MAX_EXPANDED: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IncludeError {
@@ -12,6 +15,8 @@ pub enum IncludeError {
     Missing { from: String, path: String },
     #[error("{0}: includes nest too deep")]
     TooDeep(String),
+    #[error("{0}: includes grow the program past 16 MiB")]
+    TooLarge(String),
 }
 
 /// `path`'s source with every `#include` replaced by the file's contents.
@@ -41,6 +46,9 @@ fn expand_into(
             out.push('\n');
             continue;
         };
+        if out.len() > MAX_EXPANDED {
+            return Err(IncludeError::TooLarge(path.into()));
+        }
         let resolved = resolve(path, target);
         let included = source
             .read(&resolved)
@@ -49,6 +57,9 @@ fn expand_into(
                 path: resolved.clone(),
             })?;
         expand_into(source, &resolved, &included, depth + 1, out)?;
+    }
+    if out.len() > MAX_EXPANDED {
+        return Err(IncludeError::TooLarge(path.into()));
     }
     Ok(())
 }
@@ -116,6 +127,26 @@ mod tests {
             expand(&pack, "world0/a.fsh").unwrap(),
             "#version 130\nfloat y;\nfloat x;\nvoid main() {}\n"
         );
+    }
+
+    #[test]
+    fn doubling_includes_stop() {
+        // Each file includes the next twice: 2^30 copies of the last.
+        let mut files: Vec<(String, String)> = (0..30)
+            .map(|i| {
+                let next = format!("#include \"/f{}.glsl\"\n", i + 1);
+                (format!("f{i}.glsl"), next.repeat(2))
+            })
+            .collect();
+        files.push(("f30.glsl".into(), "float x;\n".repeat(64)));
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        assert!(matches!(
+            expand(&pack(&files), "f0.glsl"),
+            Err(IncludeError::TooLarge(_))
+        ));
     }
 
     #[test]
