@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod classes;
+pub mod describe;
 pub mod diagnostic;
 pub mod graph;
 pub mod ir;

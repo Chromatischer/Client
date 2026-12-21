@@ -1,5 +1,7 @@
 //! Translated pack GLSL to SPIR-V through naga, in pure Rust.
 
+use std::collections::BTreeSet;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderStage {
     Vertex,
@@ -18,6 +20,16 @@ pub enum CompileError {
 
 /// Compiles Vulkan GLSL 450 to SPIR-V words.
 pub fn compile(stage: ShaderStage, source: &str) -> Result<Vec<u32>, CompileError> {
+    compile_using(stage, source, u32::MAX).map(|(words, _)| words)
+}
+
+/// [`compile`], and the bindings of descriptor set `set` the entry point
+/// uses: a declared sampler only the pack's shared includes name isn't one.
+pub fn compile_using(
+    stage: ShaderStage,
+    source: &str,
+    set: u32,
+) -> Result<(Vec<u32>, BTreeSet<u32>), CompileError> {
     let naga_stage = match stage {
         ShaderStage::Vertex => naga::ShaderStage::Vertex,
         ShaderStage::Fragment => naga::ShaderStage::Fragment,
@@ -43,8 +55,20 @@ pub fn compile(stage: ShaderStage, source: &str) -> Result<Vec<u32>, CompileErro
     options
         .flags
         .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| CompileError::Output {
-        stage,
-        message: e.to_string(),
-    })
+    let entry = info.get_entry_point(0);
+    let used = module
+        .global_variables
+        .iter()
+        .filter(|(handle, _)| !entry[*handle].is_empty())
+        .filter_map(|(_, global)| global.binding.as_ref())
+        .filter(|binding| binding.group == set)
+        .map(|binding| binding.binding)
+        .collect();
+    let words = naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| {
+        CompileError::Output {
+            stage,
+            message: e.to_string(),
+        }
+    })?;
+    Ok((words, used))
 }

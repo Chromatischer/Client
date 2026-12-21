@@ -35,10 +35,22 @@
 //! | E0407 | an entry point is missing or has the wrong signature |
 //! | E0408 | a full-screen shader's outputs don't match its targets |
 //! | E0703 | a pack exceeds a loading limit |
+//! | E1000 | an Iris pack has no `shaders/` folder or can't be read |
+//! | E1101 | an Iris program's `#include` can't be found or nests too deep |
+//! | E1201 | an Iris program's GLSL doesn't parse |
+//! | E1203 | an Iris program uses GLSL Pomme can't translate |
+//! | E1302 | an Iris program draws into a buffer Pomme doesn't have |
+//! | W1310 | an Iris program samples a texture its pass draws into |
+//! | W1503 | an Iris feature the renderer doesn't draw yet is ignored |
+//! | E1601 | naga rejects an Iris program's translated GLSL |
+//! | E1602 | an Iris program's translated GLSL doesn't validate |
+//! | E1603 | an Iris program's SPIR-V can't be written |
 //!
 //! E01xx are the manifest, E02xx the graph, E03xx WGSL modules, E04xx shaders
 //! against their passes and E07xx limits. `docs/shaders/NATIVE.md` explains
-//! each for pack authors.
+//! each for pack authors. E1xxx are Iris packs (`crate::iris::lower`): E10xx
+//! loading, E11xx includes, E12xx GLSL, E13xx targets, E15xx features and
+//! E16xx naga. `W` codes are warnings, which don't reject a pack.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -164,9 +176,20 @@ impl Diagnostic {
         self
     }
 
+    /// Whether the finding is a warning, a `W` code, which doesn't reject
+    /// the pack.
+    pub fn is_warning(&self) -> bool {
+        self.code.starts_with('W')
+    }
+
     /// The rustc-style form, quoting the pack lines `files` holds by path.
     pub fn render(&self, files: &BTreeMap<String, String>) -> String {
-        let mut out = format!("error[{}]: {}\n", self.code, self.message);
+        let level = if self.is_warning() {
+            "warning"
+        } else {
+            "error"
+        };
+        let mut out = format!("{level}[{}]: {}\n", self.code, self.message);
         if let Some(span) = &self.span {
             excerpt(&mut out, span, files);
         }

@@ -8,6 +8,7 @@ pub mod directives;
 pub mod expr;
 pub mod glsl;
 pub mod include;
+pub mod lower;
 pub mod options;
 pub mod prelude;
 pub mod preprocess;
@@ -16,7 +17,7 @@ pub mod properties;
 pub mod source;
 pub mod uniforms;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -88,6 +89,8 @@ pub struct CompiledProgram {
     pub draw_buffers: Option<Vec<u8>>,
     /// Both stages' source, for the `const` render-target settings.
     pub text: String,
+    /// The `interface.samplers` bindings either stage samples.
+    pub sampled: BTreeSet<u32>,
 }
 
 impl ShaderPack {
@@ -185,6 +188,35 @@ impl ShaderPack {
         Ok(None)
     }
 
+    /// `key`'s value in `shaders.properties`, after the pack's options.
+    pub fn property(&self, key: &str) -> Option<&str> {
+        self.properties.get(key).map(String::as_str)
+    }
+
+    /// Every `shaders.properties` entry, after the pack's options, by key.
+    pub fn properties(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.properties
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// The file at `path` below `shaders/`.
+    pub fn read(&self, path: &str) -> Option<String> {
+        self.source.read(path)
+    }
+
+    /// Every file below `shaders/`, sorted.
+    pub fn files(&self) -> Vec<String> {
+        self.source.files()
+    }
+
+    /// The folder below `shaders/` that `dimension`'s programs come from,
+    /// such as `world-1`, or `None` for the pack root.
+    pub fn program_folder(&self, dimension: &str) -> Option<String> {
+        let folder = properties::dimension_folder(&self.dimensions, dimension);
+        self.source.has_folder(&folder).then_some(folder)
+    }
+
     /// A `shaders.properties` switch, `default` when it's unset or not
     /// `true`/`false`.
     pub fn property_bool(&self, name: &str, default: bool) -> bool {
@@ -196,7 +228,7 @@ impl ShaderPack {
 
     /// `program.<path>.enabled` in `shaders.properties` reading false: a
     /// boolean expression over the pack's options, such as `!SSAO`.
-    fn disabled(&self, path: &str) -> bool {
+    pub fn disabled(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         [path, name].iter().any(|p| {
             self.properties
@@ -243,15 +275,21 @@ pub fn compile(
 ) -> Result<CompiledProgram, PackError> {
     let interface = translate(program, geometry, alpha_test)?;
     let compile_stage = |stage, source: &str| {
-        compile::compile(stage, source).map_err(|error| PackError::Compile {
-            program: program.path.clone(),
-            error,
+        compile::compile_using(stage, source, translate::SAMPLER_SET).map_err(|error| {
+            PackError::Compile {
+                program: program.path.clone(),
+                error,
+            }
         })
     };
+    let (vertex, mut sampled) = compile_stage(ShaderStage::Vertex, &interface.vertex)?;
+    let (fragment, used) = compile_stage(ShaderStage::Fragment, &interface.fragment)?;
+    sampled.extend(used);
     Ok(CompiledProgram {
         path: program.path.clone(),
-        vertex: compile_stage(ShaderStage::Vertex, &interface.vertex)?,
-        fragment: compile_stage(ShaderStage::Fragment, &interface.fragment)?,
+        vertex,
+        fragment,
+        sampled,
         draw_buffers: directives::draw_buffers(&interface.fragment),
         interface,
         text: {
