@@ -166,7 +166,7 @@ pub struct Blit {
 
 /// How a texture is used between commands. Vulkan moves between uses with
 /// barriers; WebGPU tracks them itself and ignores transitions.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureUse {
     /// Contents don't matter; only valid as the use being left.
     Undefined,
@@ -176,12 +176,16 @@ pub enum TextureUse {
     ShaderRead,
     /// Sampled by a compute shader.
     ComputeRead,
+    /// Read and written by a compute shader as a storage texture.
+    Storage,
     ColorAttachment,
     Present,
     /// A depth texture as a pass's depth target.
     DepthAttachment,
-    /// A depth texture sampled by a shader.
+    /// A depth texture sampled by a vertex or fragment shader.
     DepthRead,
+    /// A depth texture sampled by a compute shader.
+    DepthComputeRead,
     /// A depth texture as a copy's source.
     DepthCopySrc,
     /// A depth texture as a copy's destination, or being cleared.
@@ -276,6 +280,7 @@ flags! {
         COPY_DST = 1,
         TEXTURE_BINDING = 2,
         RENDER_ATTACHMENT = 3,
+        STORAGE_BINDING = 4,
     }
 }
 
@@ -540,6 +545,8 @@ pub enum BindingType {
     /// A sampled texture; its sampler is a separate [`BindingType::Sampler`].
     Texture,
     Sampler,
+    /// A texture a compute shader writes ([`TextureUse::Storage`]).
+    StorageTexture,
 }
 
 /// One binding of a bind group, numbered by its index in the layout.
@@ -574,6 +581,13 @@ impl BindGroupLayoutEntry {
     pub const fn sampler(visibility: ShaderStages) -> Self {
         Self {
             ty: BindingType::Sampler,
+            visibility,
+        }
+    }
+
+    pub const fn storage_texture(visibility: ShaderStages) -> Self {
+        Self {
+            ty: BindingType::StorageTexture,
             visibility,
         }
     }

@@ -1,0 +1,6 @@
+error[E0105]: resource name `fn` is not a usable WGSL identifier
+ --> pomme-shader.toml:6:12
+  |
+6 | [resources.fn]
+  |            ^^
+help: use letters, digits and `_`, not starting with a digit, `__` or `pomme`, and not a WGSL keyword

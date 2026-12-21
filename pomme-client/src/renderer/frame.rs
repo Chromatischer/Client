@@ -4,7 +4,7 @@
 use pomme_shader::graph::Use;
 
 use super::graph::vanilla::{self, VanillaPass};
-use super::graph::{EngineTexture, Hooks, Target};
+use super::graph::{EngineTexture, Hooks, ShaderFrame, Target};
 use super::pipelines::gui_item_atlas::Slot;
 use super::pipelines::menu_overlay::MenuMesh;
 use super::{
@@ -33,6 +33,8 @@ pub(super) struct VanillaFrame<'a, 'm> {
     blurred_in_place: bool,
     /// Distant terrain's image and depth, made before the frame.
     pub distant_targets: Option<[rhi::backend::TextureHandle; 2]>,
+    /// What a native pack's shaders read this frame.
+    pub shader_frame: Option<ShaderFrame>,
     /// The CPU time the chunks' draws took to record.
     pub cull_ms: f32,
     /// The GUI's next vertex.
@@ -61,6 +63,7 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             menu: Some(menu),
             blurred_in_place: false,
             distant_targets,
+            shader_frame: None,
             cull_ms: 0.0,
             vbase: 0,
         }
@@ -725,6 +728,10 @@ impl Hooks for VanillaFrame<'_, '_> {
         })
     }
 
+    fn shader_frame(&mut self) -> Option<ShaderFrame> {
+        self.shader_frame
+    }
+
     fn engine_pass(&mut self, name: &str, target: Target<'_>) {
         let Some(pass) = VanillaPass::from_name(name) else {
             return;
@@ -735,8 +742,14 @@ impl Hooks for VanillaFrame<'_, '_> {
         }
     }
 
-    fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str) {
-        if let Some(stamp) = VanillaPass::from_name(name).and_then(stamp) {
+    /// A native pack's passes count toward one `native` stamp, after its
+    /// present pass.
+    fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str, engine: bool) {
+        let stamp = match engine {
+            true => VanillaPass::from_name(name).and_then(stamp),
+            false => (name == "present").then_some("native"),
+        };
+        if let Some(stamp) = stamp {
             self.renderer.gpu_stamp(encoder, self.frame, stamp);
         }
     }

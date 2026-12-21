@@ -1,0 +1,731 @@
+//! What the executor makes on the GPU for a graph: its graph-owned
+//! textures, sized from the frame, and the pipelines and bind groups of its
+//! full-screen and compute passes. Nothing is made until the first frame
+//! records, and textures are made again when the frame size changes.
+//!
+//! A graph-owned texture's contents don't outlive the frame, but the
+//! texture does, so each mip's first barrier in a frame leaves the use the
+//! previous frame left it in: that orders this frame's writes after the
+//! last frame's reads. Only a texture just made starts from `Undefined`.
+
+use pomme_shader::catalog;
+use pomme_shader::graph::Use;
+use pomme_shader::ir::{
+    Access, Dispatch, EngineBinding, Format, FrameGraph, Mips, PassKind, ResourceId, ResourceKind,
+    ShaderModule, Stage,
+};
+
+use super::plan::Plan;
+use crate::renderer::MAX_FRAMES_IN_FLIGHT;
+use crate::renderer::rhi::{self, backend};
+
+/// What shader passes read about the frame.
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderFrame {
+    /// The frame in flight, whose uniform buffer this frame writes.
+    pub in_flight: usize,
+    /// Render and output size.
+    pub screen: [u32; 2],
+    pub output: [u32; 2],
+    pub seconds: f32,
+    pub delta: f32,
+    pub index: u32,
+}
+
+/// A graph-owned texture.
+struct Owned {
+    texture: backend::Texture,
+    format: backend::Format,
+    size: [u32; 2],
+    mips: u32,
+}
+
+/// A full-screen or compute pass's GPU objects.
+struct ShaderPass {
+    pipeline: Pipeline,
+    layout: backend::PipelineLayout,
+    /// Group 1: the pass's reads, then its writes.
+    group_layout: backend::BindGroupLayout,
+    group: Option<(Vec<backend::BindingResource>, backend::BindGroup)>,
+    /// The color formats a full-screen pipeline was made for.
+    formats: Vec<backend::Format>,
+}
+
+enum Pipeline {
+    Render(backend::RenderPipeline),
+    Compute(backend::ComputePipeline),
+}
+
+/// Group 0, the engine's values: a uniform buffer per frame in flight and
+/// the catalog's samplers.
+struct EngineGroup {
+    layout: backend::BindGroupLayout,
+    buffers: Vec<backend::Buffer>,
+    groups: Vec<backend::BindGroup>,
+    samplers: Vec<backend::Sampler>,
+}
+
+/// The GPU side of one graph.
+#[derive(Default)]
+pub struct Gpu {
+    /// Per IR resource, the texture if the graph owns it.
+    owned: Vec<Option<Owned>>,
+    /// The render and output sizes the textures were made for.
+    made_for: Option<([u32; 2], [u32; 2])>,
+    /// Whether the textures were just made, so their mips start undefined.
+    fresh: bool,
+    engine: Option<EngineGroup>,
+    /// Per IR pass, its GPU objects if it runs a shader.
+    passes: Vec<Option<ShaderPass>>,
+}
+
+/// Whether `graph` needs a [`Gpu`]: it owns a texture or runs a shader.
+pub fn needed(graph: &FrameGraph) -> bool {
+    graph
+        .resources
+        .iter()
+        .any(|r| matches!(r.kind, ResourceKind::Texture(_)))
+        || !graph.shaders.is_empty()
+}
+
+fn texture_format(format: Format) -> rhi::TextureFormat {
+    use rhi::TextureFormat as T;
+    match format {
+        Format::R8Unorm => T::R8Unorm,
+        Format::Rg8Unorm => T::Rg8Unorm,
+        Format::Rgba8Unorm => T::Rgba8Unorm,
+        Format::Rgba16Unorm => T::Rgba16Unorm,
+        Format::Rgb10a2Unorm => T::Rgb10a2Unorm,
+        Format::R16Float => T::R16Float,
+        Format::Rg16Float => T::Rg16Float,
+        Format::Rgba16Float => T::Rgba16Float,
+        Format::R32Float => T::R32Float,
+        Format::Rg32Float => T::Rg32Float,
+        Format::Rgba32Float => T::Rgba32Float,
+        Format::Rg11b10Float => T::Rg11b10Float,
+        Format::Depth32Float => T::Depth32Float,
+        // The compiler refuses graph-owned textures in the swapchain's
+        // format; engine images never come here.
+        Format::Swapchain => T::Rgba8Unorm,
+    }
+}
+
+/// What `graph`'s passes use texture `id` for.
+fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
+    let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
+    for pass in &graph.passes {
+        let attached = pass
+            .color
+            .iter()
+            .map(|c| c.target)
+            .chain(pass.depth.as_ref().map(|d| d.target));
+        if attached.into_iter().any(|a| a.resource == id) {
+            usage = usage | rhi::TextureUsages::RENDER_ATTACHMENT;
+        }
+        if pass.writes.iter().any(|a| a.resource == id) {
+            usage = usage | rhi::TextureUsages::STORAGE_BINDING;
+        }
+        if let PassKind::Copy { from, to } = pass.kind {
+            if from.resource == id {
+                usage = usage | rhi::TextureUsages::COPY_SRC;
+            }
+            if to.resource == id {
+                usage = usage | rhi::TextureUsages::COPY_DST;
+            }
+        }
+    }
+    usage
+}
+
+/// The mips a `size` texture has with `mips`: a full chain down to 1 × 1.
+fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
+    let chain = 32 - size[0].max(size[1]).max(1).leading_zeros();
+    match mips {
+        Mips::Count(n) => n.max(1),
+        Mips::Full => chain,
+    }
+}
+
+/// The size of mip `mip` of a `size` texture.
+fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
+    size.map(|v| (v >> mip.min(31)).max(1))
+}
+
+fn stages(stage: Stage) -> rhi::ShaderStages {
+    match stage {
+        Stage::Compute => rhi::ShaderStages::COMPUTE,
+        Stage::Vertex | Stage::Fragment => rhi::ShaderStages::FRAGMENT,
+    }
+}
+
+impl Gpu {
+    /// The texture graph `id` names, if the graph owns it and it is made.
+    fn owned(&self, id: ResourceId) -> Option<&Owned> {
+        self.owned.get(id.0 as usize)?.as_ref()
+    }
+
+    /// Mip `mip` of owned texture `id`: its view and size.
+    pub fn mip(&self, id: ResourceId, mip: u32) -> Option<(backend::TextureHandle, [u32; 2])> {
+        let owned = self.owned(id).filter(|o| mip < o.mips)?;
+        Some((owned.texture.mip_handle(mip), mip_size(owned.size, mip)))
+    }
+
+    /// Owned texture `id`: its view of every mip, its format, size and mip
+    /// count.
+    pub fn texture(
+        &self,
+        id: ResourceId,
+    ) -> Option<(backend::TextureHandle, backend::Format, [u32; 2], u32)> {
+        self.owned(id)
+            .map(|o| (o.texture.handle(), o.format, o.size, o.mips))
+    }
+
+    /// The use mip `mip` of owned texture `id` is in when the frame starts.
+    pub fn entry(&self, plan: &Plan, id: ResourceId, mip: u32) -> Use {
+        if self.fresh {
+            return Use::Undefined;
+        }
+        plan.owned_final
+            .iter()
+            .find(|(r, m, _)| *r == id && *m == mip)
+            .map_or(Use::Undefined, |(_, _, usage)| *usage)
+    }
+
+    /// The frame recorded: the next starts where it left the textures.
+    pub fn recorded(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Makes what this frame needs: textures at the frame's size, the
+    /// engine's group, each shader pass's pipeline for the formats its
+    /// targets have and its group over this frame's views. `view` gives
+    /// an engine image's view and format.
+    pub fn prepare(
+        &mut self,
+        device: &backend::Device,
+        graph: &FrameGraph,
+        frame: &ShaderFrame,
+        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
+    ) -> Result<(), String> {
+        if self.made_for != Some((frame.screen, frame.output)) {
+            self.make_textures(device, graph, frame)?;
+        }
+        let engine = match &mut self.engine {
+            Some(engine) => engine,
+            None => self.engine.insert(EngineGroup::new(device)?),
+        };
+        let values = catalog::Frame {
+            screen: size_vector(frame.screen),
+            output: size_vector(frame.output),
+            seconds: frame.seconds,
+            delta: frame.delta,
+            index: frame.index,
+        };
+        engine.buffers[frame.in_flight].write(&values.to_bytes());
+
+        self.passes.resize_with(graph.passes.len(), || None);
+        // Replacing a pipeline or group waits for the GPU once a frame.
+        let mut idle = false;
+        for (index, pass) in graph.passes.iter().enumerate() {
+            if let Some(counts) = dispatch_counts(graph, index, frame)
+                && counts.iter().any(|c| *c > MAX_GROUPS)
+            {
+                return Err(format!(
+                    "pass `{}` dispatches {counts:?} workgroups; at most {MAX_GROUPS} per axis",
+                    pass.name
+                ));
+            }
+            let shaders = match pass.kind {
+                PassKind::Fullscreen { vertex, fragment } => {
+                    [Some(graph.shader(vertex)), Some(graph.shader(fragment))]
+                }
+                PassKind::Compute { shader, .. } => [None, Some(graph.shader(shader))],
+                PassKind::Engine { .. } | PassKind::Copy { .. } => continue,
+            };
+            let formats: Vec<backend::Format> = pass
+                .color
+                .iter()
+                .map(|c| self.format(c.target.resource, view))
+                .collect::<Option<_>>()
+                .ok_or_else(|| {
+                    format!("pass `{}` draws into an image the frame lacks", pass.name)
+                })?;
+            let stale = self.passes[index]
+                .as_ref()
+                .is_some_and(|p| p.formats != formats);
+            if stale && let Some(old) = self.passes[index].take() {
+                if !std::mem::replace(&mut idle, true) {
+                    device.wait_idle();
+                }
+                old.destroy(device);
+            }
+            if self.passes[index].is_none() {
+                let layout = self.engine.as_ref().map(|e| e.layout).unwrap_or_default();
+                let made = ShaderPass::new(device, layout, pass, shaders, formats)
+                    .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
+                self.passes[index] = Some(made);
+            }
+            let resources = pass
+                .reads
+                .iter()
+                .map(|a| self.view(*a, view).map(backend::BindingResource::Texture))
+                .chain(pass.writes.iter().map(|a| {
+                    self.view(*a, view)
+                        .map(backend::BindingResource::StorageTexture)
+                }))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("pass `{}` reads an image the frame lacks", pass.name))?;
+            let Some(shader_pass) = self.passes[index].as_mut() else {
+                continue;
+            };
+            if shader_pass
+                .group
+                .as_ref()
+                .is_none_or(|(r, _)| *r != resources)
+            {
+                if let Some((_, old)) = shader_pass.group.take() {
+                    // The previous frames may still sample through it.
+                    if !std::mem::replace(&mut idle, true) {
+                        device.wait_idle();
+                    }
+                    old.destroy(device);
+                }
+                let bindings: Vec<(u32, backend::BindingResource)> =
+                    (0..).zip(resources.iter().copied()).collect();
+                let group = device.create_bind_group(shader_pass.group_layout, &bindings);
+                shader_pass.group = Some((resources, group));
+            }
+        }
+        Ok(())
+    }
+
+    fn format(
+        &self,
+        id: ResourceId,
+        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
+    ) -> Option<backend::Format> {
+        match self.owned(id) {
+            Some(owned) => Some(owned.format),
+            None => view(id).map(|(_, format)| format),
+        }
+    }
+
+    /// The view `access` binds: one mip, or the whole texture.
+    fn view(
+        &self,
+        access: Access,
+        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
+    ) -> Option<backend::TextureHandle> {
+        match (self.owned(access.resource), access.mip) {
+            (Some(_), Some(mip)) => self.mip(access.resource, mip).map(|(h, _)| h),
+            (Some(owned), None) => Some(owned.texture.handle()),
+            (None, _) => view(access.resource).map(|(h, _)| h),
+        }
+    }
+
+    fn make_textures(
+        &mut self,
+        device: &backend::Device,
+        graph: &FrameGraph,
+        frame: &ShaderFrame,
+    ) -> Result<(), String> {
+        let groups = self.passes.iter().flatten().any(|p| p.group.is_some());
+        if groups || self.owned.iter().any(Option::is_some) {
+            // Earlier frames may still use the old textures.
+            device.wait_idle();
+        }
+        self.forget_views(device, true);
+        for (index, resource) in graph.resources.iter().enumerate() {
+            let ResourceKind::Texture(desc) = &resource.kind else {
+                self.owned.push(None);
+                continue;
+            };
+            let (size, mips) = sized(device, &resource.name, desc, frame.screen, frame.output)?;
+            let format = texture_format(desc.format);
+            let usage = usages(graph, ResourceId(index as u32));
+            // Copies are linear blits.
+            let filter = usage.contains(rhi::TextureUsages::COPY_SRC);
+            if !device.supports(format, usage, filter) {
+                return Err(format!(
+                    "this GPU can't use `{}` ({}) as the pack does",
+                    resource.name,
+                    desc.format.name()
+                ));
+            }
+            let texture = backend::Texture::try_new(
+                device,
+                &rhi::TextureDesc {
+                    mip_levels: mips,
+                    ..rhi::TextureDesc::new(&resource.name, size[0], size[1], format, usage)
+                },
+            )?;
+            self.owned.push(Some(Owned {
+                texture,
+                format: backend::texture_format(format),
+                size,
+                mips,
+            }));
+        }
+        self.made_for = Some((frame.screen, frame.output));
+        self.fresh = true;
+        Ok(())
+    }
+
+    /// Drops every bind group, and the textures too if `textures`, after
+    /// the swapchain or the frame size changed: a view made again can have
+    /// a destroyed one's handle, so groups are never kept across that. The
+    /// GPU must be done with them.
+    pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
+        for pass in self.passes.iter_mut().flatten() {
+            if let Some((_, group)) = pass.group.take() {
+                group.destroy(device);
+            }
+        }
+        if textures {
+            for owned in self.owned.drain(..).flatten() {
+                owned.texture.destroy(device);
+            }
+            self.made_for = None;
+        }
+    }
+
+    /// Draws full-screen pass `index` into the open render pass.
+    pub fn draw(
+        &self,
+        render: &mut backend::RenderPassEncoder,
+        index: usize,
+        in_flight: usize,
+        target: [u32; 2],
+    ) {
+        let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
+            return;
+        };
+        let (Pipeline::Render(pipeline), Some((_, group))) = (&pass.pipeline, &pass.group) else {
+            return;
+        };
+        render.set_pipeline(pipeline);
+        render.set_bind_groups(0, &[engine.groups[in_flight], *group]);
+        render.set_push_constants(
+            rhi::ShaderStages::FRAGMENT,
+            0,
+            &catalog::pass_constants(target),
+        );
+        render.draw(3, 1, 0, 0);
+    }
+
+    /// Dispatches compute pass `index`, sized by `dispatch`.
+    pub fn dispatch(
+        &self,
+        encoder: &backend::CommandEncoder,
+        graph: &FrameGraph,
+        index: usize,
+        frame: &ShaderFrame,
+    ) {
+        let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
+            return;
+        };
+        let (Pipeline::Compute(pipeline), Some((_, group))) = (&pass.pipeline, &pass.group) else {
+            return;
+        };
+        let Some(counts) = dispatch_counts(graph, index, frame) else {
+            return;
+        };
+        let target = graph.passes[index]
+            .writes
+            .first()
+            .and_then(|a| self.mip(a.resource, a.mip.unwrap_or(0)))
+            .map_or(frame.screen, |(_, size)| size);
+        encoder.dispatch_groups(
+            pipeline,
+            &[engine.groups[frame.in_flight], *group],
+            &catalog::pass_constants(target),
+            counts,
+        );
+    }
+
+    fn shader_pass(&self, index: usize) -> Option<&ShaderPass> {
+        self.passes.get(index)?.as_ref()
+    }
+
+    pub fn destroy(&mut self, device: &backend::Device) {
+        for owned in self.owned.drain(..).flatten() {
+            owned.texture.destroy(device);
+        }
+        for pass in self.passes.drain(..).flatten() {
+            pass.destroy(device);
+        }
+        if let Some(engine) = self.engine.take() {
+            engine.destroy(device);
+        }
+        self.made_for = None;
+    }
+}
+
+/// The size and mips texture `name` has at render size `screen` and output
+/// size `output`, or why the device can't make it.
+fn sized(
+    device: &backend::Device,
+    name: &str,
+    desc: &pomme_shader::ir::TextureDesc,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> Result<([u32; 2], u32), String> {
+    let size = desc.size.resolve(screen, output);
+    let mips = mip_count(desc.mips, size);
+    let chain = mip_count(Mips::Full, size);
+    if mips > chain {
+        return Err(format!(
+            "texture `{name}` has {mips} mips, but at {}×{} it can have {chain}",
+            size[0], size[1]
+        ));
+    }
+    let most = device.max_texture_size_for(texture_format(desc.format));
+    if size.into_iter().any(|v| v > most) {
+        return Err(format!(
+            "texture `{name}` is {}×{} at this frame size; this GPU makes at most {most}×{most}",
+            size[0], size[1]
+        ));
+    }
+    Ok((size, mips))
+}
+
+/// Whether every texture `graph` sizes by the frame can be made at render
+/// size `screen` and output size `output`: a tiny window can leave too few
+/// texels for a texture's mips. A fixed-size texture that can't be made
+/// never will be, so it isn't deferred here: making it fails and the pack
+/// unloads.
+pub fn fits(
+    device: &backend::Device,
+    graph: &FrameGraph,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> bool {
+    graph.resources.iter().all(|r| match &r.kind {
+        ResourceKind::Texture(desc) if desc.size.is_dynamic() => {
+            sized(device, &r.name, desc, screen, output).is_ok()
+        }
+        ResourceKind::Texture(_) | ResourceKind::Engine { .. } => true,
+    })
+}
+
+/// Workgroups a compute pass dispatches, the most every Vulkan device runs
+/// per axis.
+const MAX_GROUPS: u32 = 65_535;
+
+/// How many workgroups compute pass `index` dispatches this frame.
+fn dispatch_counts(graph: &FrameGraph, index: usize, frame: &ShaderFrame) -> Option<[u32; 3]> {
+    let PassKind::Compute { shader, dispatch } = &graph.passes[index].kind else {
+        return None;
+    };
+    let workgroup = graph.shader(*shader).workgroup_size;
+    Some(match dispatch {
+        Dispatch::Groups(groups) => *groups,
+        Dispatch::Invocations(size) => {
+            let [w, h] = size.resolve(frame.screen, frame.output);
+            [
+                w.div_ceil(workgroup[0].max(1)),
+                h.div_ceil(workgroup[1].max(1)),
+                1,
+            ]
+        }
+    })
+}
+
+fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    [w, h, 1.0 / w, 1.0 / h]
+}
+
+impl EngineGroup {
+    fn new(device: &backend::Device) -> Result<Self, String> {
+        let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
+        let entries: Vec<rhi::BindGroupLayoutEntry> = EngineBinding::ALL
+            .iter()
+            .map(|b| match b {
+                EngineBinding::Frame => rhi::BindGroupLayoutEntry::uniform(all),
+                _ => rhi::BindGroupLayoutEntry::sampler(all),
+            })
+            .collect();
+        // Filled as it is made, so a failure frees what was made.
+        let mut group = Self {
+            layout: backend::create_bind_group_layout(device, &entries),
+            buffers: Vec::new(),
+            groups: Vec::new(),
+            samplers: Vec::new(),
+        };
+        match group.fill(device) {
+            Ok(()) => Ok(group),
+            Err(e) => {
+                group.destroy(device);
+                Err(e)
+            }
+        }
+    }
+
+    fn fill(&mut self, device: &backend::Device) -> Result<(), String> {
+        for binding in &EngineBinding::ALL[1..] {
+            // Every mip a texture has: linear ones blend between them,
+            // nearest ones take the nearest.
+            let desc = match binding {
+                EngineBinding::LinearClamp => rhi::SamplerDesc::LINEAR.with_mips(16),
+                EngineBinding::LinearRepeat => rhi::SamplerDesc::LINEAR_REPEAT.with_mips(16),
+                EngineBinding::NearestClamp => rhi::SamplerDesc {
+                    lod_max_clamp: 16.0,
+                    ..rhi::SamplerDesc::NEAREST
+                },
+                EngineBinding::NearestRepeat | EngineBinding::Frame => rhi::SamplerDesc {
+                    lod_max_clamp: 16.0,
+                    ..rhi::SamplerDesc::NEAREST_REPEAT
+                },
+            };
+            self.samplers
+                .push(backend::try_create_sampler(device, &desc)?);
+        }
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let buffer = backend::Buffer::try_new(
+                device,
+                "pack frame",
+                catalog::Frame::SIZE as u64,
+                rhi::BufferUsages::UNIFORM,
+                rhi::MemoryLocation::Host,
+            )?;
+            let bindings: Vec<(u32, backend::BindingResource)> = std::iter::once(
+                backend::BindingResource::uniform(&buffer, catalog::Frame::SIZE as u64),
+            )
+            .chain(
+                self.samplers
+                    .iter()
+                    .map(|s| backend::BindingResource::Sampler(*s)),
+            )
+            .enumerate()
+            .map(|(i, r)| (i as u32, r))
+            .collect();
+            self.groups
+                .push(device.create_bind_group(self.layout, &bindings));
+            self.buffers.push(buffer);
+        }
+        Ok(())
+    }
+
+    fn destroy(self, device: &backend::Device) {
+        for group in self.groups {
+            group.destroy(device);
+        }
+        for buffer in self.buffers {
+            buffer.destroy(device);
+        }
+        for sampler in self.samplers {
+            sampler.destroy(device);
+        }
+        self.layout.destroy(device);
+    }
+}
+
+impl ShaderPass {
+    /// `shaders` are the vertex and fragment stages of a full-screen pass,
+    /// or `None` and the compute stage.
+    fn new(
+        device: &backend::Device,
+        engine: backend::BindGroupLayout,
+        pass: &pomme_shader::ir::Pass,
+        shaders: [Option<&ShaderModule>; 2],
+        formats: Vec<backend::Format>,
+    ) -> Result<Self, String> {
+        let [vertex, Some(main)] = shaders else {
+            return Err("it has no shader".to_owned());
+        };
+        // The layout has the 16 bytes of `pomme::pass`, and no more.
+        if vertex
+            .into_iter()
+            .chain([main])
+            .any(|s| s.push_constants > 16)
+        {
+            return Err("its shader reads more push constants than `pomme::pass`".to_owned());
+        }
+        let visibility = stages(main.stage);
+        let entries: Vec<rhi::BindGroupLayoutEntry> = pass
+            .reads
+            .iter()
+            .map(|_| rhi::BindGroupLayoutEntry::texture(visibility))
+            .chain(
+                pass.writes
+                    .iter()
+                    .map(|_| rhi::BindGroupLayoutEntry::storage_texture(visibility)),
+            )
+            .collect();
+        let group_layout = backend::create_bind_group_layout(device, &entries);
+        let layout = backend::create_pipeline_layout(
+            device,
+            &[engine, group_layout],
+            Some(rhi::PushConstants {
+                visibility,
+                size: 16,
+            }),
+        );
+        let made = match vertex {
+            Some(vertex) => {
+                let mut targets = backend::PipelineTargets {
+                    color: formats.first().copied(),
+                    extra_colors: [None; rhi::MAX_COLOR_TARGETS - 1],
+                    depth: false,
+                };
+                for (slot, format) in targets.extra_colors.iter_mut().zip(formats.iter().skip(1)) {
+                    *slot = Some(*format);
+                }
+                let desc = rhi::RenderPipelineDesc::new(
+                    &pass.name,
+                    bytemuck::cast_slice(&vertex.spirv),
+                    bytemuck::cast_slice(&main.spirv),
+                    &[],
+                );
+                backend::try_create_render_pipeline(device, targets, layout, &desc)
+                    .map(Pipeline::Render)
+            }
+            None => backend::try_create_compute_pipeline(
+                device,
+                layout,
+                bytemuck::cast_slice(&main.spirv),
+            )
+            .map(Pipeline::Compute),
+        };
+        match made {
+            Ok(pipeline) => Ok(Self {
+                pipeline,
+                layout,
+                group_layout,
+                group: None,
+                formats,
+            }),
+            Err(e) => {
+                layout.destroy(device);
+                group_layout.destroy(device);
+                Err(e)
+            }
+        }
+    }
+
+    fn destroy(self, device: &backend::Device) {
+        match self.pipeline {
+            Pipeline::Render(p) => p.destroy(device),
+            Pipeline::Compute(p) => p.destroy(device),
+        }
+        if let Some((_, group)) = self.group {
+            group.destroy(device);
+        }
+        self.layout.destroy(device);
+        self.group_layout.destroy(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mips_shrink_to_one_texel() {
+        assert_eq!(mip_count(Mips::Full, [1920, 1080]), 11);
+        assert_eq!(mip_count(Mips::Count(3), [1920, 1080]), 3);
+        assert_eq!(mip_size([1920, 1080], 10), [1, 1]);
+        assert_eq!(mip_size([1920, 1080], 1), [960, 540]);
+    }
+}

@@ -1,0 +1,5 @@
+error[E0302]: argument 1 (`color`) of `shade` expects `vec4<f32>`, found `u32`
+ --> src/main.wgsl:2:58
+  |
+2 | @fragment fn main() -> @location(0) vec4f { return shade(1u); }
+  |                                                          ^^

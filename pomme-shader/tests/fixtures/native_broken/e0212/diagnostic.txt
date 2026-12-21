@@ -1,0 +1,5 @@
+error[E0212]: pass `draw` writes engine image `pomme:scene`, which packs only read
+  --> pomme-shader.toml:15:10
+   |
+15 | color = ["pomme:scene"]
+   |          ^^^^^^^^^^^^^

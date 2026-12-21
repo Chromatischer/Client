@@ -1,0 +1,6 @@
+error[E0405]: pack shaders must not declare `@group` or `@binding`
+ --> src/main.wgsl:1:1
+  |
+1 | @group(1) @binding(0) var scene: texture_2d<f32>;
+  | ^^^^^^
+help: import engine inputs from `pomme::*` and pass resources from `pack::pass`

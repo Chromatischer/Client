@@ -1,0 +1,6 @@
+error[E0220]: the pack has no present pass
+  --> pomme-shader.toml:10:1
+   |
+10 | [[pass]]
+   | ^^^^^^^^
+help: end with `[[pass]] kind = "present"` and `source` naming the final image

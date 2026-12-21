@@ -1,0 +1,5 @@
+error[E0108]: two passes are named `draw`
+  --> pomme-shader.toml:17:8
+   |
+17 | name = "draw"
+   |        ^^^^^^

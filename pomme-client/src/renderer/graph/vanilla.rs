@@ -2,13 +2,15 @@
 //! frame's render pass boundaries, over the engine's own images, with the
 //! accesses each makes, so the compiler derives the transitions and load and
 //! store operations the frame needs. Optional passes change the graph's
-//! shape; each shape is built once.
+//! shape; each shape is built once. A native shader pack's passes join the
+//! world frame after the clouds ([`NativeGraphs`]).
 
 use std::collections::HashMap;
 
 use pomme_shader::ir::{
-    Access, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph, Lifetime, Load, Pass,
-    Resource, ResourceId, ResourceKind, TextureDesc,
+    Access, Binding, BindingSource, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph,
+    Lifetime, Load, Pass, PassKind, Resource, ResourceId, ResourceKind, ShaderId, ShaderModule,
+    TextureDesc,
 };
 
 use super::{EngineMode, Executor};
@@ -36,6 +38,8 @@ pub struct Shape {
     pub post: bool,
     /// The GUI blurs what's below a menu.
     pub blur: bool,
+    /// A native shader pack's passes run after the world's.
+    pub native: bool,
 }
 
 /// The vanilla frame's engine passes.
@@ -228,9 +232,105 @@ fn depth_target(resource: ResourceId, load: Option<Load>) -> DepthTarget {
     }
 }
 
+/// Appends a native pack's graph: its textures, shaders and passes, with
+/// its engine images joined to the frame's of the same name.
+fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
+    let mut ids = Vec::new();
+    for resource in &pack.resources {
+        let id = match &resource.kind {
+            ResourceKind::Engine { name, desc } if [SWAPCHAIN, DEPTH].contains(&name.as_str()) => {
+                b.image(name, desc.format)
+            }
+            ResourceKind::Engine { name, .. } => {
+                return Err(format!(
+                    "the pack names engine image `{name}`, which the frame lacks"
+                ));
+            }
+            ResourceKind::Texture(_) => {
+                b.graph.resources.push(resource.clone());
+                ResourceId(b.graph.resources.len() as u32 - 1)
+            }
+        };
+        ids.push(id);
+    }
+    let shader = |id: ShaderId| ShaderId(id.0 + b.graph.shaders.len() as u32);
+    let access = |a: Access| Access {
+        resource: ids[a.resource.0 as usize],
+        ..a
+    };
+    let passes: Vec<Pass> = pack
+        .passes
+        .iter()
+        .map(|p| Pass {
+            name: p.name.clone(),
+            kind: match &p.kind {
+                PassKind::Engine { name } => PassKind::Engine { name: name.clone() },
+                PassKind::Fullscreen { vertex, fragment } => PassKind::Fullscreen {
+                    vertex: shader(*vertex),
+                    fragment: shader(*fragment),
+                },
+                PassKind::Compute {
+                    shader: s,
+                    dispatch,
+                } => PassKind::Compute {
+                    shader: shader(*s),
+                    dispatch: dispatch.clone(),
+                },
+                PassKind::Copy { from, to } => PassKind::Copy {
+                    from: access(*from),
+                    to: access(*to),
+                },
+            },
+            reads: p.reads.iter().copied().map(access).collect(),
+            writes: p.writes.iter().copied().map(access).collect(),
+            color: p
+                .color
+                .iter()
+                .map(|c| ColorTarget {
+                    target: access(c.target),
+                    ..c.clone()
+                })
+                .collect(),
+            depth: p.depth.as_ref().map(|d| DepthTarget {
+                target: access(d.target),
+                ..d.clone()
+            }),
+        })
+        .collect();
+    // The shaders' bindings name the pack's resources too.
+    let shaders: Vec<ShaderModule> = pack
+        .shaders
+        .iter()
+        .map(|shader| ShaderModule {
+            bindings: shader
+                .bindings
+                .iter()
+                .map(|binding| Binding {
+                    source: match &binding.source {
+                        BindingSource::Sampled(a) => BindingSource::Sampled(access(*a)),
+                        BindingSource::Storage(a) => BindingSource::Storage(access(*a)),
+                        engine @ BindingSource::Engine(_) => engine.clone(),
+                    },
+                    ..binding.clone()
+                })
+                .collect(),
+            ..shader.clone()
+        })
+        .collect();
+    b.graph.shaders.extend(shaders);
+    b.graph.passes.extend(passes);
+    Ok(())
+}
+
 /// The vanilla frame of `shape`. The frame's color clears to the color the
 /// swapchain's binding gives, the fog color in a world.
 pub fn graph(shape: Shape) -> FrameGraph {
+    with_native(shape, None).expect("only a pack's graph fails to join")
+}
+
+/// The vanilla frame of `shape` with `native`'s passes after the world's
+/// if `shape.native`.
+fn with_native(shape: Shape, native: Option<&FrameGraph>) -> Result<FrameGraph, String> {
     use VanillaPass as P;
     let mut b = Builder::default();
     b.graph.label = "vanilla".to_owned();
@@ -261,6 +361,12 @@ pub fn graph(shape: Shape) -> FrameGraph {
             b.draw(P::Entities, KEEP, KEEP);
             b.draw(P::Translucent, KEEP, KEEP);
             b.draw(P::Clouds, KEEP, KEEP);
+            if shape.native
+                && let Some(pack) = native
+            {
+                append(&mut b, pack)?;
+                b.graph.label = format!("vanilla with {}", pack.label);
+            }
         }
         b.draw(P::Hand, KEEP, KEEP);
         // Passes after one of their own open the frame again with its depth
@@ -283,7 +389,7 @@ pub fn graph(shape: Shape) -> FrameGraph {
     } else {
         b.draw(P::Gui, KEEP, KEEP);
     }
-    b.graph
+    Ok(b.graph)
 }
 
 /// Every shape the vanilla frame can take, with world-only passes only in a
@@ -298,6 +404,7 @@ fn shapes() -> impl Iterator<Item = Shape> {
             outline: bit(3),
             post: bit(4),
             blur: bit(5),
+            native: false,
         };
         let world_only = shape.pack || shape.distant || shape.outline || shape.post;
         (shape.world || !world_only).then_some(shape)
@@ -325,6 +432,9 @@ impl VanillaGraphs {
     /// The executor of `shape`; a main menu frame ignores the world-only
     /// passes.
     pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
+        if shape.native {
+            return None;
+        }
         let shape = if shape.world {
             shape
         } else {
@@ -334,6 +444,51 @@ impl VanillaGraphs {
             }
         };
         self.built.get_mut(&shape)
+    }
+}
+
+/// The world frame of every shape with a native pack's passes, built when
+/// the pack is activated. Each executor makes its GPU objects the first
+/// time its shape draws.
+pub struct NativeGraphs {
+    built: HashMap<Shape, Executor>,
+}
+
+impl NativeGraphs {
+    pub fn new(pack: &FrameGraph) -> Result<Self, String> {
+        let built = shapes()
+            .filter(|s| s.world && !s.pack)
+            .map(|shape| {
+                let shape = Shape {
+                    native: true,
+                    ..shape
+                };
+                let graph = with_native(shape, Some(pack))?;
+                Executor::new(graph, &mode)
+                    .map(|executor| (shape, executor))
+                    .map_err(|e| format!("frame {shape:?} with the pack: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { built })
+    }
+
+    pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
+        self.built.get_mut(&shape)
+    }
+
+    /// Drops every executor's bind groups, and its textures if `textures`.
+    /// The GPU must be done with them.
+    pub fn forget_views(&mut self, device: &crate::renderer::rhi::backend::Device, textures: bool) {
+        for executor in self.built.values_mut() {
+            executor.forget_views(device, textures);
+        }
+    }
+
+    /// Frees every executor's GPU objects, which the GPU must be done with.
+    pub fn destroy(&mut self, device: &crate::renderer::rhi::backend::Device) {
+        for executor in self.built.values_mut() {
+            executor.destroy(device);
+        }
     }
 }
 
@@ -435,22 +590,26 @@ mod tests {
         let depth = id(&graph, DEPTH);
         assert!(pass(&plan, "distant").transitions.contains(&Transition {
             image: depth,
+            mip: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
         let composite = pass(&plan, "distant_composite");
         assert!(composite.transitions.contains(&Transition {
             image: depth,
+            mip: None,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: id(&graph, DISTANT_COLOR),
+            mip: None,
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: id(&graph, DISTANT_DEPTH),
+            mip: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
@@ -516,6 +675,68 @@ mod tests {
         });
         assert_eq!(names(&plan, true), ["panorama", "gui"]);
         assert_eq!(names(&plan, false), ["gui_back"]);
+    }
+
+    /// The fixture pack's passes run after the clouds: the world's render
+    /// pass stores the depth they sample, the scene copy reads the frame,
+    /// the present pass clears it, and the hand reopens it over the depth.
+    #[test]
+    fn a_native_pack_runs_after_the_world() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/ingame/fixtures/shaderpacks/pomme_native");
+        let source = pomme_shader::source::FolderSource::open(&path).expect("the fixture opens");
+        let pack = pomme_shader::native::build(&source).expect("the fixture builds");
+        let mut graphs = NativeGraphs::new(&pack.graph).expect("every shape builds");
+        assert_eq!(graphs.built.len(), 16);
+        let shape = Shape {
+            world: true,
+            native: true,
+            ..Shape::default()
+        };
+        assert!(graphs.get(shape).is_some());
+        let graph = with_native(shape, Some(&pack.graph)).expect("the pack joins");
+        let compiled = compile(&graph).expect("the frame compiles");
+        let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
+        let order: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
+        let clouds = order.iter().position(|n| *n == "clouds").expect("clouds");
+        assert_eq!(
+            order[clouds + 1..clouds + 6],
+            ["pomme:scene", "bright", "blur", "combine", "present"]
+        );
+        assert_eq!(plan.groups[0].depth.map(|d| d.store), Some(StoreOp::Store));
+        let swapchain = id(&graph, SWAPCHAIN);
+        assert!(
+            pass(&plan, "pomme:scene")
+                .transitions
+                .contains(&Transition {
+                    image: swapchain,
+                    mip: None,
+                    from: From::Use(Use::ColorAttachment),
+                    to: Use::CopySrc,
+                })
+        );
+        let present = &plan.groups[pass(&plan, "present").group.expect("it draws").0];
+        assert!(matches!(present.color[0].load, Load::Clear(_)));
+        assert!(pass(&plan, "hand").transitions.contains(&Transition {
+            image: id(&graph, DEPTH),
+            mip: None,
+            from: From::Use(Use::DepthRead),
+            to: Use::DepthAttachment,
+        }));
+        assert_eq!(names(&plan, true).last(), Some(&"hand"));
+        // The shaders' bindings name the joined graph's resources.
+        let present = graph
+            .passes
+            .iter()
+            .find(|p| p.name == "present")
+            .expect("present");
+        let PassKind::Fullscreen { fragment, .. } = present.kind else {
+            panic!("present is full-screen");
+        };
+        assert_eq!(
+            graph.shader(fragment).bindings[1].source,
+            BindingSource::Sampled(present.reads[0])
+        );
     }
 
     #[test]

@@ -1,0 +1,5 @@
+error[E0103]: pass `draw` needs `entry`
+  --> pomme-shader.toml:10:1
+   |
+10 | [[pass]]
+   | ^^^^^^^^

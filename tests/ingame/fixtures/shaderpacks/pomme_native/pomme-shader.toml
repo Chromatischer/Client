@@ -1,0 +1,53 @@
+# A native pack for tests: the scene's bright parts at half resolution,
+# blurred by a compute pass, laid back over the scene. The left half of
+# the frame shows the scene in grey and the bottom tenth of the right half
+# its depth, so a screenshot shows each input.
+format = 1
+id = "pomme_native"
+name = "Pomme native test"
+version = "0.1.0"
+catalog = "1.0"
+
+[resources.bright]
+kind = "texture"
+format = "rgba16float"
+size = "screen / 2"
+
+[resources.blurred]
+kind = "texture"
+format = "rgba16float"
+size = "screen / 2"
+
+[resources.final]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[[pass]]
+name = "bright"
+kind = "fullscreen"
+module = "src/bright.wgsl"
+entry = "bright"
+reads = ["pomme:scene"]
+color = ["bright"]
+
+[[pass]]
+name = "blur"
+kind = "compute"
+module = "src/blur.wgsl"
+entry = "blur"
+reads = ["bright"]
+writes = ["blurred"]
+dispatch = { invocations = "blurred" }
+
+[[pass]]
+name = "combine"
+kind = "fullscreen"
+module = "src/combine.wgsl"
+entry = "combine"
+reads = ["pomme:scene", "pomme:depth", "blurred"]
+color = ["final"]
+
+[[pass]]
+kind = "present"
+source = "final"

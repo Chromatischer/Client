@@ -1,0 +1,4 @@
+@fragment fn main() -> @location(0) vec4f {
+    let color = vec4f(0.0);
+    return color + 1u;
+}

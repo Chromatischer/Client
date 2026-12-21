@@ -1,0 +1,7 @@
+format = 1
+id = "broken"
+name = "Broken"
+version = "0.1.0"
+catalog = "1.0"
+[resources.output
+kind = "texture"

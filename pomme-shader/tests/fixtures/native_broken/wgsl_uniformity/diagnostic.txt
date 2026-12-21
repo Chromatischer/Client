@@ -1,0 +1,8 @@
+error[E0302]: `textureSample` requires uniform control flow; this branch can differ between invocations
+ --> src/main.wgsl:7:16
+  |
+7 |         return textureSample(scene, linear_clamp, input.uv);
+  |                ^^^^^^^^^^^^^
+note: non-uniform control flow starts here
+  --> src/main.wgsl:6:9
+help: move implicit-derivative sampling outside the branch, or use `textureSampleLevel` with an explicit mip level

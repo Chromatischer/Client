@@ -1,0 +1,5 @@
+error[E0302]: operator `+` cannot combine `color` (`vec4<f32>`) and `1u` (`u32`)
+ --> src/main.wgsl:3:12
+  |
+3 |     return color + 1u;
+  |            ^^^^^^^^^^

@@ -157,7 +157,87 @@ fn a_transients_first_write_discards() {
     };
     let compiled = compile(&graph).expect("the graph compiles");
     assert_eq!(compiled.passes[0].color[0].load, LoadOp::Discard);
+    // The second write keeps what the first drew, so the first stores it.
+    assert_eq!(compiled.passes[0].color[0].store, StoreOp::Store);
     assert_eq!(compiled.passes[1].color[0].load, LoadOp::Keep);
+    assert_eq!(compiled.passes[1].color[0].store, StoreOp::Discard);
+}
+
+/// Each mip's first write discards, even after another mip was written.
+#[test]
+fn first_writes_are_per_subresource() {
+    let desc = TextureDesc {
+        mips: Mips::Count(2),
+        ..TextureDesc::screen(Format::Rgba16Float)
+    };
+    let mip = |mip: u32| ColorTarget {
+        target: Access {
+            mip: Some(mip),
+            ..Access::base(ResourceId(0))
+        },
+        load: None,
+        blends: false,
+    };
+    let graph = FrameGraph {
+        resources: vec![
+            texture("bloom", desc),
+            texture("out", TextureDesc::screen(Format::Rgba8Unorm)),
+        ],
+        passes: vec![
+            Pass {
+                color: vec![mip(0)],
+                ..Pass::engine("top")
+            },
+            Pass {
+                reads: vec![Access {
+                    mip: Some(0),
+                    ..Access::whole(ResourceId(0))
+                }],
+                color: vec![mip(1)],
+                ..Pass::engine("down")
+            },
+            Pass {
+                reads: vec![Access::whole(ResourceId(0))],
+                color: vec![color(1, None)],
+                ..Pass::engine("combine")
+            },
+        ],
+        ..FrameGraph::default()
+    };
+    let compiled = compile(&graph).expect("the graph compiles");
+    assert_eq!(compiled.passes[0].color[0].load, LoadOp::Discard);
+    assert_eq!(compiled.passes[1].color[0].load, LoadOp::Discard);
+    assert_eq!(compiled.passes[0].color[0].store, StoreOp::Store);
+    assert_eq!(compiled.passes[1].color[0].store, StoreOp::Store);
+}
+
+/// A pass may not sample the depth it tests: the read and the test would
+/// need one layout that is both.
+#[test]
+fn sampling_a_tested_depth_is_an_error() {
+    let graph = frame(vec![
+        drawing("opaque", CLEAR, CLEAR_DEPTH),
+        Pass {
+            reads: vec![Access::whole(ResourceId(1))],
+            color: vec![color(0, KEEP)],
+            depth: Some(depth(1, false, KEEP)),
+            ..Pass::engine("water")
+        },
+    ]);
+    assert_eq!(codes(&graph), ["E0217"]);
+}
+
+#[test]
+fn a_texture_in_the_swapchain_format_is_an_error() {
+    let graph = FrameGraph {
+        resources: vec![texture("copy", TextureDesc::screen(Format::Swapchain))],
+        passes: vec![Pass {
+            color: vec![color(0, CLEAR)],
+            ..Pass::engine("copy")
+        }],
+        ..FrameGraph::default()
+    };
+    assert_eq!(codes(&graph), ["E0212"]);
 }
 
 #[test]
@@ -183,7 +263,7 @@ fn reading_a_transient_before_it_is_written_is_an_error() {
     ]);
     let errors = compile(&graph).expect_err("read before written");
     assert_eq!(errors[0].code, "E0207");
-    assert!(errors[0].notes.iter().any(|n| n.contains("`late`")));
+    assert!(errors[0].notes.iter().any(|n| n.message.contains("`late`")));
 }
 
 /// A depth target that is only tested keeps its contents, even with a

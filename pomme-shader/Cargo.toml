@@ -1,8 +1,12 @@
 [package]
 name = "pomme-shader"
-description = "The frame graph: its IR, and the compiler that checks a frame's hazards and derives the barriers, clears and attachment operations the renderer records."
+description = "The frame graph and native shader packs: the graph's IR and the compiler that checks a frame's hazards and derives its barriers and attachment operations, and the front end that reads a native pack into that IR with coded diagnostics."
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+# WGSL in, SPIR-V out; the client's naga, so both share one build.
+naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
+# The manifest, with the byte span of every value for diagnostics.
+toml_edit = "0.25"

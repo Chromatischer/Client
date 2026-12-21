@@ -1,0 +1,437 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use pomme_shader::graph::{LoadOp, StoreOp, Use, compile};
+use pomme_shader::ir::*;
+use pomme_shader::native::{self, ENGINE_DEPTH, ENGINE_FRAME, SCENE};
+use pomme_shader::source::{FolderSource, MemorySource};
+
+fn memory(files: &[(&str, &str)]) -> MemorySource {
+    MemorySource::new(
+        files
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
+            .collect(),
+    )
+    .expect("the paths are fine")
+}
+
+const HEADER: &str = r#"format = 1
+id = "test"
+name = "Test"
+version = "0.1.0"
+catalog = "1.0"
+"#;
+
+fn built(files: &[(&str, &str)]) -> native::Pack {
+    let source = memory(files);
+    native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)))
+}
+
+fn pass<'a>(graph: &'a FrameGraph, name: &str) -> &'a Pass {
+    graph
+        .passes
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("no pass `{name}`"))
+}
+
+/// The in-game fixture pack: a full-screen pass over the scene, a compute
+/// pass, a full-screen pass over the scene, the depth and the compute
+/// pass's output, then the present pass.
+#[test]
+fn the_fixture_pack_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/ingame/fixtures/shaderpacks/pomme_native");
+    let source = FolderSource::open(&path).expect("the fixture opens");
+    let pack = native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)));
+    assert_eq!(pack.id, "pomme_native");
+    let graph = &pack.graph;
+    let names: Vec<&str> = graph.passes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, [SCENE, "bright", "blur", "combine", "present"]);
+    let blur = pass(graph, "blur");
+    let PassKind::Compute { shader, dispatch } = &blur.kind else {
+        panic!("blur is a compute pass");
+    };
+    assert_eq!(graph.shader(*shader).workgroup_size, [8, 8, 1]);
+    assert!(matches!(dispatch, Dispatch::Invocations(_)));
+    let combine = graph.shader(match pass(graph, "combine").kind {
+        PassKind::Fullscreen { fragment, .. } => fragment,
+        _ => panic!("combine is full-screen"),
+    });
+    let sources: Vec<&BindingSource> = combine.bindings.iter().map(|b| &b.source).collect();
+    assert!(sources.contains(&&BindingSource::Engine(EngineBinding::LinearClamp)));
+    assert_eq!(
+        combine.bindings.iter().filter(|b| b.group == 1).count(),
+        3,
+        "scene, depth and blurred"
+    );
+    let engine: Vec<&str> = graph
+        .resources
+        .iter()
+        .filter_map(|r| match &r.kind {
+            ResourceKind::Engine { name, .. } => Some(name.as_str()),
+            ResourceKind::Texture(_) => None,
+        })
+        .collect();
+    assert_eq!(engine, [ENGINE_FRAME, ENGINE_DEPTH]);
+    // The SPIR-V entry point is `main`, as the RHI expects.
+    let spirv = &graph.shader(*shader).spirv;
+    let words: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert!(words.windows(5).any(|w| w == b"main\0"));
+}
+
+/// The scene copy is the first pass, the present pass clears the frame and
+/// is last, and a transient written whole by a compute pass discards.
+#[test]
+fn the_compiled_pack_copies_the_scene_and_presents_last() {
+    let pack = built(&[
+        (
+            "pomme-shader.toml",
+            &format!(
+                "{HEADER}{}",
+                r#"
+[resources.a]
+kind = "texture"
+format = "rgba16float"
+size = "screen"
+mips = 2
+
+[resources.b]
+kind = "texture"
+format = "rgba16float"
+size = ["screen / 2", "screen / 2"]
+
+[[pass]]
+name = "seed"
+kind = "fullscreen"
+module = "src/main.wgsl"
+entry = "seed"
+reads = ["pomme:scene"]
+color = ["a"]
+
+[[pass]]
+name = "shrink"
+kind = "copy"
+from = "a"
+to = { resource = "a", mip = 1 }
+
+[[pass]]
+name = "grow"
+kind = "compute"
+module = "src/grow.wgsl"
+entry = "grow"
+reads = [{ resource = "a", mip = 1 }]
+writes = ["b"]
+dispatch = [60, 34, 1]
+
+[[pass]]
+kind = "present"
+source = "b"
+encoding = "linear"
+"#
+            ),
+        ),
+        (
+            "src/main.wgsl",
+            r#"#import pomme::fullscreen::Input
+#import pomme::frame::frame
+#import pomme::pass::target_size
+#import pack::pass::scene
+
+@fragment fn seed(input: Input) -> @location(0) vec4f {
+    return textureLoad(scene, vec2i(input.frag.xy), 0) * f32(frame.index % 2u) * target_size().x;
+}
+"#,
+        ),
+        (
+            "src/grow.wgsl",
+            r#"#import pack::pass::{a, b}
+
+@compute @workgroup_size(16, 16, 1)
+fn grow(@builtin(global_invocation_id) id: vec3u) {
+    textureStore(b, id.xy, textureLoad(a, vec2i(id.xy), 0));
+}
+"#,
+        ),
+    ]);
+    let graph = &pack.graph;
+    let names: Vec<&str> = graph.passes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, [SCENE, "seed", "shrink", "grow", "present"]);
+    let seed = match pass(graph, "seed").kind {
+        PassKind::Fullscreen { fragment, .. } => graph.shader(fragment),
+        _ => panic!("seed is full-screen"),
+    };
+    assert_eq!(seed.push_constants, 16);
+    assert!(
+        seed.bindings
+            .iter()
+            .any(|b| b.source == BindingSource::Engine(EngineBinding::Frame))
+    );
+    let compiled = compile(graph).expect("the pack's graph compiles");
+    let present = compiled.passes.last().expect("a pass");
+    assert!(matches!(present.color[0].load, LoadOp::Clear(_)));
+    assert_eq!(present.color[0].store, StoreOp::Store);
+    // The copy reads mip 0, which the seed pass stored for it.
+    assert_eq!(compiled.passes[1].color[0].store, StoreOp::Store);
+    let grow = &compiled.passes[3];
+    assert!(
+        grow.barriers
+            .iter()
+            .any(|b| b.from == Use::CopyDst && b.to == Use::ComputeRead)
+    );
+    assert!(
+        grow.barriers
+            .iter()
+            .any(|b| b.from == Use::Undefined && b.to == Use::StorageWrite)
+    );
+}
+
+/// Each broken pack reports exactly its one expected code, at the place
+/// `diagnostic.txt` shows. `UPDATE_SHADER_GOLDENS=1` rewrites the goldens.
+#[test]
+fn broken_packs_explain_themselves() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_broken");
+    let mut paths: Vec<_> = std::fs::read_dir(&root)
+        .expect("the fixtures are there")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| p.is_dir())
+        .collect();
+    paths.sort();
+    assert!(paths.len() >= 20);
+    let mut failures = Vec::new();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let expected = std::fs::read_to_string(path.join("expected-code")).expect("expected-code");
+        let source = FolderSource::open(&path).expect("the pack opens");
+        let diagnostics = match native::build(&source) {
+            Ok(_) => {
+                failures.push(format!("{name}: built"));
+                continue;
+            }
+            Err(d) => d,
+        };
+        let rendered = native::render(&diagnostics, &source);
+        let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+        if codes != [expected.trim()] {
+            failures.push(format!(
+                "{name}: expected {}, got {codes:?}\n{rendered}",
+                expected.trim()
+            ));
+            continue;
+        }
+        let golden = path.join("diagnostic.txt");
+        if std::env::var_os("UPDATE_SHADER_GOLDENS").is_some() {
+            std::fs::write(&golden, &rendered).expect("the golden is written");
+        }
+        let want = std::fs::read_to_string(&golden).unwrap_or_default();
+        if rendered != want {
+            failures.push(format!("{name}: the diagnostic changed:\n{rendered}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// A pack's own resources can't use the engine's names, and only the
+/// present pass writes the frame.
+#[test]
+fn engine_images_are_read_only() {
+    let source = memory(&[(
+        "pomme-shader.toml",
+        &format!(
+            "{HEADER}{}",
+            r#"
+[[pass]]
+name = "copy"
+kind = "copy"
+from = "pomme:depth"
+to = "pomme:scene"
+
+[[pass]]
+kind = "present"
+source = "pomme:scene"
+"#
+        ),
+    )]);
+    let diagnostics = native::build(&source).expect_err("it writes an engine image");
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["E0212"]);
+    let span = diagnostics[0].span.as_ref().expect("a place");
+    assert_eq!((span.file.as_str(), span.line), ("pomme-shader.toml", 11));
+}
+
+/// What `render` prints: the code, the message, the line with carets, and
+/// the help.
+#[test]
+fn diagnostics_render_like_rustc() {
+    let source = memory(&[("pomme-shader.toml", "format = 1\nid = \"x\"\n")]);
+    let diagnostics = native::build(&source).expect_err("much is missing");
+    let rendered = native::render(&diagnostics, &source);
+    assert!(
+        rendered.contains("error[E0103]: the manifest needs `catalog`"),
+        "{rendered}"
+    );
+    let files: BTreeMap<String, String> = BTreeMap::new();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| d.render(&files).starts_with("error[E01"))
+    );
+}
+
+/// The codes a pack with `manifest` (after the header) and `src/main.wgsl`
+/// reports, or none if it builds.
+fn codes(manifest: &str, wgsl: &str) -> Vec<&'static str> {
+    let source = memory(&[
+        ("pomme-shader.toml", &format!("{HEADER}{manifest}")),
+        ("src/main.wgsl", wgsl),
+    ]);
+    match native::build(&source) {
+        Ok(_) => Vec::new(),
+        Err(d) => {
+            eprintln!("{}", native::render(&d, &source));
+            d.iter().map(|d| d.code).collect()
+        }
+    }
+}
+
+/// One full-screen pass into `output`, then the present pass.
+const DRAW: &str = r#"
+[resources.output]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[[pass]]
+name = "draw"
+kind = "fullscreen"
+module = "src/main.wgsl"
+entry = "main"
+color = ["output"]
+
+[[pass]]
+kind = "present"
+source = "output"
+"#;
+
+/// `let` chains that double their uses, and calls that fan out like a
+/// diamond, are explained in linear time: a pack can't hang the client.
+#[test]
+fn uniformity_checks_are_linear() {
+    let mut doubling = String::from(
+        "#import pomme::frame::frame\n@fragment fn main() -> @location(0) vec4f {\n    let x0 = frame.seconds;\n",
+    );
+    for i in 1..=48 {
+        doubling.push_str(&format!("    let x{i} = x{} + x{};\n", i - 1, i - 1));
+    }
+    doubling.push_str(
+        "    if (x48 > 0.0) {\n        return vec4f(1.0);\n    }\n    return vec4f(0.0);\n}\n",
+    );
+    assert_eq!(codes(DRAW, &doubling), Vec::<&str>::new());
+
+    let mut diamond = String::from("fn g48() -> f32 {\n    return 1.0;\n}\n");
+    for i in (0..48).rev() {
+        diamond.push_str(&format!(
+            "fn g{i}() -> f32 {{\n    return g{}() + g{}();\n}}\n",
+            i + 1,
+            i + 1
+        ));
+    }
+    diamond.push_str("@fragment fn main() -> @location(0) vec4f {\n    return vec4f(g0());\n}\n");
+    assert_eq!(codes(DRAW, &diamond), Vec::<&str>::new());
+}
+
+/// Calls whose argument uniformity doubles at each level would give 2^28
+/// patterns; past a budget the check stays bounded and still sound.
+#[test]
+fn uniformity_argument_patterns_are_bounded() {
+    const LEVELS: usize = 28;
+    let chain = |bottom: &str| {
+        let params: Vec<_> = (0..LEVELS).map(|i| format!("p{i}: f32")).collect();
+        let params = params.join(", ");
+        let mut wgsl = String::from(
+            "#import pomme::fullscreen::Input\n#import pomme::samplers::linear_clamp\n#import pack::pass::scene\n",
+        );
+        wgsl.push_str(&format!(
+            "fn g{LEVELS}({params}) -> f32 {{\n{bottom}    return 1.0;\n}}\n"
+        ));
+        for level in (0..LEVELS).rev() {
+            let pass = |uniform: bool| {
+                let args: Vec<_> = (0..LEVELS)
+                    .map(|i| {
+                        if uniform && i == level {
+                            "0.0".to_owned()
+                        } else {
+                            format!("p{i}")
+                        }
+                    })
+                    .collect();
+                format!("g{}({})", level + 1, args.join(", "))
+            };
+            wgsl.push_str(&format!(
+                "fn g{level}({params}) -> f32 {{\n    return {} + {};\n}}\n",
+                pass(true),
+                pass(false)
+            ));
+        }
+        let varying = vec!["input.uv.x"; LEVELS].join(", ");
+        wgsl.push_str(&format!(
+            "@fragment fn main(input: Input) -> @location(0) vec4f {{\n    return vec4f(g0({varying}));\n}}\n"
+        ));
+        wgsl
+    };
+    let reads = DRAW.replace(
+        "color = [\"output\"]",
+        "reads = [\"pomme:scene\"]\ncolor = [\"output\"]",
+    );
+    assert_eq!(codes(&reads, &chain("")), Vec::<&str>::new());
+    // The last argument is never made uniform, so this sample always diverges.
+    let last = LEVELS - 1;
+    let sample = format!(
+        "    if (p{last} > 0.5) {{\n        let s = textureSample(scene, linear_clamp, vec2f(0.5));\n    }}\n"
+    );
+    assert_eq!(codes(&reads, &chain(&sample)), ["E0302"]);
+}
+
+/// Push constants are the engine's.
+#[test]
+fn pack_push_constants_are_refused() {
+    let wgsl = "var<immediate> mine: array<vec4f, 64>;\n@fragment fn main() -> @location(0) vec4f {\n    return mine[0];\n}\n";
+    assert_eq!(codes(DRAW, wgsl), ["E0405"]);
+}
+
+const OK: &str = "@fragment fn main() -> @location(0) vec4f {\n    return vec4f(1.0);\n}\n";
+
+#[test]
+fn manifest_limits_and_ranges_are_checked() {
+    // A mip past what any texture has, which once wrapped around.
+    let far = DRAW.replace(
+        "color = [\"output\"]",
+        "color = [{ resource = \"output\", mip = 4294967296 }]",
+    );
+    assert_eq!(codes(&far, OK), ["E0214"]);
+    // A full chain on a texture sized by the frame.
+    let full = DRAW.replace("size = \"screen\"", "size = \"screen\"\nmips = \"full\"");
+    assert_eq!(codes(&full, OK), ["E0106"]);
+    // `present` names the present pass.
+    let named = DRAW.replace("name = \"draw\"", "name = \"present\"");
+    assert_eq!(codes(&named, OK), ["E0106"]);
+    // An invalid target is reported once, not also as missing.
+    let invalid = DRAW.replace("color = [\"output\"]", "color = [123]");
+    assert_eq!(codes(&invalid, OK), ["E0106"]);
+    // Too many reads for one pass.
+    let reads: Vec<String> = (0..17).map(|_| "\"pomme:scene\"".to_owned()).collect();
+    let many = DRAW.replace(
+        "color = [\"output\"]",
+        &format!("reads = [{}]\ncolor = [\"output\"]", reads.join(", ")),
+    );
+    assert_eq!(codes(&many, OK), ["E0703"]);
+    // Too many reads and no targets are both reported.
+    let both = DRAW.replace(
+        "color = [\"output\"]",
+        &format!("reads = [{}]", reads.join(", ")),
+    );
+    let mut found = codes(&both, OK);
+    found.sort_unstable();
+    assert_eq!(found, ["E0103", "E0703"]);
+}

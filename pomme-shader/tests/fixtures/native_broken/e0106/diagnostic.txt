@@ -1,0 +1,5 @@
+error[E0106]: `format` must be one of `r8unorm`, `rg8unorm`, `rgba8unorm`, `rgba16unorm`, `rgb10a2unorm`, `r16float`, `rg16float`, `rgba16float`, `r32float`, `rg32float`, `rgba32float`, `rg11b10float`, `depth32float`, not `rgba8888`
+ --> pomme-shader.toml:8:10
+  |
+8 | format = "rgba8888"
+  |          ^^^^^^^^^^

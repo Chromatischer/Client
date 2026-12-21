@@ -212,6 +212,36 @@ impl Device {
         let _ = self.raw.wait_idle();
     }
 
+    /// Whether optimally tiled `format` textures support every use in
+    /// `usage`, copies as blits, and linear filtering if `filter`.
+    pub fn supports(&self, format: TextureFormat, usage: TextureUsages, filter: bool) -> bool {
+        let features = self
+            .physical_device
+            .get_format_properties(texture_format(format))
+            .optimal_tiling_features;
+        let attachment = match format {
+            TextureFormat::Depth32Float => vk::FormatFeatureFlags::DepthStencilAttachment,
+            _ => vk::FormatFeatureFlags::ColorAttachment,
+        };
+        let needed = [
+            (
+                TextureUsages::TEXTURE_BINDING,
+                vk::FormatFeatureFlags::SampledImage,
+            ),
+            (TextureUsages::RENDER_ATTACHMENT, attachment),
+            (
+                TextureUsages::STORAGE_BINDING,
+                vk::FormatFeatureFlags::StorageImage,
+            ),
+            (TextureUsages::COPY_SRC, vk::FormatFeatureFlags::BlitSrc),
+            (TextureUsages::COPY_DST, vk::FormatFeatureFlags::BlitDst),
+        ];
+        needed
+            .into_iter()
+            .all(|(use_, feature)| !usage.contains(use_) || features.contains(feature))
+            && (!filter || features.contains(vk::FormatFeatureFlags::SampledImageFilterLinear))
+    }
+
     /// Drops the framebuffers holding any of `textures`, made outside the RHI
     /// and about to be destroyed. [`Texture::destroy`] does this itself.
     pub fn forget_targets(&self, textures: &[TextureHandle]) {
@@ -739,6 +769,7 @@ fn texture_usage_flags(usage: TextureUsages, format: TextureFormat) -> vk::Image
             (TextureUsages::COPY_DST, vk::ImageUsageFlags::TransferDst),
             (TextureUsages::TEXTURE_BINDING, vk::ImageUsageFlags::Sampled),
             (TextureUsages::RENDER_ATTACHMENT, attachment),
+            (TextureUsages::STORAGE_BINDING, vk::ImageUsageFlags::Storage),
         ],
         |bit| usage.contains(bit),
     )
@@ -788,14 +819,15 @@ pub fn try_create_sampler(device: &Device, desc: &SamplerDesc) -> Result<Sampler
         .map_err(|error| format!("failed to create sampler: {error}"))
 }
 
-/// What one binding of a bind group points at. Views must be in
-/// `ShaderReadOnlyOptimal` layout.
+/// What one binding of a bind group points at. Sampled views must be in
+/// `ShaderReadOnlyOptimal` layout, storage views in `General`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BindingResource {
     UniformBuffer { buffer: BufferHandle, size: u64 },
     StorageBuffer { buffer: BufferHandle, size: u64 },
     Texture(TextureHandle),
     Sampler(Sampler),
+    StorageTexture(TextureHandle),
 }
 
 impl BindingResource {
@@ -819,6 +851,7 @@ impl BindingResource {
             Self::StorageBuffer { .. } => BindingType::StorageBuffer,
             Self::Texture(_) => BindingType::Texture,
             Self::Sampler(_) => BindingType::Sampler,
+            Self::StorageTexture(_) => BindingType::StorageTexture,
         }
     }
 }
@@ -833,6 +866,11 @@ fn write_bind_group(
         sampler,
         image_view,
         image_layout: vk::ImageLayout::ShaderReadOnlyOptimal,
+    };
+    let storage = |image_view| vk::DescriptorImageInfo {
+        image_view,
+        image_layout: vk::ImageLayout::General,
+        ..Default::default()
     };
     // Every write gets both infos so their addresses are fixed before the
     // writes point at them.
@@ -856,6 +894,9 @@ fn write_bind_group(
                 vk::DescriptorBufferInfo::default(),
                 image(vk::ImageView::null(), sampler.0),
             ),
+            BindingResource::StorageTexture(texture) => {
+                (vk::DescriptorBufferInfo::default(), storage(texture.view))
+            }
         })
         .collect();
     let writes: Vec<_> = bindings
@@ -957,7 +998,18 @@ pub fn create_compute_pipeline(
     label: &str,
     shader: &[u8],
 ) -> ComputePipeline {
-    let module = shader_module(device, shader);
+    try_create_compute_pipeline(device, layout, shader)
+        .unwrap_or_else(|e| panic!("failed to create {label} pipeline: {e}"))
+}
+
+/// [`create_compute_pipeline`] for a shader that may not be valid, such as
+/// a shader pack's.
+pub fn try_create_compute_pipeline(
+    device: &Device,
+    layout: PipelineLayout,
+    shader: &[u8],
+) -> Result<ComputePipeline, String> {
+    let module = try_shader_module(device, shader)?;
     let info = vk::ComputePipelineCreateInfo {
         stage: vk::PipelineShaderStageCreateInfo {
             stage: vk::ShaderStageFlags::Compute,
@@ -969,17 +1021,15 @@ pub fn create_compute_pipeline(
         ..Default::default()
     };
     let mut raw = vk::Pipeline::null();
-    device
-        .raw
-        .create_compute_pipelines(
-            vk::PipelineCache::null(),
-            slice::from_ref(&info),
-            None,
-            slice::from_mut(&mut raw),
-        )
-        .unwrap_or_else(|e| panic!("failed to create {label} pipeline: {e:?}"));
+    let created = device.raw.create_compute_pipelines(
+        vk::PipelineCache::null(),
+        slice::from_ref(&info),
+        None,
+        slice::from_mut(&mut raw),
+    );
     device.raw.destroy_shader_module(module, None);
-    ComputePipeline { raw, layout }
+    created.map_err(|e| format!("{e:?}"))?;
+    Ok(ComputePipeline { raw, layout })
 }
 
 pub type PipelineTargets = super::PipelineTargets<vk::Format>;
@@ -1183,17 +1233,22 @@ impl TextureUse {
             Self::CopySrc | Self::DepthCopySrc => vk::ImageLayout::TransferSrcOptimal,
             Self::CopyDst | Self::DepthCopyDst => vk::ImageLayout::TransferDstOptimal,
             Self::ShaderRead | Self::ComputeRead => vk::ImageLayout::ShaderReadOnlyOptimal,
+            Self::Storage => vk::ImageLayout::General,
             Self::ColorAttachment => vk::ImageLayout::ColorAttachmentOptimal,
             Self::Present => vk::ImageLayout::PresentSrcKHR,
             Self::DepthAttachment => vk::ImageLayout::DepthStencilAttachmentOptimal,
-            Self::DepthRead => vk::ImageLayout::ShaderReadOnlyOptimal,
+            Self::DepthRead | Self::DepthComputeRead => vk::ImageLayout::ShaderReadOnlyOptimal,
         }
     }
 
     fn is_depth(self) -> bool {
         matches!(
             self,
-            Self::DepthAttachment | Self::DepthRead | Self::DepthCopySrc | Self::DepthCopyDst
+            Self::DepthAttachment
+                | Self::DepthRead
+                | Self::DepthComputeRead
+                | Self::DepthCopySrc
+                | Self::DepthCopyDst
         )
     }
 
@@ -1226,8 +1281,12 @@ impl TextureUse {
                 vk::AccessFlags::ShaderRead,
                 vk::PipelineStageFlags::VertexShader | vk::PipelineStageFlags::FragmentShader,
             ),
-            Self::ComputeRead => (
+            Self::ComputeRead | Self::DepthComputeRead => (
                 vk::AccessFlags::ShaderRead,
+                vk::PipelineStageFlags::ComputeShader,
+            ),
+            Self::Storage => (
+                vk::AccessFlags::ShaderRead | vk::AccessFlags::ShaderWrite,
                 vk::PipelineStageFlags::ComputeShader,
             ),
             Self::DepthAttachment => (
@@ -1237,7 +1296,7 @@ impl TextureUse {
                     | vk::PipelineStageFlags::LateFragmentTests,
             ),
             Self::ColorAttachment => (
-                vk::AccessFlags::ColorAttachmentWrite,
+                vk::AccessFlags::ColorAttachmentRead | vk::AccessFlags::ColorAttachmentWrite,
                 vk::PipelineStageFlags::ColorAttachmentOutput,
             ),
             Self::Present => (
@@ -1563,7 +1622,7 @@ impl CommandEncoder {
         push: &[u8],
         groups: [u32; 3],
     ) {
-        self.bind_compute(pipeline, group, push);
+        self.bind_compute(pipeline, &[group], push);
         self.cmd.dispatch(groups[0], groups[1], groups[2]);
     }
 
@@ -1577,18 +1636,34 @@ impl CommandEncoder {
         buffer: BufferHandle,
         offset: u64,
     ) {
-        self.bind_compute(pipeline, group, push);
+        self.bind_compute(pipeline, &[group], push);
         self.cmd.dispatch_indirect(buffer.0, offset);
     }
 
-    fn bind_compute(&self, pipeline: &ComputePipeline, group: BindGroup, push: &[u8]) {
+    /// As [`Self::dispatch`], with `groups` bound from index 0.
+    pub fn dispatch_groups(
+        &self,
+        pipeline: &ComputePipeline,
+        groups: &[BindGroup],
+        push: &[u8],
+        counts: [u32; 3],
+    ) {
+        self.bind_compute(pipeline, groups, push);
+        self.cmd.dispatch(counts[0], counts[1], counts[2]);
+    }
+
+    fn bind_compute(&self, pipeline: &ComputePipeline, groups: &[BindGroup], push: &[u8]) {
         self.cmd
             .bind_pipeline(vk::PipelineBindPoint::Compute, pipeline.raw);
+        let mut raw = [vk::DescriptorSet::null(); MAX_BIND_GROUPS];
+        for (raw, group) in raw.iter_mut().zip(groups) {
+            *raw = group.raw;
+        }
         self.cmd.bind_descriptor_sets(
             vk::PipelineBindPoint::Compute,
             pipeline.layout.0,
             0,
-            &[group.raw],
+            &raw[..groups.len()],
             &[],
         );
         if !push.is_empty() {
@@ -1888,6 +1963,7 @@ fn descriptor_type(ty: BindingType) -> vk::DescriptorType {
         BindingType::StorageBuffer => vk::DescriptorType::StorageBuffer,
         BindingType::Texture => vk::DescriptorType::SampledImage,
         BindingType::Sampler => vk::DescriptorType::Sampler,
+        BindingType::StorageTexture => vk::DescriptorType::StorageImage,
     }
 }
 
@@ -2591,6 +2667,7 @@ impl BindGroupPools {
             BindingType::StorageBuffer,
             BindingType::Texture,
             BindingType::Sampler,
+            BindingType::StorageTexture,
         ]
         .map(|ty| vk::DescriptorPoolSize {
             ty: descriptor_type(ty),
@@ -2615,10 +2692,6 @@ impl BindGroupPools {
             device.destroy_descriptor_pool(pool, None);
         }
     }
-}
-
-fn shader_module(device: &Device, spirv: &[u8]) -> vk::ShaderModule {
-    try_shader_module(device, spirv).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn try_shader_module(device: &Device, spirv: &[u8]) -> Result<vk::ShaderModule, String> {
