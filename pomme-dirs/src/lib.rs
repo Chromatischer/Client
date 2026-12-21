@@ -8,6 +8,7 @@
 //!   bedrock/<tag>/        Bedrock's resource pack, for the Bedrock theme
 //!   profiles/<name>/      options, servers, saves, packs and mods
 //!   cache/<version>/      rebuildable, safe to delete
+//!   cache/pipelines/      shader packs' pipeline caches, safe to delete
 //!   launcher/             left by the old launcher
 //! ```
 
@@ -61,6 +62,11 @@ impl Layout {
 
     pub fn cache(&self, version: &str) -> PathBuf {
         self.root.join("cache").join(version)
+    }
+
+    /// Shader packs' pipeline caches, one file per pack.
+    pub fn pipeline_cache(&self) -> PathBuf {
+        self.root.join("cache").join("pipelines")
     }
 
     /// Native libraries the client carries and unpacks to load.

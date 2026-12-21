@@ -61,6 +61,12 @@ pub type Format = vk::Format;
 /// The GPU and what every resource is made with: its memory allocator, the
 /// queue and command pool one-off uploads go through, and the render pass
 /// cache. WebGPU's `GPUDevice` with its queue.
+///
+/// Shader pack workers make shader modules, bind group and pipeline layouts
+/// and pipelines with it while the render thread draws. Vulkan synchronises
+/// those calls itself; the render pass cache they read is behind a lock.
+/// Workers allocate no memory or bind groups and never touch the queue or
+/// command pool, which stay the render thread's.
 pub struct Device {
     raw: vk::Device,
     allocator: ManuallyDrop<Mutex<Allocator>>,
@@ -83,6 +89,89 @@ pub struct Device {
     memory_types: Vec<(vk::MemoryPropertyFlags, usize)>,
     /// Each heap's size, in bytes.
     heap_sizes: Vec<u64>,
+    /// What a pipeline cache made on this device and driver is valid for.
+    pub identity: DeviceIdentity,
+}
+
+/// The GPU and driver a pipeline cache belongs to, as
+/// `VkPipelineCacheHeaderVersionOne` names them, and the driver's version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE as usize],
+}
+
+/// A driver's compiled pipelines, which pipelines made with it reuse and
+/// add to. A shader pack's worker makes one per build from what was saved
+/// for the pack, makes the pack's pipelines with it, saves it and frees it:
+/// one thread uses it at a time.
+pub struct PipelineCache {
+    raw: vk::PipelineCache,
+}
+
+impl PipelineCache {
+    /// A cache starting from `data`, which a cache of this device and driver
+    /// saved; anything else starts it empty, as a driver may crash on
+    /// foreign or damaged data rather than refuse it. Also says whether it
+    /// started from `data`.
+    pub fn new(device: &Device, data: &[u8]) -> Result<(Self, bool), String> {
+        let fits = pipeline_cache_fits(data, &device.identity);
+        if !fits && !data.is_empty() {
+            tracing::info!("Discarding a pipeline cache another GPU or driver made");
+        }
+        let create = |data: &[u8]| {
+            device.raw.create_pipeline_cache(
+                &vk::PipelineCacheCreateInfo {
+                    initial_data_size: data.len(),
+                    initial_data: if data.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        data.as_ptr().cast()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        // A driver may still refuse data it wrote, as after an update.
+        let started = fits.then(|| create(data).ok()).flatten();
+        let used = started.is_some();
+        let raw = match started {
+            Some(raw) => raw,
+            None => create(&[]).map_err(|e| format!("cannot make a pipeline cache: {e:?}"))?,
+        };
+        Ok((Self { raw }, used && !data.is_empty()))
+    }
+
+    /// What the cache holds, to start a later one from.
+    pub fn data(&self, device: &Device) -> Result<Vec<u8>, String> {
+        device
+            .raw
+            .get_pipeline_cache_data(self.raw)
+            .map_err(|e| format!("cannot read the pipeline cache: {e:?}"))
+    }
+
+    pub fn destroy(self, device: &Device) {
+        device.raw.destroy_pipeline_cache(self.raw, None);
+    }
+}
+
+/// Whether `data` starts with a `VkPipelineCacheHeaderVersionOne` naming
+/// the device and driver of `identity`; a truncated or foreign header fails.
+fn pipeline_cache_fits(data: &[u8], identity: &DeviceIdentity) -> bool {
+    const HEADER_SIZE: usize = 16 + vk::UUID_SIZE as usize;
+    if data.len() < HEADER_SIZE {
+        return false;
+    }
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("4 bytes"));
+    // The header's length field counts the header itself.
+    (HEADER_SIZE..=data.len()).contains(&(word(0) as usize))
+        && word(4) == vk::PipelineCacheHeaderVersion::One as u32
+        && word(8) == identity.vendor_id
+        && word(12) == identity.device_id
+        && data[16..HEADER_SIZE] == identity.pipeline_cache_uuid
 }
 
 /// Memory heaps' budget for this process and what it uses of them, in bytes.
@@ -122,7 +211,14 @@ impl Device {
         } else {
             u64::MAX
         };
+        let identity = DeviceIdentity {
+            vendor_id: properties.vendor_id,
+            device_id: properties.device_id,
+            driver_version: properties.driver_version,
+            pipeline_cache_uuid: properties.pipeline_cache_uuid,
+        };
         Self {
+            identity,
             raw,
             allocator: ManuallyDrop::new(Mutex::new(allocator)),
             queue,
@@ -998,14 +1094,15 @@ pub fn create_compute_pipeline(
     label: &str,
     shader: &[u8],
 ) -> ComputePipeline {
-    try_create_compute_pipeline(device, layout, shader)
+    try_create_compute_pipeline(device, None, layout, shader)
         .unwrap_or_else(|e| panic!("failed to create {label} pipeline: {e}"))
 }
 
 /// [`create_compute_pipeline`] for a shader that may not be valid, such as
-/// a shader pack's.
+/// a shader pack's, made through `cache` if there is one.
 pub fn try_create_compute_pipeline(
     device: &Device,
+    cache: Option<&PipelineCache>,
     layout: PipelineLayout,
     shader: &[u8],
 ) -> Result<ComputePipeline, String> {
@@ -1022,7 +1119,7 @@ pub fn try_create_compute_pipeline(
     };
     let mut raw = vk::Pipeline::null();
     let created = device.raw.create_compute_pipelines(
-        vk::PipelineCache::null(),
+        cache.map_or(vk::PipelineCache::null(), |c| c.raw),
         slice::from_ref(&info),
         None,
         slice::from_mut(&mut raw),
@@ -1040,14 +1137,15 @@ pub fn create_render_pipeline(
     layout: PipelineLayout,
     desc: &RenderPipelineDesc,
 ) -> RenderPipeline {
-    try_create_render_pipeline(device, targets, layout, desc)
+    try_create_render_pipeline(device, None, targets, layout, desc)
         .unwrap_or_else(|e| panic!("failed to create {} pipeline: {e}", desc.label))
 }
 
 /// [`create_render_pipeline`] for shaders that may not be valid, such as a
-/// shader pack's.
+/// shader pack's, made through `cache` if there is one.
 pub fn try_create_render_pipeline(
     device: &Device,
+    cache: Option<&PipelineCache>,
     targets: PipelineTargets,
     layout: PipelineLayout,
     desc: &RenderPipelineDesc,
@@ -1210,7 +1308,7 @@ pub fn try_create_render_pipeline(
 
     let mut pipeline = vk::Pipeline::null();
     let created = device.raw.create_graphics_pipelines(
-        vk::PipelineCache::null(),
+        cache.map_or(vk::PipelineCache::null(), |c| c.raw),
         &pipeline_info,
         None,
         slice::from_mut(&mut pipeline),

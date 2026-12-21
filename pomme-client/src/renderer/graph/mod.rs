@@ -141,6 +141,31 @@ impl Executor {
         }
     }
 
+    /// Makes the pipelines of the graph's shader passes ahead of its first
+    /// frame, through `cache`, for the formats `engine` gives the engine's
+    /// images by name. A shader pack's worker calls it while the render
+    /// thread draws (see [`gpu::Gpu::make_pipelines`]).
+    pub fn make_pipelines(
+        &mut self,
+        device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
+        engine: &dyn Fn(&str) -> Option<backend::Format>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        let Some(gpu) = &mut self.gpu else {
+            return Ok(());
+        };
+        let graph = &self.graph;
+        // Before a render pass is made for a format the device can't draw
+        // into, which would fail outright.
+        gpu::check_formats(device, graph)?;
+        let format = |id: ResourceId| match &graph.resources.get(id.0 as usize)?.kind {
+            ResourceKind::Engine { name, .. } => engine(name),
+            ResourceKind::Texture(_) => None,
+        };
+        gpu.make_pipelines(device, cache, graph, &format, Some(cancel))
+    }
+
     /// Frees what the executor made on the GPU, which must be done with it.
     pub fn destroy(&mut self, device: &backend::Device) {
         if let Some(gpu) = &mut self.gpu {

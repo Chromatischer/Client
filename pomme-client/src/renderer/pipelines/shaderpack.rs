@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 
@@ -29,6 +30,9 @@ use crate::shaderpack::programs::{Gbuffers, Stage};
 use crate::shaderpack::uniforms::CustomUniforms;
 use crate::shaderpack::{self, CompiledProgram, PackError, ProgramText, ShaderPack};
 use crate::world::block::model::CardinalLightType;
+
+/// What a build stopped by a newer selection reports.
+const CANCELLED: &str = "the build was cancelled";
 
 /// Buffers a pack can name, `colortex0` to `colortex31`.
 const BUFFERS: usize = 32;
@@ -335,8 +339,60 @@ struct Program {
 }
 
 impl Program {
+    /// Gives a program its uniform buffers, and its uniform sets over them
+    /// and `frame_buffers`, one per frame in flight.
+    fn bind_uniforms(
+        &mut self,
+        device: &rhi::backend::Device,
+        frame_buffers: &[rhi::backend::Buffer],
+    ) {
+        let uniform_size = u64::from(self.compiled.interface.uniform_size);
+        self.uniform_buffers = util::create_per_frame_host_buffers(
+            device,
+            uniform_size,
+            rhi::BufferUsages::UNIFORM,
+            "pack_uniforms",
+        );
+        self.uniform_sets = (0..MAX_FRAMES_IN_FLIGHT)
+            .map(|frame| {
+                device.create_bind_group(
+                    self.uniform_layout,
+                    &[
+                        (
+                            0,
+                            rhi::backend::BindingResource::uniform(
+                                &self.uniform_buffers[frame],
+                                uniform_size,
+                            ),
+                        ),
+                        (
+                            1,
+                            rhi::backend::BindingResource::uniform(
+                                &frame_buffers[frame],
+                                size_of::<FrameUniform>() as u64,
+                            ),
+                        ),
+                    ],
+                )
+            })
+            .collect();
+    }
+
     fn destroy_sampler_sets(&mut self, device: &rhi::backend::Device) {
         util::destroy_bind_groups(device, self.sampler_sets.drain(..).map(|(_, set)| set));
+    }
+
+    fn destroy(mut self, device: &rhi::backend::Device) {
+        self.pipeline.destroy(device);
+        if let Some(variant) = self.variant {
+            variant.destroy(device);
+        }
+        self.layout.destroy(device);
+        util::destroy_buffers(device, &mut self.uniform_buffers);
+        util::destroy_bind_groups(device, self.uniform_sets.drain(..));
+        self.destroy_sampler_sets(device);
+        self.uniform_layout.destroy(device);
+        self.sampler_layout.destroy(device);
     }
 }
 
@@ -379,9 +435,7 @@ enum Clear {
 }
 
 pub struct PackRenderer {
-    dimension: String,
     extent: rhi::Extent,
-    swapchain_targets: rhi::backend::PipelineTargets,
     buffers: BTreeMap<u8, Buffer>,
     /// `depthtex0`: everything drawn.
     depth: rhi::backend::Texture,
@@ -399,8 +453,6 @@ pub struct PackRenderer {
     frame_buffers: Vec<rhi::backend::Buffer>,
     empty_layout: rhi::backend::BindGroupLayout,
     empty_group: rhi::backend::BindGroup,
-    /// The chunk store's quad records, terrain's set 2; not this pack's.
-    records_layout: rhi::backend::BindGroupLayout,
     /// Terrain's set 3: the atlas, its sprite rectangles, and `block_ids`.
     terrain_layout: rhi::backend::BindGroupLayout,
     terrain_group: rhi::backend::BindGroup,
@@ -464,23 +516,93 @@ fn buffer_format(name: Option<&str>) -> rhi::TextureFormat {
     }
 }
 
-impl PackRenderer {
-    /// Compiles `pack`'s milestone-1 programs for `dimension` and builds
-    /// their targets; an error disables the pack. Terrain programs read the
-    /// quad records in `records_layout`'s groups, and `block_ids`, which
-    /// were built from the pack's `block.properties`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        device: &rhi::backend::Device,
+/// The layouts a program's pipeline layout is made of, besides its own.
+#[derive(Clone, Copy)]
+struct Layouts {
+    /// The chunk store's quad records, terrain's set 2; not the pack's.
+    records: rhi::backend::BindGroupLayout,
+    empty: rhi::backend::BindGroupLayout,
+    /// Terrain's set 3: the atlas, its sprite rectangles, and the block ids.
+    terrain: rhi::backend::BindGroupLayout,
+    albedo: rhi::backend::BindGroupLayout,
+}
+
+impl Layouts {
+    fn new(device: &rhi::backend::Device, records: rhi::backend::BindGroupLayout) -> Self {
+        Self {
+            records,
+            empty: rhi::backend::create_bind_group_layout(device, &[]),
+            terrain: rhi::backend::create_bind_group_layout(
+                device,
+                &[
+                    util::FRAGMENT_TEXTURE[0],
+                    util::FRAGMENT_TEXTURE[1],
+                    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+                    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+                ],
+            ),
+            albedo: rhi::backend::create_bind_group_layout(device, util::FRAGMENT_TEXTURE),
+        }
+    }
+
+    /// Frees the pack's own layouts.
+    fn destroy(self, device: &rhi::backend::Device) {
+        self.empty.destroy(device);
+        self.terrain.destroy(device);
+        self.albedo.destroy(device);
+    }
+}
+
+/// Buffers by index, with the format and clear each is made with.
+type Targets = BTreeMap<u8, (rhi::TextureFormat, Clear)>;
+
+/// What a worker makes of a pack for one dimension: its programs
+/// translated and compiled, their pipelines, and the targets they ask for.
+/// It holds no memory and no bind groups, which [`PackRenderer::new`]
+/// makes on the render thread.
+pub struct PackPrograms {
+    swapchain_targets: rhi::backend::PipelineTargets,
+    layouts: Layouts,
+    /// Each `colortex` a program uses, with its format and clear.
+    buffers: Targets,
+    /// The shadow maps' size and the `shadowcolor` buffers a shadow program
+    /// uses, when the pack has one.
+    shadow_targets: Option<(rhi::Extent, Targets)>,
+    shadow_settings: ShadowSettings,
+    shadow_casters: ShadowCasters,
+    horizon: bool,
+    custom: CustomUniforms,
+    /// Programs without their uniform buffers and sets yet.
+    geometry: BTreeMap<PackGeometry, Program>,
+    full_screen: [Vec<Program>; Stage::ALL.len()],
+    final_pass: Option<Program>,
+}
+
+/// A pack's programs for one dimension translated and compiled to SPIR-V,
+/// and the targets they ask for: [`PackPrograms`] before its pipelines.
+pub struct CompiledPack {
+    buffers: Targets,
+    shadow_targets: Option<(rhi::Extent, Targets)>,
+    shadow_settings: ShadowSettings,
+    shadow_casters: ShadowCasters,
+    horizon: bool,
+    custom: CustomUniforms,
+    gbuffers: Vec<(PackGeometry, CompiledProgram)>,
+    full_screen: [Vec<CompiledProgram>; Stage::ALL.len()],
+    final_pass: CompiledProgram,
+}
+
+impl PackPrograms {
+    /// Translates and compiles `pack`'s milestone-1 programs for
+    /// `dimension`, until `cancel` is set; shadow maps are at most
+    /// `max_texture_size` wide.
+    pub fn compile(
         pack: &ShaderPack,
         dimension: &str,
-        extent: rhi::Extent,
-        swapchain_targets: rhi::backend::PipelineTargets,
-        atlas: &TextureAtlas,
-        lightmap: &Lightmap,
-        records_layout: rhi::backend::BindGroupLayout,
-        block_ids: &PackBlockIds,
-    ) -> Result<Self, String> {
+        max_texture_size: u32,
+        cancel: &AtomicBool,
+    ) -> Result<CompiledPack, String> {
+        let cancelled = || cancel.load(Ordering::Relaxed).then(|| CANCELLED.to_owned());
         let shadow_casters = ShadowCasters::read(pack);
         let gbuffers: Vec<(PackGeometry, CompiledProgram)> = [
             PackGeometry::ShadowTerrain,
@@ -501,23 +623,34 @@ impl PackRenderer {
         .into_iter()
         .filter(|&g| shadow_casters.draws(g))
         .filter_map(|g| {
+            if cancel.load(Ordering::Relaxed) {
+                return Some(Err(CANCELLED.to_owned()));
+            }
             let text = g.source(pack, dimension).transpose()?;
-            Some(text.and_then(|t| {
-                shaderpack::compile(&t, g.vertices(), g.alpha_test()).map(|c| (g, c))
-            }))
+            Some(
+                text.and_then(|t| {
+                    shaderpack::compile(&t, g.vertices(), g.alpha_test()).map(|c| (g, c))
+                })
+                .map_err(|e| e.to_string()),
+            )
         })
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
+        .collect::<Result<_, _>>()?;
         let mut full_screen: [Vec<CompiledProgram>; Stage::ALL.len()] = Default::default();
         for stage in Stage::ALL {
             full_screen[stage as usize] = stage
                 .names()
                 .filter_map(|name| pack.program(dimension, &name).transpose())
                 .map(|t| {
+                    if let Some(e) = cancelled() {
+                        return Err(e);
+                    }
                     t.and_then(|t| shaderpack::compile(&t, Geometry::FullScreen, AlphaTest::OFF))
+                        .map_err(|e| e.to_string())
                 })
-                .collect::<Result<_, _>>()
-                .map_err(|e| e.to_string())?;
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(e) = cancelled() {
+            return Err(e);
         }
         let final_pass = pack
             .program(dimension, "final")
@@ -553,31 +686,410 @@ impl PackRenderer {
             list.dedup();
         }
         let shadow_targets = gbuffers.iter().any(|(g, _)| g.shadow()).then(|| {
-            let size = settings.shadow.resolution.clamp(1, device.max_texture_size);
+            let size = settings.shadow.resolution.clamp(1, max_texture_size);
             let extent = rhi::Extent {
                 width: size,
                 height: size,
             };
             let shadowcolor = &settings.shadowcolor;
-            ShadowTargets {
-                extent,
-                depth: create_depth(device, extent),
-                depth_opaque: create_depth(device, extent),
-                colors: used_shadow
-                    .iter()
-                    .map(|&i| {
-                        let format = buffer_format(shadowcolor.formats.get(&i).map(String::as_str));
-                        let color = ShadowColor {
-                            texture: create_color(device, extent, format),
-                            format,
-                            clear: buffer_clear(shadowcolor, i, Clear::Color([1.0; 4])),
-                        };
-                        (i, color)
-                    })
-                    .collect(),
-                frame_buffers: create_frame_buffers(device),
-            }
+            let colors = used_shadow
+                .iter()
+                .map(|&i| {
+                    let format = buffer_format(shadowcolor.formats.get(&i).map(String::as_str));
+                    let clear = buffer_clear(shadowcolor, i, Clear::Color([1.0; 4]));
+                    (i, (format, clear))
+                })
+                .collect();
+            (extent, colors)
         });
+        let colortex = &settings.colortex;
+        let buffers = used
+            .into_iter()
+            .filter(|&i| (i as usize) < BUFFERS)
+            .map(|index| {
+                let format = buffer_format(colortex.formats.get(&index).map(String::as_str));
+                let clear = buffer_clear(
+                    colortex,
+                    index,
+                    match index {
+                        0 => Clear::FogColor,
+                        1 => Clear::Color([1.0; 4]),
+                        _ => Clear::Color([0.0; 4]),
+                    },
+                );
+                (index, (format, clear))
+            })
+            .collect();
+
+        Ok(CompiledPack {
+            buffers,
+            shadow_targets,
+            shadow_settings: settings.shadow,
+            shadow_casters,
+            horizon: pack.property_bool("sky", true),
+            custom: pack.custom_uniforms.clone(),
+            gbuffers,
+            full_screen,
+            final_pass,
+        })
+    }
+
+    /// Makes `compiled`'s pipelines through `cache`, until `cancel` is set.
+    /// Terrain programs read the quad records in `records_layout`'s groups,
+    /// and `final` draws into `swapchain_targets`. Safe on a worker thread
+    /// while the render thread draws: it only makes shader modules, layouts
+    /// and pipelines.
+    pub fn build(
+        device: &rhi::backend::Device,
+        cache: Option<&rhi::backend::PipelineCache>,
+        compiled: CompiledPack,
+        swapchain_targets: rhi::backend::PipelineTargets,
+        records_layout: rhi::backend::BindGroupLayout,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let CompiledPack {
+            buffers,
+            shadow_targets,
+            shadow_settings,
+            shadow_casters,
+            horizon,
+            custom,
+            gbuffers,
+            full_screen,
+            final_pass,
+        } = compiled;
+        let mut this = Self {
+            swapchain_targets,
+            layouts: Layouts::new(device, records_layout),
+            buffers,
+            shadow_targets,
+            shadow_settings,
+            shadow_casters,
+            horizon,
+            custom,
+            geometry: BTreeMap::new(),
+            full_screen: Default::default(),
+            final_pass: None,
+        };
+        match this.build_programs(device, cache, gbuffers, full_screen, final_pass, cancel) {
+            Ok(()) => Ok(this),
+            Err(e) => {
+                this.destroy(device);
+                Err(e)
+            }
+        }
+    }
+
+    fn build_programs(
+        &mut self,
+        device: &rhi::backend::Device,
+        cache: Option<&rhi::backend::PipelineCache>,
+        gbuffers: Vec<(PackGeometry, CompiledProgram)>,
+        full_screen: [Vec<CompiledProgram>; Stage::ALL.len()],
+        final_pass: CompiledProgram,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let cancelled = || {
+            if cancel.load(Ordering::Relaxed) {
+                Err(CANCELLED.to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        for (geometry, compiled) in gbuffers {
+            cancelled()?;
+            let program = self.program(device, cache, compiled, Some(geometry))?;
+            self.geometry.insert(geometry, program);
+        }
+        for (stage, programs) in full_screen.into_iter().enumerate() {
+            for compiled in programs {
+                cancelled()?;
+                let program = self.program(device, cache, compiled, None)?;
+                self.full_screen[stage].push(program);
+            }
+        }
+        cancelled()?;
+        let layouts = self.layouts;
+        self.final_pass = Some(build(
+            device,
+            cache,
+            &layouts,
+            final_pass,
+            self.swapchain_targets,
+            None,
+            vec![0],
+        )?);
+        Ok(())
+    }
+
+    /// Builds a program's pipeline: a geometry one draws into its buffers and
+    /// the depth target, a full-screen one into its buffers alone.
+    fn program(
+        &self,
+        device: &rhi::backend::Device,
+        cache: Option<&rhi::backend::PipelineCache>,
+        compiled: CompiledProgram,
+        geometry: Option<PackGeometry>,
+    ) -> Result<Program, String> {
+        let shadow = geometry.is_some_and(PackGeometry::shadow);
+        let buffers = draw_buffers(&compiled);
+        let formats = buffers
+            .iter()
+            .map(|b| {
+                let format = if shadow {
+                    self.shadow_targets
+                        .as_ref()
+                        .and_then(|(_, colors)| colors.get(b))
+                } else {
+                    self.buffers.get(b)
+                };
+                format
+                    .map(|&(format, _)| rhi::backend::texture_format(format))
+                    .ok_or_else(|| {
+                        let family = if shadow { "shadowcolor" } else { "colortex" };
+                        format!(
+                            "{}: writes {family}{b}, which isn't a buffer",
+                            compiled.path
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut targets = match formats.split_first() {
+            Some((&first, _)) => rhi::backend::PipelineTargets::new(first, geometry.is_some()),
+            // Iris draws a shadow program that writes no buffers into depth
+            // alone.
+            None if shadow => rhi::backend::PipelineTargets::depth_only(),
+            None => return Err(format!("{}: writes no buffers", compiled.path)),
+        };
+        for (slot, format) in targets.extra_colors.iter_mut().zip(formats.iter().skip(1)) {
+            *slot = Some(*format);
+        }
+        build(
+            device,
+            cache,
+            &self.layouts,
+            compiled,
+            targets,
+            geometry,
+            buffers,
+        )
+    }
+
+    /// The swapchain the final pass was made to draw into.
+    pub fn swapchain_targets(&self) -> rhi::backend::PipelineTargets {
+        self.swapchain_targets
+    }
+
+    /// Frees what the build made, which no frame drew with.
+    pub fn destroy(&mut self, device: &rhi::backend::Device) {
+        let programs = std::mem::take(&mut self.full_screen)
+            .into_iter()
+            .flatten()
+            .chain(self.final_pass.take())
+            .chain(std::mem::take(&mut self.geometry).into_values());
+        for program in programs {
+            program.destroy(device);
+        }
+        self.layouts.destroy(device);
+    }
+}
+
+/// A program's pipelines and layouts, without its uniform buffers and sets,
+/// which [`Program::bind_uniforms`] adds.
+fn build(
+    device: &rhi::backend::Device,
+    cache: Option<&rhi::backend::PipelineCache>,
+    layouts: &Layouts,
+    compiled: CompiledProgram,
+    targets: rhi::backend::PipelineTargets,
+    geometry: Option<PackGeometry>,
+    draw_buffers: Vec<u8>,
+) -> Result<Program, String> {
+    let uniform_layout = rhi::backend::create_bind_group_layout(
+        device,
+        &[
+            rhi::BindGroupLayoutEntry::uniform(rhi::ShaderStages::VERTEX_FRAGMENT),
+            rhi::BindGroupLayoutEntry::uniform(rhi::ShaderStages::VERTEX_FRAGMENT),
+        ],
+    );
+    let sampler_entries: Vec<_> = compiled
+        .interface
+        .samplers
+        .iter()
+        .flat_map(|_| {
+            [
+                rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::VERTEX_FRAGMENT),
+                rhi::BindGroupLayoutEntry::sampler(rhi::ShaderStages::VERTEX_FRAGMENT),
+            ]
+        })
+        .collect();
+    let sampler_layout = rhi::backend::create_bind_group_layout(device, &sampler_entries);
+    let [resources, albedo] = if geometry.is_some_and(PackGeometry::terrain) {
+        [layouts.records, layouts.terrain]
+    } else {
+        [layouts.empty, layouts.albedo]
+    };
+    let sky = matches!(
+        geometry,
+        Some(PackGeometry::SkyBasic | PackGeometry::SkyTextured)
+    );
+    let push_constants = match geometry {
+        // The block-entity push block: model, tint, overlay, uv params.
+        Some(g) if g.drawn() == PackGeometry::BlockEntities => Some(rhi::PushConstants {
+            visibility: rhi::ShaderStages::VERTEX,
+            size: 112,
+        }),
+        _ if sky => Some(rhi::PushConstants {
+            visibility: rhi::ShaderStages::VERTEX_FRAGMENT,
+            size: SKY_PUSH_SIZE,
+        }),
+        _ => None,
+    };
+    let layout = rhi::backend::create_pipeline_layout(
+        device,
+        &[uniform_layout, sampler_layout, resources, albedo],
+        push_constants,
+    );
+    let vertex = bytemuck::cast_slice(&compiled.vertex);
+    let fragment = bytemuck::cast_slice(&compiled.fragment);
+    let vertex_buffers = geometry.map_or(&[][..], |g| g.draws_from().vertex_buffers());
+    let desc = rhi::RenderPipelineDesc {
+        // The pack draws in OpenGL's orientation, which Vulkan flips:
+        // front faces wind the other way round. Iris draws the shadow
+        // pass unculled.
+        cull_mode: match geometry {
+            Some(PackGeometry::Terrain) => rhi::CullMode::Back,
+            _ => rhi::CullMode::None,
+        },
+        front_face: rhi::FrontFace::Cw,
+        // Vanilla's sky and `EYES` write no depth.
+        depth: geometry.map(|g| {
+            if sky || g == PackGeometry::EntityEyes {
+                rhi::DepthState::READ_ONLY
+            } else {
+                rhi::DepthState::WRITE
+            }
+        }),
+        blend: match geometry {
+            Some(PackGeometry::EntityEyes) => Some(SPIDER_EYES_BLEND),
+            Some(g)
+                if sky
+                    || g.water()
+                    || matches!(
+                        g,
+                        PackGeometry::EntitiesTranslucent | PackGeometry::ParticlesTranslucent
+                    ) =>
+            {
+                Some(rhi::BlendState::TRANSLUCENT)
+            }
+            _ => None,
+        },
+        // As the normal sky does, so the disc has no cracks.
+        depth_clamp: sky,
+        ..rhi::RenderPipelineDesc::new(&compiled.path, vertex, fragment, vertex_buffers)
+    };
+    let variant = match geometry {
+        _ if sky => Some(rhi::RenderPipelineDesc {
+            blend: Some(rhi::BlendState::OVERLAY),
+            ..desc
+        }),
+        Some(PackGeometry::Entities) => Some(rhi::RenderPipelineDesc {
+            blend: Some(SWIRL_BLEND),
+            ..desc
+        }),
+        Some(PackGeometry::EntitiesTranslucent) => Some(rhi::RenderPipelineDesc {
+            cull_mode: rhi::CullMode::Back,
+            ..desc
+        }),
+        _ => None,
+    };
+    let pipelines = rhi::backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
+        .and_then(|pipeline| {
+            let variant = variant
+                .map(|desc| {
+                    rhi::backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
+                })
+                .transpose()
+                .inspect_err(|_| pipeline.destroy(device))?;
+            Ok((pipeline, variant))
+        });
+    let (pipeline, variant) = match pipelines {
+        Ok(pipelines) => pipelines,
+        Err(e) => {
+            layout.destroy(device);
+            uniform_layout.destroy(device);
+            sampler_layout.destroy(device);
+            return Err(format!("{}: {e}", compiled.path));
+        }
+    };
+    Ok(Program {
+        pipeline,
+        variant,
+        layout,
+        uniform_layout,
+        sampler_layout,
+        uniform_buffers: Vec::new(),
+        uniform_sets: Vec::new(),
+        sampler_sets: Vec::new(),
+        compiled,
+        draw_buffers,
+    })
+}
+
+impl PackRenderer {
+    /// Makes the targets, buffers and groups `programs` draw with, on the
+    /// render thread: an Iris pack ready to draw. Terrain programs read
+    /// `block_ids`, which were built from the pack's `block.properties`.
+    pub fn new(
+        device: &rhi::backend::Device,
+        programs: PackPrograms,
+        extent: rhi::Extent,
+        atlas: &TextureAtlas,
+        lightmap: &Lightmap,
+        block_ids: &PackBlockIds,
+    ) -> Self {
+        let PackPrograms {
+            swapchain_targets: _,
+            layouts,
+            buffers,
+            shadow_targets,
+            shadow_settings,
+            shadow_casters,
+            horizon,
+            custom,
+            geometry,
+            full_screen,
+            final_pass,
+        } = programs;
+        let shadow_targets = shadow_targets.map(|(extent, colors)| ShadowTargets {
+            extent,
+            depth: create_depth(device, extent),
+            depth_opaque: create_depth(device, extent),
+            colors: colors
+                .into_iter()
+                .map(|(i, (format, clear))| {
+                    let color = ShadowColor {
+                        texture: create_color(device, extent, format),
+                        format,
+                        clear,
+                    };
+                    (i, color)
+                })
+                .collect(),
+            frame_buffers: create_frame_buffers(device),
+        });
+        let buffers = buffers
+            .into_iter()
+            .map(|(index, (format, clear))| {
+                let buffer = Buffer {
+                    textures: [0, 1].map(|_| create_color(device, extent, format)),
+                    format,
+                    current: 0,
+                    clear,
+                };
+                (index, buffer)
+            })
+            .collect();
 
         let nearest = rhi::backend::create_sampler(device, &rhi::SamplerDesc::NEAREST);
         let linear = rhi::backend::create_sampler(device, &rhi::SamplerDesc::LINEAR);
@@ -592,17 +1104,7 @@ impl PackRenderer {
         };
         let shadow = compare(rhi::SamplerDesc::LINEAR);
         let shadow_nearest = compare(rhi::SamplerDesc::NEAREST);
-        let empty_layout = rhi::backend::create_bind_group_layout(device, &[]);
-        let empty_group = device.create_bind_group(empty_layout, &[]);
-        let terrain_layout = rhi::backend::create_bind_group_layout(
-            device,
-            &[
-                util::FRAGMENT_TEXTURE[0],
-                util::FRAGMENT_TEXTURE[1],
-                rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
-                rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
-            ],
-        );
+        let empty_group = device.create_bind_group(layouts.empty, &[]);
         let states = block_ids.states();
         let block_id_count = states.len();
         let block_ids = rhi::backend::Buffer::with_data(
@@ -613,7 +1115,7 @@ impl PackRenderer {
         );
         let [texture, sampler] = util::texture_binding(atlas.texture.handle(), atlas.sampler);
         let terrain_group = device.create_bind_group(
-            terrain_layout,
+            layouts.terrain,
             &[
                 texture,
                 sampler,
@@ -630,20 +1132,17 @@ impl PackRenderer {
                 ),
             ],
         );
-        let albedo_layout = rhi::backend::create_bind_group_layout(device, util::FRAGMENT_TEXTURE);
         let atlas_group = util::create_texture_group(
             device,
-            albedo_layout,
+            layouts.albedo,
             atlas.texture.handle(),
             atlas.sampler,
         );
         let frame_buffers = create_frame_buffers(device);
 
         let mut this = Self {
-            dimension: dimension.to_owned(),
             extent,
-            swapchain_targets,
-            buffers: BTreeMap::new(),
+            buffers,
             depth: create_depth(device, extent),
             depth_opaque: create_depth(device, extent),
             noise: create_noise(device),
@@ -654,304 +1153,48 @@ impl PackRenderer {
             shadow,
             shadow_nearest,
             frame_buffers,
-            empty_layout,
+            empty_layout: layouts.empty,
             empty_group,
-            records_layout,
-            terrain_layout,
+            terrain_layout: layouts.terrain,
             terrain_group,
             block_ids,
             block_id_count,
-            albedo_layout,
+            albedo_layout: layouts.albedo,
             atlas_group,
-            geometry: BTreeMap::new(),
-            full_screen: Default::default(),
-            final_pass: None,
+            geometry,
+            full_screen,
+            final_pass,
             lightmap: lightmap.texture(),
-            shadow_settings: settings.shadow.clone(),
+            shadow_settings,
             shadow_casters,
-            horizon: pack.property_bool("sky", true),
+            horizon,
             shadow_targets,
             shadow_view_projection: Mat4::IDENTITY,
             previous: None,
             frame_counter: 0,
             started: std::time::Instant::now(),
             last_prepare: None,
-            custom: pack.custom_uniforms.clone(),
+            custom,
             eye_brightness_smooth: None,
         };
-
-        for index in used.into_iter().filter(|&i| (i as usize) < BUFFERS) {
-            let colortex = &settings.colortex;
-            let format = buffer_format(colortex.formats.get(&index).map(String::as_str));
-            let clear = buffer_clear(
-                colortex,
-                index,
-                match index {
-                    0 => Clear::FogColor,
-                    1 => Clear::Color([1.0; 4]),
-                    _ => Clear::Color([0.0; 4]),
-                },
-            );
-            this.buffers.insert(
-                index,
-                Buffer {
-                    textures: [0, 1].map(|_| create_color(device, extent, format)),
-                    format,
-                    current: 0,
-                    clear,
-                },
-            );
+        // A shadow program reads `PommeFrame` as the sun or moon sees it.
+        let shadow_frames = this.shadow_targets.as_ref().map(|t| &t.frame_buffers);
+        for (geometry, program) in &mut this.geometry {
+            let frame_buffers = match shadow_frames {
+                Some(buffers) if geometry.shadow() => buffers,
+                _ => &this.frame_buffers,
+            };
+            program.bind_uniforms(device, frame_buffers);
         }
-
-        match this.build_programs(device, gbuffers, full_screen, final_pass) {
-            Ok(()) => Ok(this),
-            Err(e) => {
-                this.destroy(device);
-                Err(e)
-            }
+        for program in this
+            .full_screen
+            .iter_mut()
+            .flatten()
+            .chain(&mut this.final_pass)
+        {
+            program.bind_uniforms(device, &this.frame_buffers);
         }
-    }
-
-    fn build_programs(
-        &mut self,
-        device: &rhi::backend::Device,
-        gbuffers: Vec<(PackGeometry, CompiledProgram)>,
-        full_screen: [Vec<CompiledProgram>; Stage::ALL.len()],
-        final_pass: CompiledProgram,
-    ) -> Result<(), String> {
-        for (geometry, compiled) in gbuffers {
-            let program = self.program(device, compiled, Some(geometry))?;
-            self.geometry.insert(geometry, program);
-        }
-        for (stage, programs) in full_screen.into_iter().enumerate() {
-            for compiled in programs {
-                let program = self.program(device, compiled, None)?;
-                self.full_screen[stage].push(program);
-            }
-        }
-        self.final_pass =
-            Some(self.build(device, final_pass, self.swapchain_targets, None, vec![0])?);
-        Ok(())
-    }
-
-    pub fn dimension(&self) -> &str {
-        &self.dimension
-    }
-
-    /// Builds a program's pipeline: a geometry one draws into its buffers and
-    /// the depth target, a full-screen one into its buffers alone.
-    fn program(
-        &self,
-        device: &rhi::backend::Device,
-        compiled: CompiledProgram,
-        geometry: Option<PackGeometry>,
-    ) -> Result<Program, String> {
-        let shadow = geometry.is_some_and(PackGeometry::shadow);
-        let buffers = draw_buffers(&compiled);
-        let formats = buffers
-            .iter()
-            .map(|b| {
-                let format = if shadow {
-                    self.shadow_targets
-                        .as_ref()
-                        .and_then(|t| t.colors.get(b))
-                        .map(|c| c.format)
-                } else {
-                    self.buffers.get(b).map(|buffer| buffer.format)
-                };
-                format.map(rhi::backend::texture_format).ok_or_else(|| {
-                    let family = if shadow { "shadowcolor" } else { "colortex" };
-                    format!(
-                        "{}: writes {family}{b}, which isn't a buffer",
-                        compiled.path
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut targets = match formats.split_first() {
-            Some((&first, _)) => rhi::backend::PipelineTargets::new(first, geometry.is_some()),
-            // Iris draws a shadow program that writes no buffers into depth
-            // alone.
-            None if shadow => rhi::backend::PipelineTargets::depth_only(),
-            None => return Err(format!("{}: writes no buffers", compiled.path)),
-        };
-        for (slot, format) in targets.extra_colors.iter_mut().zip(formats.iter().skip(1)) {
-            *slot = Some(*format);
-        }
-        self.build(device, compiled, targets, geometry, buffers)
-    }
-
-    fn build(
-        &self,
-        device: &rhi::backend::Device,
-        compiled: CompiledProgram,
-        targets: rhi::backend::PipelineTargets,
-        geometry: Option<PackGeometry>,
-        draw_buffers: Vec<u8>,
-    ) -> Result<Program, String> {
-        let uniform_layout = rhi::backend::create_bind_group_layout(
-            device,
-            &[
-                rhi::BindGroupLayoutEntry::uniform(rhi::ShaderStages::VERTEX_FRAGMENT),
-                rhi::BindGroupLayoutEntry::uniform(rhi::ShaderStages::VERTEX_FRAGMENT),
-            ],
-        );
-        let sampler_entries: Vec<_> = compiled
-            .interface
-            .samplers
-            .iter()
-            .flat_map(|_| {
-                [
-                    rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::VERTEX_FRAGMENT),
-                    rhi::BindGroupLayoutEntry::sampler(rhi::ShaderStages::VERTEX_FRAGMENT),
-                ]
-            })
-            .collect();
-        let sampler_layout = rhi::backend::create_bind_group_layout(device, &sampler_entries);
-        let [resources, albedo] = if geometry.is_some_and(PackGeometry::terrain) {
-            [self.records_layout, self.terrain_layout]
-        } else {
-            [self.empty_layout, self.albedo_layout]
-        };
-        let sky = matches!(
-            geometry,
-            Some(PackGeometry::SkyBasic | PackGeometry::SkyTextured)
-        );
-        let push_constants = match geometry {
-            // The block-entity push block: model, tint, overlay, uv params.
-            Some(g) if g.drawn() == PackGeometry::BlockEntities => Some(rhi::PushConstants {
-                visibility: rhi::ShaderStages::VERTEX,
-                size: 112,
-            }),
-            _ if sky => Some(rhi::PushConstants {
-                visibility: rhi::ShaderStages::VERTEX_FRAGMENT,
-                size: SKY_PUSH_SIZE,
-            }),
-            _ => None,
-        };
-        let layout = rhi::backend::create_pipeline_layout(
-            device,
-            &[uniform_layout, sampler_layout, resources, albedo],
-            push_constants,
-        );
-        let vertex = bytemuck::cast_slice(&compiled.vertex);
-        let fragment = bytemuck::cast_slice(&compiled.fragment);
-        let vertex_buffers = geometry.map_or(&[][..], |g| g.draws_from().vertex_buffers());
-        let desc = rhi::RenderPipelineDesc {
-            // The pack draws in OpenGL's orientation, which Vulkan flips:
-            // front faces wind the other way round. Iris draws the shadow
-            // pass unculled.
-            cull_mode: match geometry {
-                Some(PackGeometry::Terrain) => rhi::CullMode::Back,
-                _ => rhi::CullMode::None,
-            },
-            front_face: rhi::FrontFace::Cw,
-            // Vanilla's sky and `EYES` write no depth.
-            depth: geometry.map(|g| {
-                if sky || g == PackGeometry::EntityEyes {
-                    rhi::DepthState::READ_ONLY
-                } else {
-                    rhi::DepthState::WRITE
-                }
-            }),
-            blend: match geometry {
-                Some(PackGeometry::EntityEyes) => Some(SPIDER_EYES_BLEND),
-                Some(g)
-                    if sky
-                        || g.water()
-                        || matches!(
-                            g,
-                            PackGeometry::EntitiesTranslucent | PackGeometry::ParticlesTranslucent
-                        ) =>
-                {
-                    Some(rhi::BlendState::TRANSLUCENT)
-                }
-                _ => None,
-            },
-            // As the normal sky does, so the disc has no cracks.
-            depth_clamp: sky,
-            ..rhi::RenderPipelineDesc::new(&compiled.path, vertex, fragment, vertex_buffers)
-        };
-        let variant = match geometry {
-            _ if sky => Some(rhi::RenderPipelineDesc {
-                blend: Some(rhi::BlendState::OVERLAY),
-                ..desc
-            }),
-            Some(PackGeometry::Entities) => Some(rhi::RenderPipelineDesc {
-                blend: Some(SWIRL_BLEND),
-                ..desc
-            }),
-            Some(PackGeometry::EntitiesTranslucent) => Some(rhi::RenderPipelineDesc {
-                cull_mode: rhi::CullMode::Back,
-                ..desc
-            }),
-            _ => None,
-        };
-        let pipelines = rhi::backend::try_create_render_pipeline(device, targets, layout, &desc)
-            .and_then(|pipeline| {
-                let variant = variant
-                    .map(|desc| {
-                        rhi::backend::try_create_render_pipeline(device, targets, layout, &desc)
-                    })
-                    .transpose()
-                    .inspect_err(|_| pipeline.destroy(device))?;
-                Ok((pipeline, variant))
-            });
-        let (pipeline, variant) = match pipelines {
-            Ok(pipelines) => pipelines,
-            Err(e) => {
-                layout.destroy(device);
-                uniform_layout.destroy(device);
-                sampler_layout.destroy(device);
-                return Err(format!("{}: {e}", compiled.path));
-            }
-        };
-        let uniform_size = u64::from(compiled.interface.uniform_size);
-        let uniform_buffers = util::create_per_frame_host_buffers(
-            device,
-            uniform_size,
-            rhi::BufferUsages::UNIFORM,
-            "pack_uniforms",
-        );
-        let frame_buffers = match &self.shadow_targets {
-            Some(targets) if geometry.is_some_and(PackGeometry::shadow) => &targets.frame_buffers,
-            _ => &self.frame_buffers,
-        };
-        let uniform_sets = (0..MAX_FRAMES_IN_FLIGHT)
-            .map(|frame| {
-                device.create_bind_group(
-                    uniform_layout,
-                    &[
-                        (
-                            0,
-                            rhi::backend::BindingResource::uniform(
-                                &uniform_buffers[frame],
-                                uniform_size,
-                            ),
-                        ),
-                        (
-                            1,
-                            rhi::backend::BindingResource::uniform(
-                                &frame_buffers[frame],
-                                size_of::<FrameUniform>() as u64,
-                            ),
-                        ),
-                    ],
-                )
-            })
-            .collect();
-        Ok(Program {
-            pipeline,
-            variant,
-            layout,
-            uniform_layout,
-            sampler_layout,
-            uniform_buffers,
-            uniform_sets,
-            sampler_sets: Vec::new(),
-            compiled,
-            draw_buffers,
-        })
+        this
     }
 
     /// What each of a program's samplers reads, by Iris's names.
@@ -1508,17 +1751,8 @@ impl PackRenderer {
             .chain(self.final_pass.take())
             .chain(std::mem::take(&mut self.geometry).into_values())
             .collect();
-        for mut program in programs {
-            program.pipeline.destroy(device);
-            if let Some(variant) = program.variant {
-                variant.destroy(device);
-            }
-            program.layout.destroy(device);
-            util::destroy_buffers(device, &mut program.uniform_buffers);
-            util::destroy_bind_groups(device, program.uniform_sets.drain(..));
-            program.destroy_sampler_sets(device);
-            program.uniform_layout.destroy(device);
-            program.sampler_layout.destroy(device);
+        for program in programs {
+            program.destroy(device);
         }
         for buffer in std::mem::take(&mut self.buffers).into_values() {
             for texture in buffer.textures {

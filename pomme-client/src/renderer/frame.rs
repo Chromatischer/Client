@@ -308,8 +308,8 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             VanillaPass::PackFinal => {
                 // TODO: the block outline, which packs draw through
                 // `gbuffers_line`.
-                if let Some((_, Some(pack))) = &mut r.shader_pack {
-                    pack.draw_final(&r.ctx.device, render, frame);
+                if let Some(super::packs::Active::Iris(iris)) = r.packs.active_mut() {
+                    iris.renderer.draw_final(&r.ctx.device, render, frame);
                 }
             }
             VanillaPass::Sky => {
@@ -687,7 +687,8 @@ impl Hooks for VanillaFrame<'_, '_> {
     /// the composite leaves them.
     fn engine_texture(&mut self, name: &str) -> Option<EngineTexture> {
         let r = &*self.renderer;
-        let screen = |texture, format, current, exit| EngineTexture {
+        let format = engine_format(name, r.swapchain.format.format)?;
+        let screen = |texture, current, exit| EngineTexture {
             texture,
             format,
             extent: r.swapchain.extent,
@@ -695,32 +696,23 @@ impl Hooks for VanillaFrame<'_, '_> {
             exit,
             clear: None,
         };
-        let format = rhi::backend::texture_format;
         Some(match name {
             vanilla::SWAPCHAIN => EngineTexture {
                 clear: Some(self.clear_color),
                 ..screen(
                     r.swapchain.image(self.image_index),
-                    r.swapchain.format.format,
                     Use::Undefined,
                     Some(Use::Present),
                 )
             },
-            vanilla::DEPTH => screen(
-                r.swapchain.depth.handle(),
-                format(rhi::TextureFormat::Depth32Float),
-                Use::Undefined,
-                None,
-            ),
+            vanilla::DEPTH => screen(r.swapchain.depth.handle(), Use::Undefined, None),
             vanilla::DISTANT_COLOR => screen(
                 self.distant_targets?[0],
-                format(rhi::TextureFormat::Rgba8Unorm),
                 Use::ShaderRead,
                 Some(Use::ShaderRead),
             ),
             vanilla::DISTANT_DEPTH => screen(
                 self.distant_targets?[1],
-                format(rhi::TextureFormat::Depth32Float),
                 Use::DepthRead,
                 Some(Use::DepthRead),
             ),
@@ -753,4 +745,19 @@ impl Hooks for VanillaFrame<'_, '_> {
             self.renderer.gpu_stamp(encoder, self.frame, stamp);
         }
     }
+}
+
+/// The format of the engine image `name` in a frame drawn into a swapchain
+/// of format `swapchain`.
+pub(super) fn engine_format(
+    name: &str,
+    swapchain: rhi::backend::Format,
+) -> Option<rhi::backend::Format> {
+    let format = rhi::backend::texture_format;
+    Some(match name {
+        vanilla::SWAPCHAIN => swapchain,
+        vanilla::DEPTH | vanilla::DISTANT_DEPTH => format(rhi::TextureFormat::Depth32Float),
+        vanilla::DISTANT_COLOR => format(rhi::TextureFormat::Rgba8Unorm),
+        _ => return None,
+    })
 }
