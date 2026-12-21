@@ -26,7 +26,7 @@ bench *args:
 # Compiles every shader pack in a local folder's milestone programs and lists
 # which fail, e.g. `just shaderpack-corpus ~/.minecraft/shaderpacks`.
 shaderpack-corpus dir:
-    @POMME_SHADERPACK_CORPUS="{{ dir }}" cargo test -p pomme-client --lib shaderpack::corpus -- --ignored --nocapture
+    @POMME_SHADERPACK_CORPUS="{{ dir }}" cargo test -p pomme-shader --lib iris::corpus -- --ignored --nocapture
 
 # An order-independent hash of the mesher's output per bench scene, to prove
 # a mesher or vertex-format refactor leaves it unchanged.

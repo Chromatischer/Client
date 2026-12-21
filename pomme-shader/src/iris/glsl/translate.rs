@@ -17,7 +17,7 @@ use glsl_lang::transpiler::glsl::{
 use glsl_lang::visitor::{HostMut, Visit, VisitorMut};
 
 use super::compile::ShaderStage;
-use crate::shaderpack::alpha_test::AlphaTest;
+use crate::iris::alpha_test::AlphaTest;
 
 /// The pack's uniforms block, set 0 binding 0; the prelude's frame data is
 /// binding 1.
@@ -1189,7 +1189,7 @@ impl VisitorMut for Rewriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaderpack::glsl::compile;
+    use crate::iris::glsl::compile;
 
     const VS_PRELUDE: Prelude = Prelude {
         decls: "vec4 pomme_Vertex; vec4 pomme_Color; vec4 pomme_MultiTexCoord0; vec3 pomme_Normal;\n\
