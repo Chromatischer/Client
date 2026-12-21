@@ -74,7 +74,7 @@ which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
 Limits: 128 resources and 128 passes, 16 reads and 4 writes a pass, sizes
-nesting at most 32 parentheses, mips 0 to 15, and at most 65,535 workgroups
+of at most 64 numbers, names and operators, mips 0 to 15, and at most 65,535 workgroups
 per axis a dispatch. A pass can't be named `present`, which names the
 present pass.
 

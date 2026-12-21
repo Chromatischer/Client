@@ -49,8 +49,10 @@ const MAX_RESOURCES: usize = 128;
 /// storage images every Vulkan device binds per stage.
 const MAX_READS: usize = 16;
 const MAX_WRITES: usize = 4;
-/// The deepest parentheses a size may nest.
-const MAX_NESTING: usize = 32;
+/// Tokens in one size expression. This bounds the expression tree's depth,
+/// nested parentheses or a long flat product alike, so parsing, evaluating
+/// or dropping it can't overflow the stack.
+const MAX_SIZE_TOKENS: usize = 64;
 
 /// A pack read and compiled into its graph.
 #[derive(Clone, Debug)]
@@ -593,8 +595,6 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
         tokens: Vec<&'a str>,
         at: usize,
         axis: usize,
-        /// Open parentheses, capped so a pack can't overflow the stack.
-        depth: usize,
     }
     impl Parser<'_> {
         fn product(&mut self) -> Result<SizeExpr, String> {
@@ -624,15 +624,8 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
                 .ok_or("the size ends early")?;
             self.at += 1;
             Ok(match token {
-                "(" if self.depth >= MAX_NESTING => {
-                    return Err(format!(
-                        "the size nests more than {MAX_NESTING} parentheses"
-                    ));
-                }
                 "(" => {
-                    self.depth += 1;
                     let inner = self.product()?;
-                    self.depth -= 1;
                     if self.tokens.get(self.at) != Some(&")") {
                         return Err("`(` without `)`".to_owned());
                     }
@@ -663,6 +656,11 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
                 .find(|c: char| c.is_whitespace() || "*/()".contains(c))
                 .unwrap_or(rest.len()),
         };
+        if tokens.len() == MAX_SIZE_TOKENS {
+            return Err(format!(
+                "the size has more than {MAX_SIZE_TOKENS} numbers, names and operators"
+            ));
+        }
         tokens.push(&rest[..len]);
         rest = rest[len..].trim_start();
     }
@@ -670,7 +668,6 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
         tokens,
         at: 0,
         axis,
-        depth: 0,
     };
     let expr = parser.product()?;
     match parser.tokens.get(parser.at) {
@@ -820,16 +817,16 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
                     .at(r.span(t.span.clone())),
             );
         }
-        _ if reads.len() > MAX_READS || writes.len() > MAX_WRITES => {
-            r.push(
-                Diagnostic::new(
-                    "E0703",
-                    format!("pass `{label}` reads {} and writes {} textures; at most {MAX_READS} and {MAX_WRITES} are allowed", reads.len(), writes.len()),
-                )
-                .at(r.span(t.span.clone())),
-            );
-        }
         _ => {}
+    }
+    if reads.len() > MAX_READS || writes.len() > MAX_WRITES {
+        r.push(
+            Diagnostic::new(
+                "E0703",
+                format!("pass `{label}` reads {} and writes {} textures; at most {MAX_READS} and {MAX_WRITES} are allowed", reads.len(), writes.len()),
+            )
+            .at(r.span(t.span.clone())),
+        );
     }
     let dispatch = if kind.value == PassKindDecl::Compute {
         r.required(t, "dispatch")
@@ -1611,14 +1608,19 @@ mod tests {
         assert!(size_expr("-1", 0).is_err());
     }
 
-    /// Deep parentheses are refused before they can overflow the stack.
+    /// Deep parentheses and long flat products are refused before they
+    /// build a tree deep enough to overflow the stack.
     #[test]
-    fn size_nesting_is_capped() {
+    fn size_length_is_capped() {
         let deep = format!("{}screen{}", "(".repeat(10_000), ")".repeat(10_000));
-        let error = size_expr(&deep, 0).expect_err("too deep");
-        assert!(error.contains("parentheses"), "{error}");
-        let fine = format!("{}screen{}", "(".repeat(8), ")".repeat(8));
-        assert!(size_expr(&fine, 0).is_ok());
+        let long = vec!["1"; 100_000].join(" * ");
+        for size in [deep, long] {
+            let error = size_expr(&size, 0).expect_err("too long");
+            assert!(error.contains("more than 64"), "{error}");
+        }
+        let nested = format!("{}screen{}", "(".repeat(8), ")".repeat(8));
+        assert!(size_expr(&nested, 0).is_ok());
+        assert!(size_expr(&vec!["1"; 32].join(" * "), 0).is_ok());
     }
 
     #[test]

@@ -341,6 +341,58 @@ fn uniformity_checks_are_linear() {
     assert_eq!(codes(DRAW, &diamond), Vec::<&str>::new());
 }
 
+/// Calls whose argument uniformity doubles at each level would give 2^28
+/// patterns; past a budget the check stays bounded and still sound.
+#[test]
+fn uniformity_argument_patterns_are_bounded() {
+    const LEVELS: usize = 28;
+    let chain = |bottom: &str| {
+        let params: Vec<_> = (0..LEVELS).map(|i| format!("p{i}: f32")).collect();
+        let params = params.join(", ");
+        let mut wgsl = String::from(
+            "#import pomme::fullscreen::Input\n#import pomme::samplers::linear_clamp\n#import pack::pass::scene\n",
+        );
+        wgsl.push_str(&format!(
+            "fn g{LEVELS}({params}) -> f32 {{\n{bottom}    return 1.0;\n}}\n"
+        ));
+        for level in (0..LEVELS).rev() {
+            let pass = |uniform: bool| {
+                let args: Vec<_> = (0..LEVELS)
+                    .map(|i| {
+                        if uniform && i == level {
+                            "0.0".to_owned()
+                        } else {
+                            format!("p{i}")
+                        }
+                    })
+                    .collect();
+                format!("g{}({})", level + 1, args.join(", "))
+            };
+            wgsl.push_str(&format!(
+                "fn g{level}({params}) -> f32 {{\n    return {} + {};\n}}\n",
+                pass(true),
+                pass(false)
+            ));
+        }
+        let varying = vec!["input.uv.x"; LEVELS].join(", ");
+        wgsl.push_str(&format!(
+            "@fragment fn main(input: Input) -> @location(0) vec4f {{\n    return vec4f(g0({varying}));\n}}\n"
+        ));
+        wgsl
+    };
+    let reads = DRAW.replace(
+        "color = [\"output\"]",
+        "reads = [\"pomme:scene\"]\ncolor = [\"output\"]",
+    );
+    assert_eq!(codes(&reads, &chain("")), Vec::<&str>::new());
+    // The last argument is never made uniform, so this sample always diverges.
+    let last = LEVELS - 1;
+    let sample = format!(
+        "    if (p{last} > 0.5) {{\n        let s = textureSample(scene, linear_clamp, vec2f(0.5));\n    }}\n"
+    );
+    assert_eq!(codes(&reads, &chain(&sample)), ["E0302"]);
+}
+
 /// Push constants are the engine's.
 #[test]
 fn pack_push_constants_are_refused() {
@@ -374,4 +426,12 @@ fn manifest_limits_and_ranges_are_checked() {
         &format!("reads = [{}]\ncolor = [\"output\"]", reads.join(", ")),
     );
     assert_eq!(codes(&many, OK), ["E0703"]);
+    // Too many reads and no targets are both reported.
+    let both = DRAW.replace(
+        "color = [\"output\"]",
+        &format!("reads = [{}]", reads.join(", ")),
+    );
+    let mut found = codes(&both, OK);
+    found.sort_unstable();
+    assert_eq!(found, ["E0103", "E0703"]);
 }

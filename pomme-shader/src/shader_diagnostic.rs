@@ -305,6 +305,11 @@ struct UniformSampling<'a> {
 /// diverged, and which arguments were uniform.
 type Followed = (Handle<Function>, bool, Vec<bool>);
 
+/// Calls followed per argument pattern before every call is followed once
+/// with all its arguments taken as varying. Patterns can multiply with each
+/// call level; treating arguments as varying is conservative, never unsound.
+const FOLLOWED_BUDGET: usize = 4096;
+
 impl UniformSampling<'_> {
     /// Respect explicit WGSL diagnostic filters for derivative uniformity.
     fn uniformity_error_enabled(&self, function: &Function) -> bool {
@@ -413,14 +418,21 @@ impl UniformSampling<'_> {
                     arguments,
                     ..
                 } => {
-                    let arguments: Vec<_> = arguments
-                        .iter()
-                        .map(|h| !varying(function, info, *h, uniform_arguments))
-                        .collect();
+                    let mut followed = self.followed.borrow_mut();
+                    // Missing arguments read as varying.
+                    let arguments: Vec<_> = if followed.len() < FOLLOWED_BUDGET {
+                        arguments
+                            .iter()
+                            .map(|h| !varying(function, info, *h, uniform_arguments))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let key = (*callee, divergent.is_some(), arguments.clone());
-                    if !self.followed.borrow_mut().insert(key) {
+                    if !followed.insert(key) {
                         continue;
                     }
+                    drop(followed);
                     self.block(
                         &self.module.functions[*callee],
                         &self.info[*callee],

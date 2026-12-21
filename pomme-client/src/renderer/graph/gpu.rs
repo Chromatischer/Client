@@ -489,9 +489,11 @@ fn sized(
     Ok((size, mips))
 }
 
-/// Whether every texture `graph` owns can be made at render size `screen`
-/// and output size `output`: a tiny window can leave too few texels for a
-/// texture's mips.
+/// Whether every texture `graph` sizes by the frame can be made at render
+/// size `screen` and output size `output`: a tiny window can leave too few
+/// texels for a texture's mips. A fixed-size texture that can't be made
+/// never will be, so it isn't deferred here: making it fails and the pack
+/// unloads.
 pub fn fits(
     device: &backend::Device,
     graph: &FrameGraph,
@@ -499,8 +501,10 @@ pub fn fits(
     output: [u32; 2],
 ) -> bool {
     graph.resources.iter().all(|r| match &r.kind {
-        ResourceKind::Texture(desc) => sized(device, &r.name, desc, screen, output).is_ok(),
-        ResourceKind::Engine { .. } => true,
+        ResourceKind::Texture(desc) if desc.size.is_dynamic() => {
+            sized(device, &r.name, desc, screen, output).is_ok()
+        }
+        ResourceKind::Texture(_) | ResourceKind::Engine { .. } => true,
     })
 }
 
