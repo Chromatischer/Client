@@ -1,0 +1,608 @@
+//! The frame graph compiler: checks a [`FrameGraph`]'s accesses and hazards
+//! and derives what a renderer records per pass: the barriers between uses,
+//! and attachment load and store operations.
+
+use std::collections::BTreeMap;
+
+use crate::diagnostic::{self, Diagnostic};
+use crate::ir::*;
+
+/// How a subresource is used between two barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Use {
+    /// Contents do not matter; only valid as the use being left.
+    Undefined,
+    /// Sampled by a vertex or fragment shader.
+    ShaderRead,
+    /// A depth texture sampled by a vertex or fragment shader.
+    DepthRead,
+    ColorAttachment,
+    DepthAttachment,
+    /// A depth attachment the pass only tests.
+    DepthTest,
+    /// Handed to presentation; only engine images leave the frame in it.
+    Present,
+}
+
+impl Use {
+    /// Whether this use can modify the contents.
+    pub fn writes(self) -> bool {
+        matches!(self, Self::ColorAttachment | Self::DepthAttachment)
+    }
+}
+
+/// `subresource` moving from one use to the next. `mip` or `layer` `None`
+/// means all of them. A resource's first barrier in the frame comes from
+/// `Undefined`: what it was in before the frame is its owner's to know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    pub subresource: Access,
+    pub from: Use,
+    pub to: Use,
+}
+
+/// Attachment contents at the beginning of a render pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoadOp {
+    Keep,
+    Clear(ClearValue),
+    Discard,
+}
+
+/// Whether attachment contents survive the render pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreOp {
+    Store,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachmentOps {
+    pub target: Access,
+    pub load: LoadOp,
+    pub store: StoreOp,
+}
+
+/// What a renderer records for one pass: `barriers`, then the pass.
+#[derive(Clone, Debug)]
+pub struct CompiledPass {
+    /// Index into [`FrameGraph::passes`].
+    pub pass: usize,
+    pub name: String,
+    pub barriers: Vec<Barrier>,
+    /// Per color target, in the pass's order.
+    pub color: Vec<AttachmentOps>,
+    pub depth: Option<AttachmentOps>,
+}
+
+/// The result of [`compile`].
+#[derive(Clone, Debug)]
+pub struct CompiledGraph {
+    pub passes: Vec<CompiledPass>,
+    /// Per resource, the use the last pass touching its first mip and layer
+    /// leaves them in; `Undefined` if no pass does.
+    pub final_uses: Vec<Use>,
+}
+
+/// Mips tracked for a `Mips::Full` chain whose size follows the frame:
+/// enough for 16,384 texels.
+const DYNAMIC_MIPS: u32 = 15;
+
+/// Render and output sizes at which frame-relative sizes are compared; the
+/// two differ, so a screen-sized and an output-sized target never match.
+const PROBES: [([u32; 2], [u32; 2]); 4] = [
+    ([1920, 1080], [2560, 1440]),
+    ([1280, 720], [1920, 1080]),
+    ([2560, 1440], [3840, 2160]),
+    ([1366, 768], [1366, 768]),
+];
+
+/// The description of a resource.
+pub fn texture(r: &Resource) -> &TextureDesc {
+    match &r.kind {
+        ResourceKind::Texture(d) | ResourceKind::Engine { desc: d, .. } => d,
+    }
+}
+
+fn is_depth(r: &Resource) -> bool {
+    texture(r).format.is_depth()
+}
+
+/// The mips the compiler tracks for `d`, at least one.
+pub fn mip_count(d: &TextureDesc) -> u32 {
+    match d.mips {
+        Mips::Count(n) => n.max(1),
+        Mips::Full if d.size.is_dynamic() => DYNAMIC_MIPS,
+        Mips::Full => {
+            let side = d
+                .size
+                .resolve([1, 1], [1, 1])
+                .into_iter()
+                .max()
+                .unwrap_or(1);
+            32 - side.leading_zeros()
+        }
+    }
+}
+
+/// The layers of `d`, at least one; cube maps have 6 per cube.
+pub fn layer_count(d: &TextureDesc) -> u32 {
+    d.layers.max(1)
+}
+
+/// One mip of one layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Cell {
+    resource: ResourceId,
+    mip: u32,
+    layer: u32,
+}
+
+/// Where in a pass an access is declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Read,
+    Color(usize),
+    Depth,
+}
+
+/// One access of a pass, as the compiler sees it.
+#[derive(Clone, Copy, Debug)]
+struct Touch {
+    access: Access,
+    usage: Use,
+    /// Reads existing contents.
+    read: bool,
+    write: bool,
+    slot: Slot,
+}
+
+struct Compiler<'a> {
+    graph: &'a FrameGraph,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Compiler<'_> {
+    fn resource(&self, id: ResourceId) -> &Resource {
+        self.graph.resource(id)
+    }
+
+    fn cells(&self, access: Access) -> Vec<Cell> {
+        let d = texture(self.resource(access.resource));
+        let mip_range = access.mip.map_or(0..mip_count(d), |m| m..m + 1);
+        let layer_range = access.layer.map_or(0..layer_count(d), |l| l..l + 1);
+        mip_range
+            .flat_map(|mip| {
+                layer_range.clone().map(move |layer| Cell {
+                    resource: access.resource,
+                    mip,
+                    layer,
+                })
+            })
+            .collect()
+    }
+
+    fn error(&mut self, code: &'static str, message: String) -> &mut Diagnostic {
+        self.diagnostics.push(Diagnostic::new(code, message));
+        let last = self.diagnostics.len() - 1;
+        &mut self.diagnostics[last]
+    }
+
+    /// The accesses of pass `index`.
+    fn touches(&self, index: usize) -> Vec<Touch> {
+        let pass = &self.graph.passes[index];
+        let mut out = Vec::new();
+        for a in &pass.reads {
+            let depth = self
+                .graph
+                .resources
+                .get(a.resource.0 as usize)
+                .is_some_and(is_depth);
+            out.push(Touch {
+                access: *a,
+                usage: if depth {
+                    Use::DepthRead
+                } else {
+                    Use::ShaderRead
+                },
+                read: true,
+                write: false,
+                slot: Slot::Read,
+            });
+        }
+        for (i, c) in pass.color.iter().enumerate() {
+            let read = match c.load {
+                Some(Load::Clear(_)) => false,
+                Some(Load::Keep) => true,
+                None => c.blends,
+            };
+            out.push(Touch {
+                access: c.target,
+                usage: Use::ColorAttachment,
+                read,
+                write: true,
+                slot: Slot::Color(i),
+            });
+        }
+        if let Some(d) = &pass.depth {
+            // A clear writes the depth whether or not the pass does.
+            let (read, write) = match d.load {
+                Some(Load::Clear(_)) => (false, true),
+                Some(Load::Keep) => (true, d.write),
+                None => (d.test || !d.write, d.write),
+            };
+            out.push(Touch {
+                access: d.target,
+                usage: if d.write {
+                    Use::DepthAttachment
+                } else {
+                    Use::DepthTest
+                },
+                read,
+                write,
+                slot: Slot::Depth,
+            });
+        }
+        out
+    }
+
+    /// E0107, E0212, E0214: each access names a resource that allows it.
+    fn check_accesses(&mut self, index: usize, touches: &[Touch]) -> bool {
+        let before = self.diagnostics.len();
+        let pass = &self.graph.passes[index];
+        let name = pass.name.clone();
+        for t in touches {
+            let Some(r) = self.graph.resources.get(t.access.resource.0 as usize) else {
+                self.error(
+                    "E0107",
+                    format!(
+                        "pass `{name}` uses resource {}, which the graph lacks",
+                        t.access.resource.0
+                    ),
+                );
+                continue;
+            };
+            let rname = r.name.clone();
+            let d = texture(r).clone();
+            match t.slot {
+                Slot::Color(_) if d.format.is_depth() => {
+                    self.error(
+                        "E0212",
+                        format!("pass `{name}` uses depth texture `{rname}` as a color attachment"),
+                    );
+                }
+                Slot::Depth if !d.format.is_depth() => {
+                    self.error(
+                        "E0212",
+                        format!(
+                            "pass `{name}` uses `{rname}` ({}) as its depth attachment, which needs `depth32float`",
+                            d.format.name()
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            if t.slot != Slot::Read && (t.access.mip.is_none() || t.access.layer.is_none()) {
+                self.error(
+                    "E0212",
+                    format!("pass `{name}` attaches `{rname}` without selecting one mip and layer"),
+                );
+            }
+            if let Some(mip) = t.access.mip
+                && mip >= mip_count(&d)
+            {
+                self.error(
+                    "E0214",
+                    format!(
+                        "pass `{name}` selects mip {mip} of `{rname}`, which has {} mips",
+                        mip_count(&d)
+                    ),
+                );
+            }
+            if let Some(layer) = t.access.layer
+                && layer >= layer_count(&d)
+            {
+                self.error(
+                    "E0214",
+                    format!(
+                        "pass `{name}` selects layer {layer} of `{rname}`, which has {} layers",
+                        layer_count(&d)
+                    ),
+                );
+            }
+        }
+        let color_clears = pass.color.iter().map(|c| (c.load, false));
+        let depth_clear = pass.depth.iter().map(|d| (d.load, true));
+        for (load, depth) in color_clears.chain(depth_clear) {
+            if let Some(Load::Clear(value)) = load
+                && matches!(value, ClearValue::Depth(_)) != depth
+            {
+                let what = if depth { "depth" } else { "color" };
+                self.error(
+                    "E0212",
+                    format!(
+                        "pass `{name}` clears its {what} attachment with a value of another kind"
+                    ),
+                );
+            }
+        }
+        if let Some(d) = &pass.depth
+            && !d.write
+            && matches!(d.load, Some(Load::Clear(_)))
+        {
+            self.error(
+                "E0212",
+                format!("pass `{name}` clears a depth attachment it doesn't write"),
+            )
+            .help = Some("set `write`, or keep the depth".to_owned());
+        }
+        self.diagnostics.len() == before
+    }
+
+    /// E0211: a pass reads and writes overlapping subresources.
+    fn check_overlaps(&mut self, index: usize, touches: &[Touch]) {
+        let name = self.graph.passes[index].name.clone();
+        for (i, a) in touches.iter().enumerate() {
+            for b in &touches[i + 1..] {
+                let conflicting = (a.read && !a.write && b.write)
+                    || (b.read && !b.write && a.write)
+                    || (a.write && b.write);
+                if !conflicting || a.access.resource != b.access.resource {
+                    continue;
+                }
+                let same = |x: Option<u32>, y: Option<u32>| x.is_none() || y.is_none() || x == y;
+                if !same(a.access.mip, b.access.mip) || !same(a.access.layer, b.access.layer) {
+                    continue;
+                }
+                let rname = self.resource(a.access.resource).name.clone();
+                self.error(
+                    "E0211",
+                    format!("pass `{name}` reads and writes the same subresource of `{rname}`"),
+                )
+                .help = Some("write to another resource, or another mip or layer".to_owned());
+            }
+        }
+    }
+
+    /// E0215: the attachments of one pass have the same size at every probe.
+    fn check_sizes(&mut self, index: usize) {
+        let pass = &self.graph.passes[index];
+        let targets: Vec<Access> = pass
+            .color
+            .iter()
+            .map(|c| c.target)
+            .chain(pass.depth.as_ref().map(|d| d.target))
+            .collect();
+        let graph = self.graph;
+        let extent = |a: &Access| -> Vec<[u32; 2]> {
+            let d = texture(graph.resource(a.resource));
+            let mip = a.mip.unwrap_or(0);
+            let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
+            PROBES
+                .iter()
+                .map(|(screen, output)| {
+                    let [w, h] = d.size.resolve(*screen, *output);
+                    [shrink(w), shrink(h)]
+                })
+                .collect()
+        };
+        let Some(first) = targets.first() else {
+            return;
+        };
+        let expected = extent(first);
+        for target in &targets[1..] {
+            if extent(target) != expected {
+                let (a, b) = (
+                    self.resource(first.resource).name.clone(),
+                    self.resource(target.resource).name.clone(),
+                );
+                let name = pass.name.clone();
+                self.error(
+                    "E0215",
+                    format!("attachments `{a}` and `{b}` of pass `{name}` differ in size"),
+                );
+            }
+        }
+    }
+
+    /// E0207: transient subresources are written before they are read.
+    fn check_initialization(&mut self, touches: &[Vec<Touch>]) {
+        let mut written: Vec<Cell> = Vec::new();
+        let mut reported: Vec<(usize, ResourceId)> = Vec::new();
+        for (index, ts) in touches.iter().enumerate() {
+            for t in ts {
+                let r = self.resource(t.access.resource);
+                if !t.read || r.lifetime != Lifetime::Transient {
+                    continue;
+                }
+                if self.cells(t.access).iter().all(|c| written.contains(c))
+                    || reported.contains(&(index, t.access.resource))
+                {
+                    continue;
+                }
+                reported.push((index, t.access.resource));
+                let name = self.graph.passes[index].name.clone();
+                let rname = r.name.clone();
+                let later = touches[index + 1..]
+                    .iter()
+                    .position(|ts| {
+                        ts.iter()
+                            .any(|w| w.write && w.access.resource == t.access.resource)
+                    })
+                    .map(|i| self.graph.passes[i + index + 1].name.clone());
+                let mut diagnostic = Diagnostic::new(
+                    "E0207",
+                    format!("pass `{name}` reads `{rname}` before any pass writes it this frame"),
+                )
+                .note(format!("`{rname}` is transient"));
+                diagnostic = match later {
+                    Some(writer) => diagnostic
+                        .note(format!("pass `{writer}` writes `{rname}` but runs later"))
+                        .help(format!("move pass `{writer}` above `{name}`")),
+                    None => diagnostic.help(format!("write `{rname}` in an earlier pass")),
+                };
+                self.diagnostics.push(diagnostic);
+            }
+            for t in ts.iter().filter(|t| t.write) {
+                written.extend(self.cells(t.access));
+            }
+        }
+    }
+}
+
+/// Merges per-cell transitions into whole-resource, per-mip or per-cell
+/// barriers.
+fn merge(compiler: &Compiler, transitions: Vec<(Cell, Use, Use)>) -> Vec<Barrier> {
+    let mut groups: BTreeMap<(ResourceId, Use, Use), Vec<(u32, u32)>> = BTreeMap::new();
+    for (cell, from, to) in transitions {
+        groups
+            .entry((cell.resource, from, to))
+            .or_default()
+            .push((cell.mip, cell.layer));
+    }
+    let mut out = Vec::new();
+    for ((resource, from, to), mut cells) in groups {
+        cells.sort();
+        let whole = Access::whole(resource);
+        if cells.len() == compiler.cells(whole).len() {
+            out.push(Barrier {
+                subresource: whole,
+                from,
+                to,
+            });
+            continue;
+        }
+        let layers = layer_count(texture(compiler.resource(resource)));
+        let mut mips: Vec<u32> = cells.iter().map(|(m, _)| *m).collect();
+        mips.dedup();
+        for mip in mips {
+            let in_mip: Vec<u32> = cells
+                .iter()
+                .filter(|(m, _)| *m == mip)
+                .map(|(_, l)| *l)
+                .collect();
+            if in_mip.len() as u32 == layers {
+                out.push(Barrier {
+                    subresource: Access {
+                        mip: Some(mip),
+                        ..whole
+                    },
+                    from,
+                    to,
+                });
+            } else {
+                out.extend(in_mip.into_iter().map(|layer| Barrier {
+                    subresource: Access {
+                        mip: Some(mip),
+                        layer: Some(layer),
+                        ..whole
+                    },
+                    from,
+                    to,
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// Compiles `graph`, or says everything wrong with it.
+pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
+    let mut c = Compiler {
+        graph,
+        diagnostics: Vec::new(),
+    };
+    let touches: Vec<Vec<Touch>> = (0..graph.passes.len()).map(|i| c.touches(i)).collect();
+    let mut valid = true;
+    for (index, ts) in touches.iter().enumerate() {
+        valid &= c.check_accesses(index, ts);
+    }
+    if valid {
+        for (index, ts) in touches.iter().enumerate() {
+            c.check_overlaps(index, ts);
+            c.check_sizes(index);
+        }
+        c.check_initialization(&touches);
+    }
+    if !c.diagnostics.is_empty() {
+        diagnostic::sort(&mut c.diagnostics);
+        return Err(c.diagnostics);
+    }
+
+    let mut state: BTreeMap<Cell, Use> = BTreeMap::new();
+    let mut passes = Vec::new();
+    for (index, pass) in graph.passes.iter().enumerate() {
+        let ts = &touches[index];
+        // Whether a later pass reads `cell` before one writes all of it
+        // again.
+        let read_later = |cell: &Cell| {
+            for later in &touches[index + 1..] {
+                let mut overwritten = false;
+                for t in later.iter().filter(|t| c.cells(t.access).contains(cell)) {
+                    if t.read {
+                        return true;
+                    }
+                    overwritten |= t.write;
+                }
+                if overwritten {
+                    return false;
+                }
+            }
+            false
+        };
+        let mut transitions = Vec::new();
+        for t in ts {
+            for cell in c.cells(t.access) {
+                let from = state.get(&cell).copied().unwrap_or(Use::Undefined);
+                if from != t.usage || from.writes() || t.usage.writes() {
+                    transitions.push((cell, from, t.usage));
+                }
+                state.insert(cell, t.usage);
+            }
+        }
+        let first_touch = |target: Access| {
+            graph.passes[..index].iter().all(|p| {
+                p.reads
+                    .iter()
+                    .copied()
+                    .chain(p.color.iter().map(|c| c.target))
+                    .chain(p.depth.as_ref().map(|d| d.target))
+                    .all(|a| a.resource != target.resource)
+            })
+        };
+        let ops = |target: Access, load: Option<Load>| -> AttachmentOps {
+            let r = c.resource(target.resource);
+            let transient = r.lifetime == Lifetime::Transient;
+            let load = match load {
+                Some(Load::Keep) => LoadOp::Keep,
+                Some(Load::Clear(v)) => LoadOp::Clear(v),
+                None if transient && first_touch(target) => LoadOp::Discard,
+                None => LoadOp::Keep,
+            };
+            let store = if !transient || c.cells(target).iter().any(&read_later) {
+                StoreOp::Store
+            } else {
+                StoreOp::Discard
+            };
+            AttachmentOps {
+                target,
+                load,
+                store,
+            }
+        };
+        passes.push(CompiledPass {
+            pass: index,
+            name: pass.name.clone(),
+            barriers: merge(&c, transitions),
+            color: pass.color.iter().map(|t| ops(t.target, t.load)).collect(),
+            depth: pass.depth.as_ref().map(|d| ops(d.target, d.load)),
+        });
+    }
+    let mut final_uses = vec![Use::Undefined; graph.resources.len()];
+    for (cell, usage) in state {
+        if cell.mip == 0 && cell.layer == 0 {
+            final_uses[cell.resource.0 as usize] = usage;
+        }
+    }
+    Ok(CompiledGraph { passes, final_uses })
+}

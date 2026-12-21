@@ -1,0 +1,307 @@
+use pomme_shader::graph::{Barrier, LoadOp, StoreOp, Use, compile};
+use pomme_shader::ir::*;
+
+fn image(name: &str, format: Format, lifetime: Lifetime) -> Resource {
+    Resource {
+        name: name.into(),
+        kind: ResourceKind::Engine {
+            name: name.into(),
+            desc: TextureDesc::screen(format),
+        },
+        lifetime,
+    }
+}
+
+fn texture(name: &str, desc: TextureDesc) -> Resource {
+    Resource {
+        name: name.into(),
+        kind: ResourceKind::Texture(desc),
+        lifetime: Lifetime::Transient,
+    }
+}
+
+fn color(id: u32, load: Option<Load>) -> ColorTarget {
+    ColorTarget {
+        target: Access::base(ResourceId(id)),
+        load,
+        blends: false,
+    }
+}
+
+fn depth(id: u32, write: bool, load: Option<Load>) -> DepthTarget {
+    DepthTarget {
+        target: Access::base(ResourceId(id)),
+        test: true,
+        write,
+        load,
+    }
+}
+
+const CLEAR: Option<Load> = Some(Load::Clear(ClearValue::Color([0.0; 4])));
+const CLEAR_DEPTH: Option<Load> = Some(Load::Clear(ClearValue::Depth(1.0)));
+const KEEP: Option<Load> = Some(Load::Keep);
+
+/// The swapchain image and a transient depth, as the vanilla frame has them.
+fn frame(passes: Vec<Pass>) -> FrameGraph {
+    FrameGraph {
+        resources: vec![
+            image("swapchain", Format::Swapchain, Lifetime::External),
+            image("depth", Format::Depth32Float, Lifetime::Transient),
+        ],
+        passes,
+        ..FrameGraph::default()
+    }
+}
+
+fn drawing(name: &str, color_load: Option<Load>, depth_load: Option<Load>) -> Pass {
+    Pass {
+        color: vec![color(0, color_load)],
+        depth: Some(depth(1, true, depth_load)),
+        ..Pass::engine(name)
+    }
+}
+
+fn codes(graph: &FrameGraph) -> Vec<&'static str> {
+    compile(graph)
+        .expect_err("the graph is wrong")
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+/// A resource's first barrier comes from `Undefined`; later ones from the
+/// use the last pass left it in. An external image is always stored.
+#[test]
+fn barriers_follow_each_use() {
+    let graph = frame(vec![
+        drawing("sky", CLEAR, CLEAR_DEPTH),
+        Pass {
+            color: vec![color(0, KEEP)],
+            depth: Some(depth(1, false, KEEP)),
+            ..Pass::engine("water")
+        },
+        Pass {
+            reads: vec![Access::whole(ResourceId(1))],
+            ..Pass::engine("fog")
+        },
+    ]);
+    let compiled = compile(&graph).expect("the graph compiles");
+    assert!(compiled.passes[0].barriers.contains(&Barrier {
+        subresource: Access::whole(ResourceId(1)),
+        from: Use::Undefined,
+        to: Use::DepthAttachment,
+    }));
+    assert!(compiled.passes[1].barriers.contains(&Barrier {
+        subresource: Access::whole(ResourceId(1)),
+        from: Use::DepthAttachment,
+        to: Use::DepthTest,
+    }));
+    assert!(compiled.passes[2].barriers.contains(&Barrier {
+        subresource: Access::whole(ResourceId(1)),
+        from: Use::DepthTest,
+        to: Use::DepthRead,
+    }));
+    assert!(
+        compiled
+            .passes
+            .iter()
+            .flat_map(|p| &p.color)
+            .all(|c| c.store == StoreOp::Store)
+    );
+    assert_eq!(compiled.final_uses, [Use::ColorAttachment, Use::DepthRead]);
+}
+
+/// A transient depth is stored only while a later pass reads it: not when
+/// the next pass to touch it clears it, nor after its last pass.
+#[test]
+fn a_transient_is_stored_only_for_a_later_read() {
+    let graph = frame(vec![
+        drawing("world", CLEAR, CLEAR_DEPTH),
+        drawing("hand", KEEP, KEEP),
+        drawing("outline", KEEP, CLEAR_DEPTH),
+        drawing("gui", KEEP, KEEP),
+    ]);
+    let compiled = compile(&graph).expect("the graph compiles");
+    let stores: Vec<StoreOp> = compiled
+        .passes
+        .iter()
+        .map(|p| p.depth.map(|d| d.store).expect("each pass has depth"))
+        .collect();
+    assert_eq!(
+        stores,
+        [
+            StoreOp::Store,
+            StoreOp::Discard,
+            StoreOp::Store,
+            StoreOp::Discard
+        ]
+    );
+}
+
+/// A transient's first write without a load discards what was there.
+#[test]
+fn a_transients_first_write_discards() {
+    let graph = FrameGraph {
+        resources: vec![texture("bloom", TextureDesc::screen(Format::Rgba16Float))],
+        passes: vec![
+            Pass {
+                color: vec![color(0, None)],
+                ..Pass::engine("bloom")
+            },
+            Pass {
+                color: vec![color(0, None)],
+                ..Pass::engine("bloom_again")
+            },
+        ],
+        ..FrameGraph::default()
+    };
+    let compiled = compile(&graph).expect("the graph compiles");
+    assert_eq!(compiled.passes[0].color[0].load, LoadOp::Discard);
+    assert_eq!(compiled.passes[1].color[0].load, LoadOp::Keep);
+}
+
+#[test]
+fn an_unknown_resource_is_an_error() {
+    let graph = FrameGraph {
+        passes: vec![Pass {
+            reads: vec![Access::whole(ResourceId(7))],
+            ..Pass::engine("lost")
+        }],
+        ..FrameGraph::default()
+    };
+    assert_eq!(codes(&graph), ["E0107"]);
+}
+
+#[test]
+fn reading_a_transient_before_it_is_written_is_an_error() {
+    let graph = frame(vec![
+        Pass {
+            reads: vec![Access::whole(ResourceId(1))],
+            ..Pass::engine("early")
+        },
+        drawing("late", CLEAR, CLEAR_DEPTH),
+    ]);
+    let errors = compile(&graph).expect_err("read before written");
+    assert_eq!(errors[0].code, "E0207");
+    assert!(errors[0].notes.iter().any(|n| n.contains("`late`")));
+}
+
+/// A depth target that is only tested keeps its contents, even with a
+/// clear: a clear writes.
+#[test]
+fn clearing_a_read_only_depth_is_an_error() {
+    let graph = frame(vec![Pass {
+        color: vec![color(0, CLEAR)],
+        depth: Some(depth(1, false, CLEAR_DEPTH)),
+        ..Pass::engine("water")
+    }]);
+    assert_eq!(codes(&graph), ["E0212"]);
+}
+
+#[test]
+fn sampling_a_target_of_the_same_pass_is_an_error() {
+    let graph = frame(vec![
+        drawing("sky", CLEAR, CLEAR_DEPTH),
+        Pass {
+            reads: vec![Access::whole(ResourceId(1))],
+            ..drawing("feedback", KEEP, KEEP)
+        },
+    ]);
+    assert_eq!(codes(&graph), ["E0211"]);
+}
+
+#[test]
+fn misused_formats_clears_and_ranges_are_errors() {
+    let graph = frame(vec![
+        Pass {
+            color: vec![color(1, None)],
+            depth: Some(depth(0, true, None)),
+            ..Pass::engine("swapped")
+        },
+        Pass {
+            color: vec![color(0, CLEAR_DEPTH)],
+            depth: Some(depth(1, true, CLEAR)),
+            ..Pass::engine("wrong_clears")
+        },
+        Pass {
+            color: vec![ColorTarget {
+                target: Access::whole(ResourceId(0)),
+                load: KEEP,
+                blends: false,
+            }],
+            ..Pass::engine("no_mip")
+        },
+        Pass {
+            reads: vec![Access {
+                mip: Some(5),
+                ..Access::whole(ResourceId(0))
+            }],
+            ..Pass::engine("no_such_mip")
+        },
+    ]);
+    assert_eq!(
+        codes(&graph),
+        ["E0212", "E0212", "E0212", "E0212", "E0212", "E0214"]
+    );
+}
+
+/// A screen-sized and an output-sized target differ wherever the render
+/// resolution isn't the output's.
+#[test]
+fn attachments_of_different_sizes_are_an_error() {
+    let output = TextureDesc {
+        size: Size {
+            width: SizeExpr::OutputWidth,
+            height: SizeExpr::OutputHeight,
+        },
+        ..TextureDesc::screen(Format::Rgba8Unorm)
+    };
+    let graph = FrameGraph {
+        resources: vec![
+            texture("scene", TextureDesc::screen(Format::Rgba8Unorm)),
+            texture("display", output),
+        ],
+        passes: vec![Pass {
+            color: vec![color(0, CLEAR), color(1, CLEAR)],
+            ..Pass::engine("both")
+        }],
+        ..FrameGraph::default()
+    };
+    assert_eq!(codes(&graph), ["E0215"]);
+}
+
+/// A deep mip of a long chain shrinks to one texel rather than shifting out
+/// of range.
+#[test]
+fn a_deep_mip_has_a_size() {
+    let deep = TextureDesc {
+        mips: Mips::Count(40),
+        ..TextureDesc::screen(Format::Rgba8Unorm)
+    };
+    let graph = FrameGraph {
+        resources: vec![texture("a", deep.clone()), texture("b", deep)],
+        passes: vec![Pass {
+            color: vec![
+                ColorTarget {
+                    target: Access {
+                        mip: Some(39),
+                        ..Access::base(ResourceId(0))
+                    },
+                    load: CLEAR,
+                    blends: false,
+                },
+                ColorTarget {
+                    target: Access {
+                        mip: Some(38),
+                        ..Access::base(ResourceId(1))
+                    },
+                    load: CLEAR,
+                    blends: false,
+                },
+            ],
+            ..Pass::engine("tiny")
+        }],
+        ..FrameGraph::default()
+    };
+    compile(&graph).expect("both are 1 × 1");
+}

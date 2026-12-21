@@ -55,6 +55,8 @@ pub use context::{Context, ContextError};
 pub use swapchain::Swapchain;
 
 pub type Error = vk::Error;
+/// The texel format the backend names textures and targets with.
+pub type Format = vk::Format;
 
 /// The GPU and what every resource is made with: its memory allocator, the
 /// queue and command pool one-off uploads go through, and the render pass

@@ -4152,6 +4152,7 @@ dependencies = [
  "pomme-item",
  "pomme-protocol",
  "pomme-registry",
+ "pomme-shader",
  "pomme-singleplayer",
  "pomme-text",
  "pyronyx",
@@ -4268,6 +4269,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "pomme-shader"
+version = "0.1.0"
 
 [[package]]
 name = "pomme-singleplayer"
