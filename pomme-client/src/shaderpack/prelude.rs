@@ -25,7 +25,8 @@ pub struct TerrainLighting {
 /// The vertex formats a pack program can be fed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Geometry {
-    /// `PackVertex` plus the section's `ChunkMeta`.
+    /// `PackedVertex` plus the section's `ChunkMeta`, and the quad's
+    /// `QuadRecord`.
     Terrain,
     /// Terrain's translucent water, the same inputs.
     Water,
@@ -54,6 +55,9 @@ layout(std140, set = 0, binding = 1) uniform PommeFrame {
     // x: fog start, y: fog end, in blocks; zw unused.
     vec4 pomme_fog;
     vec4 pomme_fog_color;
+    // x: a block quad's face shade with directional shading off; y: the
+    // states `pomme_block_ids` holds.
+    vec4 pomme_terrain;
 };
 ";
 
@@ -282,14 +286,26 @@ layout(location = 1) in float pomme_in_pos_z;
 layout(location = 2) in uint pomme_in_uv;
 layout(location = 3) in uint pomme_in_sprite;
 layout(location = 4) in vec4 pomme_in_light_tint;
-layout(location = 7) in vec4 pomme_in_shade;
-layout(location = 8) in uint pomme_in_entity;
 vec4 pomme_mc_Entity;
 {TERRAIN_ORIGIN}
+// Each quad's `QuadRecord`, three words a quad: its block, its tint unshaded
+// and face shade, and its corners' ambient occlusion. A vertex's quad is
+// `gl_VertexIndex / 4`, corner `gl_VertexIndex % 4`.
+layout(std430, set = 2, binding = 0) readonly buffer PommeQuads {{
+    uint pomme_quads[];
+}};
 // Level-0 sprite rectangles in atlas texels, as the atlas uploads them.
-layout(std430, set = 2, binding = 0) readonly buffer PommeSprites {{
+layout(std430, set = 3, binding = 2) readonly buffer PommeSprites {{
     uvec4 pomme_sprite_rects[];
 }};
+// Each block state's packed `mc_Entity` (`PackBlockIds`).
+layout(std430, set = 3, binding = 3) readonly buffer PommeBlockIds {{
+    uint pomme_block_ids[];
+}};
+
+vec4 pomme_unorm8x4(uint packed) {{
+    return vec4(uvec4(packed, packed >> 8u, packed >> 16u, packed >> 24u) & 0xFFu) / 255.0;
+}}
 
 // `Direction` order (down, up, north, south, west, east), after 0 = none.
 const vec3 POMME_FACE_NORMALS[7] = vec3[7](
@@ -316,23 +332,32 @@ const TERRAIN_SETUP: &str = "
     vec2 atlas_uv = (vec2(rect.xy) + sprite_uv * vec2(rect.zw)) / pomme_atlas_size.xy;
     pomme_MultiTexCoord0 = vec4(atlas_uv, 0.0, 1.0);
     pomme_MultiTexCoord1 = vec4(round(pomme_in_light_tint.r * 255.0), float(pomme_in_uv >> 24), 0.0, 1.0);
+    uint pomme_quad = uint(gl_VertexIndex) >> 2u;
+    uint pomme_block = pomme_quads[pomme_quad * 3u];
+    bool pomme_fluid = (pomme_block >> 31u) != 0u;
+    vec4 pomme_tint_shade = pomme_unorm8x4(pomme_quads[pomme_quad * 3u + 1u]);
+    float pomme_ao = pomme_unorm8x4(pomme_quads[pomme_quad * 3u + 2u])[uint(gl_VertexIndex) & 3u];
     // Iris's unpacking: the block id, then whether the quad is a fluid's.
-    pomme_mc_Entity = vec4(float(int(pomme_in_entity >> 1u) - 1), float(pomme_in_entity & 1u), 0.0, 1.0);
+    uint pomme_state = pomme_block & 0x7FFFFFFFu;
+    uint pomme_entity = (pomme_state < uint(pomme_terrain.y) ? pomme_block_ids[pomme_state] : 0u)
+        | uint(pomme_fluid);
+    pomme_mc_Entity = vec4(float(int(pomme_entity >> 1u) - 1), float(pomme_entity & 1u), 0.0, 1.0);
 ";
 
 /// [`TERRAIN_SETUP`] and Iris's terrain colour: the tint, with the ambient
-/// occlusion and face shade (the flat one unless `oldLighting`) multiplied
-/// in, or in the alpha under `separateAo`.
+/// occlusion and face shade (the flat one unless `oldLighting`: a fluid's 1,
+/// else the dimension's up face's) multiplied in, or in the alpha under
+/// `separateAo`.
 fn terrain_setup(lighting: TerrainLighting) -> String {
     let shade = if lighting.old_lighting {
-        "pomme_in_shade.x * pomme_in_shade.y"
+        "pomme_ao * pomme_tint_shade.a"
     } else {
-        "pomme_in_shade.x * pomme_in_shade.z"
+        "pomme_ao * (pomme_fluid ? 1.0 : pomme_terrain.x)"
     };
     let color = if lighting.separate_ao {
-        "vec4(pomme_in_light_tint.gba, pomme_shade)"
+        "vec4(pomme_tint_shade.rgb, pomme_shade)"
     } else {
-        "vec4(pomme_in_light_tint.gba * pomme_shade, 1.0)"
+        "vec4(pomme_tint_shade.rgb * pomme_shade, 1.0)"
     };
     format!("{TERRAIN_SETUP}    float pomme_shade = {shade};\n    pomme_Color = {color};\n")
 }
@@ -452,9 +477,9 @@ mod tests {
             };
             Preludes::new(Geometry::Terrain, lighting).vertex_main
         };
-        assert!(color(false, false).contains("pomme_in_shade.x * pomme_in_shade.z;"));
-        assert!(color(false, false).contains("pomme_in_light_tint.gba * pomme_shade, 1.0)"));
-        assert!(color(true, false).contains("vec4(pomme_in_light_tint.gba, pomme_shade)"));
-        assert!(color(false, true).contains("pomme_in_shade.x * pomme_in_shade.y"));
+        assert!(color(false, false).contains("pomme_ao * (pomme_fluid ? 1.0 : pomme_terrain.x);"));
+        assert!(color(false, false).contains("pomme_tint_shade.rgb * pomme_shade, 1.0)"));
+        assert!(color(true, false).contains("vec4(pomme_tint_shade.rgb, pomme_shade)"));
+        assert!(color(false, true).contains("pomme_ao * pomme_tint_shade.a;"));
     }
 }

@@ -4,6 +4,7 @@ use glam::Vec3;
 
 use crate::renderer::camera::{Camera, CameraUniform};
 use crate::renderer::chunk::atlas::TextureAtlas;
+use crate::renderer::geometry::Source;
 use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::{rhi, shader, util};
 
@@ -265,7 +266,7 @@ fn create_pipeline(
                 "particle",
                 shader::include_shader!("particle.vert"),
                 shader::include_shader!("particle.frag"),
-                &[ParticleVertex::BUFFER],
+                Source::Particle.vertex_buffers(),
             )
         },
     )

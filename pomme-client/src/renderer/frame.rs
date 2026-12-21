@@ -9,8 +9,7 @@ use super::pipelines::gui_item_atlas::Slot;
 use super::pipelines::menu_overlay::MenuMesh;
 use super::{
     HEAD_SKIN_ITEM_PREFIX, HeldHand, HumanoidArmPose, Layer, PlayerModelPart, PreparedMenu,
-    PreviewHand, RenderMode, Renderer, TerrainFormat, UseAnim, View, camera, gui_view_proj,
-    preview_box_rect, rhi,
+    PreviewHand, RenderMode, Renderer, UseAnim, View, camera, gui_view_proj, preview_box_rect, rhi,
 };
 
 /// A GUI item icon baked into its atlas slot this frame.
@@ -302,9 +301,6 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
         let frame = self.frame;
         let r = &mut *self.renderer;
         let anchor = r.camera.anchor();
-        // A pack that failed to build leaves its vertex format until the
-        // next frame remeshes; skip those.
-        let vanilla_terrain = r.chunk_buffers.format() == TerrainFormat::Vanilla;
         match pass {
             VanillaPass::PackFinal => {
                 // TODO: the block outline, which packs draw through
@@ -325,20 +321,14 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             }
             VanillaPass::Terrain => {
                 let t_cull = std::time::Instant::now();
-                if vanilla_terrain {
-                    // Solid (no discard) first so it lays down depth and
-                    // early-Z lets the front-to-back order reject occluded
-                    // fragments; cutout after.
-                    r.moving_block_buffers
-                        .upload(&r.ctx.device, frame, moving_blocks);
-                    r.chunk_pipeline.bind(render, frame, false);
-                    r.chunk_buffers
-                        .draw_indirect(render, frame, Layer::Solid, View::Camera);
-                    r.moving_block_buffers.draw(render, frame, Layer::Solid);
-                    r.chunk_pipeline.bind(render, frame, true);
-                    r.chunk_buffers
-                        .draw_indirect(render, frame, Layer::Cutout, View::Camera);
-                    r.moving_block_buffers.draw(render, frame, Layer::Cutout);
+                // Solid (no discard) first so it lays down depth and
+                // early-Z lets the front-to-back order reject occluded
+                // fragments; cutout after.
+                r.moving_block_buffers
+                    .upload(&r.ctx.device, frame, moving_blocks);
+                for (cutout, layer) in [(false, Layer::Solid), (true, Layer::Cutout)] {
+                    r.chunk_pipeline.bind(render, frame, cutout);
+                    r.terrain().draw(render, frame, layer, View::Camera, None);
                 }
                 self.cull_ms = t_cull.elapsed().as_secs_f32() * 1000.0;
             }
@@ -398,13 +388,9 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                 // in front) but doesn't write depth.
                 // TODO: vanilla writes depth here and sorts its translucent
                 // quads back to front.
-                if vanilla_terrain {
-                    r.chunk_pipeline.bind_translucent(render, frame);
-                    r.chunk_buffers
-                        .draw_indirect(render, frame, Layer::Translucent, View::Camera);
-                    r.moving_block_buffers
-                        .draw(render, frame, Layer::Translucent);
-                }
+                r.chunk_pipeline.bind_translucent(render, frame);
+                r.terrain()
+                    .draw(render, frame, Layer::Translucent, View::Camera, None);
             }
             VanillaPass::Clouds => {
                 // Clouds draw after opaque world geometry (so terrain

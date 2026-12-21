@@ -135,13 +135,17 @@ impl BlockStateTable {
             FluidKind::Water => "water",
             FluidKind::Lava => "lava",
         };
+        const LEVELS: [&str; 17] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+            "16",
+        ];
         // `FlowingFluid.getLegacyLevel`.
         let level = if fluid.amount == 8 && !fluid.falling {
             0
         } else {
             8 - fluid.amount.min(8) + if fluid.falling { 8 } else { 0 }
         };
-        self.state_with(name, &[("level", &level.to_string())])
+        self.state_with(name, &[("level", LEVELS[usize::from(level)])])
             .unwrap_or(BlockState::AIR)
     }
 

@@ -1,6 +1,6 @@
 use crate::renderer::camera::CameraUniform;
 use crate::renderer::chunk::atlas::TextureAtlas;
-use crate::renderer::chunk::buffer::CHUNK_VERTEX_BUFFERS;
+use crate::renderer::geometry::Source;
 use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::{rhi, shader, util};
 
@@ -151,7 +151,7 @@ fn create_pipelines(
             label,
             shader::include_shader!("chunk.vert"),
             fragment_shader,
-            &CHUNK_VERTEX_BUFFERS,
+            Source::Terrain.vertex_buffers(),
         )
     };
     let translucent = rhi::RenderPipelineDesc {

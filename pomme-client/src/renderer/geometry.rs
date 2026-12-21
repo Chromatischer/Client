@@ -1,0 +1,73 @@
+//! The world's geometry, as every renderer draws it.
+//!
+//! Vanilla's passes and a shader pack's programs draw the same buffers in the
+//! same vertex layouts. Each [`Source`] is one kind of the world's geometry,
+//! kept once by its own pipeline module, and names the vertex input every
+//! pipeline drawing it is built with. Terrain also keeps a
+//! [`QuadRecord`](super::chunk::mesher::QuadRecord) per quad for renderers
+//! that shade it their own way, which [`Terrain::draw`] binds for them.
+
+use super::chunk::buffer::{CHUNK_VERTEX_BUFFERS, ChunkBufferStore, Layer, View};
+use super::chunk::moving_blocks::MovingBlockBuffers;
+use super::pipelines::entity_renderer::INSTANCED_BUFFERS;
+use super::pipelines::particle::ParticleVertex;
+use super::pipelines::sky::SkyVertex;
+use super::rhi;
+
+/// A kind of the world's geometry, by the buffers it is drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Chunk sections and the blocks pistons move: 16-byte
+    /// [`PackedVertex`](super::chunk::mesher::PackedVertex)es, a section
+    /// origin per instance and a quad record per quad.
+    Terrain,
+    /// Entity model parts:
+    /// [`EntityVertex`](super::entity_model::EntityVertex)es, instanced per
+    /// entity part.
+    Entity,
+    /// Block entity parts: the same vertices, placed by push constants.
+    BlockEntity,
+    /// Particle billboards: [`ParticleVertex`]es around their anchor.
+    Particle,
+    /// The sky dome, sun, moon, stars and sunrise fan: [`SkyVertex`]es.
+    Sky,
+}
+
+impl Source {
+    /// The vertex buffers a pipeline drawing it binds.
+    pub fn vertex_buffers(self) -> &'static [rhi::VertexBufferLayout<'static>] {
+        match self {
+            Self::Terrain => &CHUNK_VERTEX_BUFFERS,
+            Self::Entity => &INSTANCED_BUFFERS,
+            Self::BlockEntity => &INSTANCED_BUFFERS[..1],
+            Self::Particle => &[ParticleVertex::BUFFER],
+            Self::Sky => &[SkyVertex::BUFFER],
+        }
+    }
+}
+
+/// Terrain, the [`Source::Terrain`] geometry: the chunk sections and the
+/// blocks pistons move.
+#[derive(Clone, Copy)]
+pub struct Terrain<'a> {
+    pub chunks: &'a ChunkBufferStore,
+    pub moving_blocks: &'a MovingBlockBuffers,
+}
+
+impl Terrain<'_> {
+    /// Draws `layer` as `view` culled it: the chunk sections, then the moving
+    /// blocks. The caller binds a [`Source::Terrain`] pipeline first; one
+    /// that reads the quad records gets each buffer's bound at set
+    /// `records`, in the chunk store's `RECORDS_LAYOUT`.
+    pub fn draw(
+        self,
+        pass: &rhi::backend::RenderPassEncoder,
+        frame: usize,
+        layer: Layer,
+        view: View,
+        records: Option<u32>,
+    ) {
+        self.chunks.draw_indirect(pass, frame, layer, view, records);
+        self.moving_blocks.draw(pass, frame, layer, records);
+    }
+}
