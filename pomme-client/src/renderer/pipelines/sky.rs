@@ -3,6 +3,7 @@ use std::f32::consts::{FRAC_PI_4, TAU};
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::renderer::camera::Camera;
+use crate::renderer::geometry::Source;
 use crate::renderer::{rhi, shader, util};
 use crate::resources::{ResourceManager, resource_id};
 use crate::world::block::model::CardinalLightType;
@@ -745,7 +746,7 @@ fn create_pipelines(
                     label,
                     shader::include_shader!("sky.vert"),
                     shader::include_shader!("sky.frag"),
-                    &[SkyVertex::BUFFER],
+                    Source::Sky.vertex_buffers(),
                 )
             },
         )

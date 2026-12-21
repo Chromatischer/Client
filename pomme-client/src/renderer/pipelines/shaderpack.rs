@@ -11,17 +11,14 @@ use std::sync::Arc;
 use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 
 use crate::renderer::chunk::atlas::TextureAtlas;
-use crate::renderer::chunk::buffer::PACK_CHUNK_VERTEX_BUFFERS;
-use crate::renderer::entity_model::EntityVertex;
+use crate::renderer::geometry::Source;
 use crate::renderer::pipelines::entity_renderer::{PackShadow, SWIRL_BLEND};
 use crate::renderer::pipelines::lightmap::Lightmap;
-use crate::renderer::pipelines::particle::ParticleVertex;
-use crate::renderer::pipelines::sky::{
-    SKY_PUSH_SIZE, SkyDraw, SkyPipeline, SkyVertex, celestial_pose,
-};
+use crate::renderer::pipelines::sky::{SKY_PUSH_SIZE, SkyDraw, SkyPipeline, celestial_pose};
 use crate::renderer::rhi::{self, TextureTransition, TextureUse};
 use crate::renderer::{MAX_FRAMES_IN_FLIGHT, util};
 use crate::shaderpack::alpha_test::AlphaTest;
+use crate::shaderpack::block_ids::PackBlockIds;
 use crate::shaderpack::directives::{
     BufferSettings, ShadowSettings, TargetSettings, buffer_index, shadow_buffer_index,
 };
@@ -31,9 +28,14 @@ use crate::shaderpack::prelude::Geometry;
 use crate::shaderpack::programs::{Gbuffers, Stage};
 use crate::shaderpack::uniforms::CustomUniforms;
 use crate::shaderpack::{self, CompiledProgram, PackError, ProgramText, ShaderPack};
+use crate::world::block::model::CardinalLightType;
 
 /// Buffers a pack can name, `colortex0` to `colortex31`.
 const BUFFERS: usize = 32;
+
+/// The set a terrain program reads the quad records at, which
+/// [`crate::renderer::geometry::Terrain::draw`] binds per buffer it draws.
+pub const TERRAIN_RECORDS_SET: u32 = 2;
 
 /// What the geometry passes draw, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,9 +81,25 @@ impl PackGeometry {
         self != self.drawn()
     }
 
-    /// Whether it draws chunk sections, which read the sprite rectangles.
+    /// The geometry it draws from.
+    fn draws_from(self) -> Source {
+        match self.drawn() {
+            Self::SkyBasic | Self::SkyTextured => Source::Sky,
+            Self::Terrain | Self::Water => Source::Terrain,
+            Self::Entities | Self::EntitiesTranslucent | Self::EntityEyes => Source::Entity,
+            Self::BlockEntities => Source::BlockEntity,
+            Self::Particles | Self::ParticlesTranslucent => Source::Particle,
+            Self::ShadowTerrain
+            | Self::ShadowEntities
+            | Self::ShadowBlockEntities
+            | Self::ShadowWater => unreachable!("drawn geometries aren't shadow ones"),
+        }
+    }
+
+    /// Whether it draws terrain, which reads the quad records and the
+    /// terrain group.
     fn terrain(self) -> bool {
-        matches!(self.drawn(), Self::Terrain | Self::Water)
+        self.draws_from() == Source::Terrain
     }
 
     /// Whether it draws the translucent water sections.
@@ -204,7 +222,8 @@ impl ShadowCasters {
 }
 
 /// A geometry program's pipeline and the groups it binds at sets 0-2; the
-/// caller binds the albedo texture at set 3.
+/// caller binds the albedo texture at set 3. Terrain binds its own sets 2
+/// and 3.
 #[derive(Clone, Copy)]
 pub struct PackBinding {
     pub pipeline: rhi::backend::RenderPipeline,
@@ -254,6 +273,9 @@ pub struct PackWorld {
     pub temperature: f32,
     pub rainfall: f32,
     pub blindness: f32,
+    /// The dimension's face shades. With directional shading off, as Iris
+    /// gives a pack without `oldLighting`, every block face takes the up one.
+    pub cardinal_light: CardinalLightType,
 }
 
 /// `PommeFrame` in the preludes.
@@ -267,6 +289,8 @@ struct FrameUniform {
     atlas_size: [f32; 4],
     fog: [f32; 4],
     fog_color: [f32; 4],
+    /// x: the face shade of a block's quads with directional shading off.
+    terrain: [f32; 4],
 }
 
 type SamplerBindings = Vec<(u32, rhi::backend::BindingResource)>;
@@ -374,11 +398,16 @@ pub struct PackRenderer {
     frame_buffers: Vec<rhi::backend::Buffer>,
     empty_layout: rhi::backend::BindGroupLayout,
     empty_group: rhi::backend::BindGroup,
-    sprite_layout: rhi::backend::BindGroupLayout,
-    sprite_group: rhi::backend::BindGroup,
+    /// The chunk store's quad records, terrain's set 2; not this pack's.
+    records_layout: rhi::backend::BindGroupLayout,
+    /// Terrain's set 3: the atlas, its sprite rectangles, and `block_ids`.
+    terrain_layout: rhi::backend::BindGroupLayout,
+    terrain_group: rhi::backend::BindGroup,
+    /// The `mc_Entity` of each block state, as [`PackBlockIds`] packs it.
+    block_ids: rhi::backend::Buffer,
     albedo_layout: rhi::backend::BindGroupLayout,
-    /// The atlas as a set-3 albedo group, for terrain.
-    pub atlas_group: rhi::backend::BindGroup,
+    /// The atlas as a set-3 albedo group.
+    atlas_group: rhi::backend::BindGroup,
     geometry: BTreeMap<PackGeometry, Program>,
     /// Each stage's full-screen programs, by `Stage`.
     full_screen: [Vec<Program>; Stage::ALL.len()],
@@ -435,7 +464,10 @@ fn buffer_format(name: Option<&str>) -> rhi::TextureFormat {
 
 impl PackRenderer {
     /// Compiles `pack`'s milestone-1 programs for `dimension` and builds
-    /// their targets; an error disables the pack.
+    /// their targets; an error disables the pack. Terrain programs read the
+    /// quad records in `records_layout`'s groups, and `block_ids`, which
+    /// were built from the pack's `block.properties`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &rhi::backend::Device,
         pack: &ShaderPack,
@@ -444,6 +476,8 @@ impl PackRenderer {
         swapchain_targets: rhi::backend::PipelineTargets,
         atlas: &TextureAtlas,
         lightmap: &Lightmap,
+        records_layout: rhi::backend::BindGroupLayout,
+        block_ids: &PackBlockIds,
     ) -> Result<Self, String> {
         let shadow_casters = ShadowCasters::read(pack);
         let gbuffers: Vec<(PackGeometry, CompiledProgram)> = [
@@ -558,21 +592,40 @@ impl PackRenderer {
         let shadow_nearest = compare(rhi::SamplerDesc::NEAREST);
         let empty_layout = rhi::backend::create_bind_group_layout(device, &[]);
         let empty_group = device.create_bind_group(empty_layout, &[]);
-        let sprite_layout = rhi::backend::create_bind_group_layout(
+        let terrain_layout = rhi::backend::create_bind_group_layout(
             device,
-            &[rhi::BindGroupLayoutEntry::storage(
-                rhi::ShaderStages::VERTEX,
-            )],
+            &[
+                util::FRAGMENT_TEXTURE[0],
+                util::FRAGMENT_TEXTURE[1],
+                rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+                rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+            ],
         );
-        let sprite_group = device.create_bind_group(
-            sprite_layout,
-            &[(
-                0,
-                rhi::backend::BindingResource::storage(
-                    &atlas.sprite_rects,
-                    atlas.sprite_rects_bytes(),
+        let states = block_ids.states();
+        let block_ids = rhi::backend::Buffer::with_data(
+            device,
+            "pack_block_ids",
+            bytemuck::cast_slice(if states.is_empty() { &[0] } else { states }),
+            rhi::BufferUsages::STORAGE,
+        );
+        let [texture, sampler] = util::texture_binding(atlas.texture.handle(), atlas.sampler);
+        let terrain_group = device.create_bind_group(
+            terrain_layout,
+            &[
+                texture,
+                sampler,
+                (
+                    2,
+                    rhi::backend::BindingResource::storage(
+                        &atlas.sprite_rects,
+                        atlas.sprite_rects_bytes(),
+                    ),
                 ),
-            )],
+                (
+                    3,
+                    rhi::backend::BindingResource::storage(&block_ids, block_ids.size()),
+                ),
+            ],
         );
         let albedo_layout = rhi::backend::create_bind_group_layout(device, util::FRAGMENT_TEXTURE);
         let atlas_group = util::create_texture_group(
@@ -600,8 +653,10 @@ impl PackRenderer {
             frame_buffers,
             empty_layout,
             empty_group,
-            sprite_layout,
-            sprite_group,
+            records_layout,
+            terrain_layout,
+            terrain_group,
+            block_ids,
             albedo_layout,
             atlas_group,
             geometry: BTreeMap::new(),
@@ -749,10 +804,10 @@ impl PackRenderer {
             })
             .collect();
         let sampler_layout = rhi::backend::create_bind_group_layout(device, &sampler_entries);
-        let resources = if geometry.is_some_and(PackGeometry::terrain) {
-            self.sprite_layout
+        let [resources, albedo] = if geometry.is_some_and(PackGeometry::terrain) {
+            [self.records_layout, self.terrain_layout]
         } else {
-            self.empty_layout
+            [self.empty_layout, self.albedo_layout]
         };
         let sky = matches!(
             geometry,
@@ -772,33 +827,12 @@ impl PackRenderer {
         };
         let layout = rhi::backend::create_pipeline_layout(
             device,
-            &[
-                uniform_layout,
-                sampler_layout,
-                resources,
-                self.albedo_layout,
-            ],
+            &[uniform_layout, sampler_layout, resources, albedo],
             push_constants,
         );
         let vertex = bytemuck::cast_slice(&compiled.vertex);
         let fragment = bytemuck::cast_slice(&compiled.fragment);
-        let entity_buffers = crate::renderer::pipelines::entity_renderer::INSTANCED_BUFFERS;
-        let block_entity_buffers = [EntityVertex::BUFFER];
-        let sky_buffers = [SkyVertex::BUFFER];
-        let particle_buffers = [ParticleVertex::BUFFER];
-        let vertex_buffers: &[rhi::VertexBufferLayout] = match geometry.map(PackGeometry::drawn) {
-            Some(PackGeometry::SkyBasic | PackGeometry::SkyTextured) => &sky_buffers,
-            Some(PackGeometry::Terrain | PackGeometry::Water) => &PACK_CHUNK_VERTEX_BUFFERS,
-            Some(
-                PackGeometry::Entities
-                | PackGeometry::EntitiesTranslucent
-                | PackGeometry::EntityEyes,
-            ) => &entity_buffers,
-            Some(PackGeometry::BlockEntities) => &block_entity_buffers,
-            Some(PackGeometry::Particles | PackGeometry::ParticlesTranslucent) => &particle_buffers,
-            Some(_) => unreachable!("drawn geometries aren't shadow ones"),
-            None => &[],
-        };
+        let vertex_buffers = geometry.map_or(&[][..], |g| g.draws_from().vertex_buffers());
         let desc = rhi::RenderPipelineDesc {
             // The pack draws in OpenGL's orientation, which Vulkan flips:
             // front faces wind the other way round. Iris draws the shadow
@@ -1019,6 +1053,8 @@ impl PackRenderer {
             projection: data.projection,
             camera: data.camera,
         };
+        // As a unorm8, as the terrain's other shades are.
+        let flat_shade = (data.world.cardinal_light.table().up * 255.0).round() / 255.0;
         let frame_uniform = |view: Mat4, projection: Mat4| FrameUniform {
             view: view.to_cols_array(),
             projection: projection.to_cols_array(),
@@ -1027,6 +1063,7 @@ impl PackRenderer {
             atlas_size: [data.atlas_size as f32, data.atlas_size as f32, 0.0, 0.0],
             fog: [data.fog[0], data.fog[1], 0.0, 0.0],
             fog_color: data.fog_color.extend(1.0).to_array(),
+            terrain: [flat_shade, 0.0, 0.0, 0.0],
         };
         self.frame_buffers[frame].write(bytemuck::bytes_of(&frame_uniform(
             data.view,
@@ -1305,21 +1342,22 @@ impl PackRenderer {
     ) -> Option<(rhi::backend::RenderPassEncoder, PackBinding)> {
         let sampler_set = self.bind_samplers(device, ProgramRef::Geometry(geometry), false)?;
         let program = self.program_ref(ProgramRef::Geometry(geometry))?;
-        let resources = if geometry.terrain() {
-            self.sprite_group
-        } else {
-            self.empty_group
-        };
         let binding = PackBinding {
             pipeline: program.pipeline,
             variant: program.variant,
-            sets: [program.uniform_sets[frame], sampler_set, resources],
+            sets: [program.uniform_sets[frame], sampler_set, self.empty_group],
         };
         let (attachments, depth, extent) = self.geometry_targets(program, geometry.shadow());
         self.transition(encoder, &attachments, Some(depth), true);
         let mut pass = self.begin(device, encoder, attachments, Some(depth), extent);
         pass.set_pipeline(&binding.pipeline);
-        pass.set_bind_groups(0, &binding.sets);
+        if geometry.terrain() {
+            // Set 2, the quad records, goes with each buffer terrain draws.
+            pass.set_bind_groups(0, &binding.sets[..2]);
+            pass.set_bind_group(3, self.terrain_group);
+        } else {
+            pass.set_bind_groups(0, &binding.sets);
+        }
         Some((pass, binding))
     }
 
@@ -1506,10 +1544,11 @@ impl PackRenderer {
         }
         util::destroy_buffers(device, &mut self.frame_buffers);
         self.empty_group.destroy(device);
-        self.sprite_group.destroy(device);
+        self.terrain_group.destroy(device);
         self.atlas_group.destroy(device);
+        std::mem::take(&mut self.block_ids).destroy(device);
         self.empty_layout.destroy(device);
-        self.sprite_layout.destroy(device);
+        self.terrain_layout.destroy(device);
         self.albedo_layout.destroy(device);
     }
 }

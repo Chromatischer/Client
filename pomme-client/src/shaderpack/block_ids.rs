@@ -216,8 +216,9 @@ impl BlockIds {
     }
 }
 
-/// The packed `mc_Entity` of every block state, for the mesher: Iris's
-/// `(id + 1) << 1`, with the low bit set for fluid quads.
+/// The packed `mc_Entity` of every block state, by raw state id, which a
+/// terrain program looks its quad's block up in: Iris's `(id + 1) << 1`,
+/// whose low bit the quad's record sets for a fluid's surface.
 pub struct PackBlockIds {
     /// The entries these came from, to tell when a pack changes.
     pub source: Arc<BlockIds>,
@@ -234,13 +235,9 @@ impl PackBlockIds {
         Self { source, states }
     }
 
-    pub fn block(&self, state: pomme_block::BlockState) -> u32 {
-        self.states.get(state.id() as usize).copied().unwrap_or(0)
-    }
-
-    /// A fluid quad's: the id of the fluid's legacy block.
-    pub fn fluid(&self, legacy_block: pomme_block::BlockState) -> u32 {
-        self.block(legacy_block) | 1
+    /// Each state's packed id, by raw state id.
+    pub fn states(&self) -> &[u32] {
+        &self.states
     }
 }
 

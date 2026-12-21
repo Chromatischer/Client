@@ -6,6 +6,7 @@ pub(crate) mod distant;
 pub mod entity_model;
 pub(crate) mod fog;
 mod frame;
+pub(crate) mod geometry;
 pub(crate) mod graph;
 pub(crate) mod packing;
 pub mod pipelines;
@@ -33,7 +34,7 @@ use camera::{Camera, CameraUniform};
 use chunk::atlas::{AtlasUVMap, TextureAtlas};
 use chunk::buffer::{ChunkBufferStore, Layer, View};
 use chunk::mesh_source::MeshSource;
-use chunk::mesher::{ChunkMeshData, TerrainFormat};
+use chunk::mesher::ChunkMeshData;
 use chunk::moving_blocks::{MovingBlockBuffers, MovingBlockRender};
 use glam::{Mat4, Vec3, dvec3};
 use pipelines::block_entity::BlockEntityPipeline;
@@ -421,6 +422,9 @@ pub struct Renderer {
     shader_pack_selected: Option<std::path::PathBuf>,
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
+    /// The `mc_Entity` of each block state, from the selected pack's
+    /// `block.properties` once the game has built them.
+    pack_block_ids: Option<Arc<crate::shaderpack::block_ids::PackBlockIds>>,
     /// The frame graph of each vanilla frame shape drawn so far.
     vanilla_graphs: graph::vanilla::VanillaGraphs,
     chunk_buffers: ChunkBufferStore,
@@ -686,8 +690,6 @@ impl Renderer {
         let entity_renderer =
             EntityRenderer::new(&ctx.device, swapchain_state.targets(), resources, &lightmap);
 
-        let moving_block_buffers = MovingBlockBuffers::new(&ctx.device);
-
         let entity_shadow_pipeline =
             EntityShadowPipeline::new(&ctx.device, swapchain_state.targets(), resources);
 
@@ -700,6 +702,8 @@ impl Renderer {
         );
 
         let chunk_buffers = ChunkBufferStore::new(&ctx.device, ctx.indirect_draw);
+        let moving_block_buffers =
+            MovingBlockBuffers::new(&ctx.device, chunk_buffers.records_layout());
 
         let mut item_entity_pipeline = pipelines::item_entity::ItemEntityPipeline::new(
             &ctx.device,
@@ -774,6 +778,7 @@ impl Renderer {
             shader_pack: None,
             shader_pack_selected: None,
             pack_world: Default::default(),
+            pack_block_ids: None,
             vanilla_graphs,
             chunk_border_pipeline,
             item_entity_pipeline,
@@ -958,6 +963,13 @@ impl Renderer {
         let Some((files, built)) = &mut self.shader_pack else {
             return false;
         };
+        let Some(block_ids) = self
+            .pack_block_ids
+            .as_ref()
+            .filter(|ids| Arc::ptr_eq(&ids.source, &files.block_ids))
+        else {
+            return false;
+        };
         if built.as_ref().is_some_and(|p| p.dimension() != dimension) {
             self.ctx.device.wait_idle();
             if let Some(mut pack) = built.take() {
@@ -973,6 +985,8 @@ impl Renderer {
                 self.swapchain.targets(),
                 &self.atlas,
                 &self.lightmap,
+                self.chunk_buffers.records_layout(),
+                block_ids,
             ) {
                 Ok(pack) => *built = Some(pack),
                 Err(e) => {
@@ -997,7 +1011,7 @@ impl Renderer {
         mode: &RenderMode,
     ) {
         use pipelines::entity_renderer::PackLayer;
-        use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer};
+        use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer, TERRAIN_RECORDS_SET};
 
         use crate::shaderpack::programs::Stage;
         let RenderMode::World {
@@ -1060,23 +1074,17 @@ impl Renderer {
             planes
         });
 
-        let chunks = &self.chunk_buffers;
-        let moving_blocks = &self.moving_block_buffers;
-        let terrain = |pack: &mut PackRenderer, geometry, view| {
-            if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
-                pass.set_bind_group(3, pack.atlas_group);
-                for layer in [Layer::Solid, Layer::Cutout] {
-                    chunks.draw_indirect(&pass, frame, layer, view);
-                    moving_blocks.draw(&pass, frame, layer);
-                }
-                pack.end_geometry(encoder, pass, geometry);
-            }
+        let world = geometry::Terrain {
+            chunks: &self.chunk_buffers,
+            moving_blocks: &self.moving_block_buffers,
         };
-        let water = |pack: &mut PackRenderer, geometry, view| {
+        const OPAQUE: &[Layer] = &[Layer::Solid, Layer::Cutout];
+        const TRANSLUCENT: &[Layer] = &[Layer::Translucent];
+        let terrain = |pack: &mut PackRenderer, geometry, view, layers: &[Layer]| {
             if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
-                pass.set_bind_group(3, pack.atlas_group);
-                chunks.draw_indirect(&pass, frame, Layer::Translucent, view);
-                moving_blocks.draw(&pass, frame, Layer::Translucent);
+                for &layer in layers {
+                    world.draw(&pass, frame, layer, view, Some(TERRAIN_RECORDS_SET));
+                }
                 pack.end_geometry(encoder, pass, geometry);
             }
         };
@@ -1143,12 +1151,17 @@ impl Renderer {
         // sun or moon, `shadowtex1` copied before its translucents.
         // TODO: `shadowDistanceRenderMul` and `entityShadowDistanceMul`.
         if let Some(planes) = shadow_planes {
-            terrain(&mut pack, PackGeometry::ShadowTerrain, View::Shadow);
+            terrain(&mut pack, PackGeometry::ShadowTerrain, View::Shadow, OPAQUE);
             let casters = DrawTarget::Shadow(pack.shadow_casters);
             draw_entities(&mut pack, PackGeometry::ShadowEntities, &planes, casters);
             draw_block_entities(&mut pack, PackGeometry::ShadowBlockEntities);
             pack.copy_opaque_depth(encoder, true);
-            water(&mut pack, PackGeometry::ShadowWater, View::Shadow);
+            terrain(
+                &mut pack,
+                PackGeometry::ShadowWater,
+                View::Shadow,
+                TRANSLUCENT,
+            );
         }
         pack.run_full_screen(device, encoder, frame, Stage::Prepare);
         // Drawn underwater too, as Iris does; the pack fogs it.
@@ -1167,7 +1180,7 @@ impl Renderer {
         pack.draw_sky(device, encoder, frame, &self.sky_pipeline, &draws);
 
         let frustum = self.camera.frustum_planes();
-        terrain(&mut pack, PackGeometry::Terrain, View::Camera);
+        terrain(&mut pack, PackGeometry::Terrain, View::Camera, OPAQUE);
         draw_entities(
             &mut pack,
             PackGeometry::Entities,
@@ -1193,7 +1206,7 @@ impl Renderer {
         draw_particles(&mut pack, false);
         pack.copy_opaque_depth(encoder, false);
         pack.run_full_screen(device, encoder, frame, Stage::Deferred);
-        water(&mut pack, PackGeometry::Water, View::Camera);
+        terrain(&mut pack, PackGeometry::Water, View::Camera, TRANSLUCENT);
         draw_particles(&mut pack, true);
         pack.run_full_screen(device, encoder, frame, Stage::Composite);
         // TODO: weather, clouds, dropped items, thrown items, item frames,
@@ -1772,7 +1785,7 @@ impl Renderer {
     /// Whether the vanilla terrain path draws, not a shader pack's: distant
     /// terrain's GPU state is only worth holding while it does.
     pub fn distant_terrain_path(&self) -> bool {
-        self.shader_pack.is_none() && self.chunk_buffers.format() == TerrainFormat::Vanilla
+        self.shader_pack.is_none()
     }
 
     /// Whether distant terrain out to `chunks` draws this frame: on, the
@@ -1798,19 +1811,29 @@ impl Renderer {
         )
     }
 
-    /// The block ids to mesh terrain for: the shader pack's while one can
-    /// draw the world, else none for vanilla.
-    pub fn pack_block_ids(&self) -> Option<Arc<crate::shaderpack::block_ids::BlockIds>> {
-        self.shader_pack
-            .as_ref()
-            .filter(|_| self.camera.top_down().is_none())
-            .map(|(pack, _)| Arc::clone(&pack.block_ids))
+    /// The world's terrain, as every renderer draws it.
+    fn terrain(&self) -> geometry::Terrain<'_> {
+        geometry::Terrain {
+            chunks: &self.chunk_buffers,
+            moving_blocks: &self.moving_block_buffers,
+        }
     }
 
-    /// Drops every chunk mesh and draws them in `format` from now on.
-    pub fn set_terrain_format(&mut self, format: TerrainFormat) {
-        self.wait_for_all_frames();
-        self.chunk_buffers.set_format(&self.ctx.device, format);
+    /// The selected shader pack's `block.properties`, while the block ids
+    /// its terrain programs read haven't been built from them.
+    pub fn pack_block_ids_wanted(&self) -> Option<Arc<crate::shaderpack::block_ids::BlockIds>> {
+        let (pack, _) = self.shader_pack.as_ref()?;
+        let built = self
+            .pack_block_ids
+            .as_ref()
+            .is_some_and(|ids| Arc::ptr_eq(&ids.source, &pack.block_ids));
+        (!built).then(|| Arc::clone(&pack.block_ids))
+    }
+
+    /// Sets the block ids the shader pack's terrain programs read, built
+    /// from its [`Self::pack_block_ids_wanted`].
+    pub fn set_pack_block_ids(&mut self, ids: Arc<crate::shaderpack::block_ids::PackBlockIds>) {
+        self.pack_block_ids = Some(ids);
     }
 
     pub fn render_assets(&self) -> &BlockRenderAssets {

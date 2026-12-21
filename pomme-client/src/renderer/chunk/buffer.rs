@@ -5,21 +5,21 @@ use std::time::{Duration, Instant};
 
 use glam::DVec3;
 
-use super::mesher::{
-    ChunkAABB, ChunkMeshData, PackVertex, PackedVertex, SectionMesh, TerrainFormat,
-};
+use super::mesher::{ChunkAABB, ChunkMeshData, PackedVertex, QuadRecord, SectionMesh};
 use super::tlsf::Tlsf;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::rhi::IndirectDrawFeatures;
 use crate::renderer::{MAX_FRAMES_IN_FLIGHT, rhi, shader, util};
 
 /// An arena of vanilla's 128 MiB vertex heap (`UberGpuBuffer`) at the
-/// vanilla format's 16-byte vertex.
+/// 16-byte [`PackedVertex`].
 const ARENA_SIZE: ArenaSize = ArenaSize::new(8 << 20);
+const VERTEX_SIZE: u64 = size_of::<PackedVertex>() as u64;
 const INDEX_SIZE: u64 = size_of::<u32>() as u64;
+/// A quad's [`QuadRecord`], at record `vertex / 4` of its arena's records.
+const RECORD_SIZE: u64 = size_of::<QuadRecord>() as u64;
 /// Discrete GPUs batch a frame's uploads through the staging buffer in one
-/// transfer, so it holds several columns to keep sub-flushes rare. Sized for
-/// vanilla vertices; a shader pack's larger ones flush sooner.
+/// transfer, so it holds several columns to keep sub-flushes rare.
 const STAGING_SIZE: u64 = 12 << 20;
 /// Without `VK_EXT_memory_budget`, the share of the arenas' memory heaps
 /// they may take.
@@ -54,19 +54,36 @@ struct ArenaSize {
 }
 
 impl ArenaSize {
-    /// Room for `vertices`, and six indices per four-vertex quad.
+    /// Room for `vertices`, rounded down to whole quads, and six indices per
+    /// four-vertex quad.
     const fn new(vertices: u32) -> Self {
+        let vertices = vertices / 4 * 4;
         Self {
             vertices,
             indices: vertices / 2 * 3,
         }
     }
 
-    /// Both heaps in bytes, at `format`'s vertex size.
-    fn bytes(self, format: TerrainFormat) -> u64 {
-        u64::from(self.vertices) * format.vertex_size() + u64::from(self.indices) * INDEX_SIZE
+    /// The vertex, index and record heaps in bytes.
+    fn bytes(self) -> u64 {
+        u64::from(self.vertices) * VERTEX_SIZE
+            + u64::from(self.indices) * INDEX_SIZE
+            + record_bytes(self.vertices)
     }
 }
+
+/// The record bytes of `vertices`, a whole number of quads: also the byte
+/// offset of the record of the quad starting at vertex `vertices`.
+fn record_bytes(vertices: u32) -> u64 {
+    debug_assert!(vertices.is_multiple_of(4), "terrain slices are whole quads");
+    u64::from(vertices / 4) * RECORD_SIZE
+}
+
+/// An arena's [`QuadRecord`]s, as [`ChunkBufferStore::draw_indirect`] binds
+/// them for a pipeline that reads them.
+const RECORDS_LAYOUT: &[rhi::BindGroupLayoutEntry] = &[rhi::BindGroupLayoutEntry::storage(
+    rhi::ShaderStages::VERTEX,
+)];
 
 /// The cull pass's bindings: meta, frustum, then indirect draws and a count
 /// per [`Layer`], and the columns' visibility masks.
@@ -232,7 +249,7 @@ impl ChunkMeta {
     }
 }
 
-/// [`PackedVertex`]'s attributes; a [`PackVertex`] starts with one.
+/// [`PackedVertex`]'s attributes.
 const VERTEX_ATTRIBUTES: [rhi::VertexAttribute; 5] = {
     const POS: u32 = offset_of!(PackedVertex, pos) as u32;
     [
@@ -265,65 +282,32 @@ const VERTEX_ATTRIBUTES: [rhi::VertexAttribute; 5] = {
     ]
 };
 
-const PACK_VERTEX_ATTRIBUTES: [rhi::VertexAttribute; 7] = {
-    let [pos_xy, pos_z, uv, sprite, light_tint] = VERTEX_ATTRIBUTES;
-    [
-        pos_xy,
-        pos_z,
-        uv,
-        sprite,
-        light_tint,
-        rhi::VertexAttribute {
-            location: 7,
-            format: rhi::VertexFormat::Unorm8x4,
-            offset: offset_of!(PackVertex, shade) as u32,
-        },
-        rhi::VertexAttribute {
-            location: 8,
-            format: rhi::VertexFormat::Uint32,
-            offset: offset_of!(PackVertex, entity) as u32,
-        },
-    ]
-};
-
 /// Vertex input for the chunk pipeline: buffer 0 is the packed per-vertex
 /// pool, buffer 1 is the meta buffer read per-instance (origin + fade),
 /// indexed by the `first_instance` the cull shader writes.
-pub const CHUNK_VERTEX_BUFFERS: [rhi::VertexBufferLayout<'static>; 2] =
-    chunk_vertex_buffers(size_of::<PackedVertex>(), &VERTEX_ATTRIBUTES);
-
-/// [`CHUNK_VERTEX_BUFFERS`] over [`PackVertex`]es, for a shader pack.
-pub const PACK_CHUNK_VERTEX_BUFFERS: [rhi::VertexBufferLayout<'static>; 2] =
-    chunk_vertex_buffers(size_of::<PackVertex>(), &PACK_VERTEX_ATTRIBUTES);
-
-const fn chunk_vertex_buffers(
-    stride: usize,
-    attributes: &'static [rhi::VertexAttribute],
-) -> [rhi::VertexBufferLayout<'static>; 2] {
-    [
-        rhi::VertexBufferLayout {
-            stride: stride as u32,
-            step_mode: rhi::VertexStepMode::Vertex,
-            attributes,
-        },
-        rhi::VertexBufferLayout {
-            stride: size_of::<ChunkMeta>() as u32,
-            step_mode: rhi::VertexStepMode::Instance,
-            attributes: &[
-                rhi::VertexAttribute {
-                    location: 5,
-                    format: rhi::VertexFormat::Sint32x3,
-                    offset: offset_of!(ChunkMeta, origin) as u32,
-                },
-                rhi::VertexAttribute {
-                    location: 6,
-                    format: rhi::VertexFormat::Float32,
-                    offset: offset_of!(ChunkMeta, visibility) as u32,
-                },
-            ],
-        },
-    ]
-}
+pub const CHUNK_VERTEX_BUFFERS: [rhi::VertexBufferLayout<'static>; 2] = [
+    rhi::VertexBufferLayout {
+        stride: VERTEX_SIZE as u32,
+        step_mode: rhi::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    },
+    rhi::VertexBufferLayout {
+        stride: size_of::<ChunkMeta>() as u32,
+        step_mode: rhi::VertexStepMode::Instance,
+        attributes: &[
+            rhi::VertexAttribute {
+                location: 5,
+                format: rhi::VertexFormat::Sint32x3,
+                offset: offset_of!(ChunkMeta, origin) as u32,
+            },
+            rhi::VertexAttribute {
+                location: 6,
+                format: rhi::VertexFormat::Float32,
+                offset: offset_of!(ChunkMeta, visibility) as u32,
+            },
+        ],
+    },
+];
 
 /// `VkDrawIndexedIndirectCommand`.
 #[repr(C)]
@@ -913,8 +897,15 @@ impl Slice {
 /// A section's vertex and index slice lengths.
 type SliceLens = (u32, u32);
 
-/// A copy into arena `.0`, of vertices then indices.
-type ArenaCopy = (u16, rhi::BufferCopy, rhi::BufferCopy);
+/// A copy into arena `.0`, of vertices, indices, then quad records.
+type ArenaCopy = (u16, rhi::BufferCopy, rhi::BufferCopy, rhi::BufferCopy);
+
+/// The buffers an [`ArenaCopy`] reads its vertices, indices and records from.
+type CopySource = (
+    rhi::backend::BufferHandle,
+    rhi::backend::BufferHandle,
+    rhi::backend::BufferHandle,
+);
 
 /// Sections an upload batch left without a mesh, per column.
 pub struct ChunkUploads {
@@ -1177,9 +1168,17 @@ impl Waitlist {
 /// arena draws in one call. Device-local behind the staging buffer, in
 /// memory of its own so destroying it hands the VRAM back; host-visible,
 /// from the shared allocator, on integrated GPUs.
+///
+/// The record buffer parallels the vertex heap: a slice of vertices at
+/// `offset` has its quads' records from record `offset / 4`, so it needs no
+/// allocator of its own. Vertex slices are whole quads, so every offset is a
+/// multiple of four.
 struct Arena {
     vertex_buffer: rhi::backend::Buffer,
     index_buffer: rhi::backend::Buffer,
+    record_buffer: rhi::backend::Buffer,
+    /// The record buffer, as [`RECORDS_LAYOUT`] binds it.
+    records: rhi::backend::BindGroup,
     vertices: Tlsf,
     indices: Tlsf,
     /// Empty, and destroyed at this `frame_seq` once no in-flight frame reads
@@ -1192,14 +1191,14 @@ impl Arena {
     fn new(
         device: &rhi::backend::Device,
         use_staging: bool,
-        format: TerrainFormat,
+        records_layout: rhi::backend::BindGroupLayout,
         size: ArenaSize,
     ) -> Result<Self, String> {
         let vertex_buffer = create_pool(
             device,
             use_staging,
             "vertex_arena",
-            u64::from(size.vertices) * format.vertex_size(),
+            u64::from(size.vertices) * VERTEX_SIZE,
             rhi::BufferUsages::VERTEX,
         )?;
         let index_buffer = match create_pool(
@@ -1215,9 +1214,33 @@ impl Arena {
                 return Err(error);
             }
         };
+        let record_bytes = record_bytes(size.vertices);
+        let record_buffer = match create_pool(
+            device,
+            use_staging,
+            "record_arena",
+            record_bytes,
+            rhi::BufferUsages::STORAGE,
+        ) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                vertex_buffer.destroy(device);
+                index_buffer.destroy(device);
+                return Err(error);
+            }
+        };
+        let records = device.create_bind_group(
+            records_layout,
+            &[(
+                0,
+                rhi::backend::BindingResource::storage(&record_buffer, record_bytes),
+            )],
+        );
         Ok(Self {
             vertex_buffer,
             index_buffer,
+            record_buffer,
+            records,
             vertices: Tlsf::new(size.vertices),
             indices: Tlsf::new(size.indices),
             doomed: None,
@@ -1229,8 +1252,10 @@ impl Arena {
     }
 
     fn destroy(self, device: &rhi::backend::Device) {
+        self.records.destroy(device);
         self.vertex_buffer.destroy(device);
         self.index_buffer.destroy(device);
+        self.record_buffer.destroy(device);
     }
 }
 
@@ -1314,11 +1339,11 @@ fn heaps_free<'a>(heaps: impl Iterator<Item = (&'a Tlsf, &'a Tlsf)>) -> (u64, u6
 }
 
 /// Groups `copies` by destination arena and records them from the `src`
-/// vertex and index buffers.
+/// vertex, index and record buffers.
 fn record_copies(
     encoder: &rhi::backend::CommandEncoder,
     arenas: &[Option<Arena>],
-    src: (rhi::backend::BufferHandle, rhi::backend::BufferHandle),
+    src: CopySource,
     copies: &mut [ArenaCopy],
 ) {
     copies.sort_unstable_by_key(|&(arena, ..)| arena);
@@ -1326,20 +1351,22 @@ fn record_copies(
         let Some(dst) = arenas[group[0].0 as usize].as_ref() else {
             continue;
         };
-        let vertex: Vec<_> = group.iter().map(|&(_, v, _)| v).collect();
-        let index: Vec<_> = group.iter().map(|&(.., i)| i).collect();
+        let vertex: Vec<_> = group.iter().map(|&(_, v, ..)| v).collect();
+        let index: Vec<_> = group.iter().map(|&(_, _, i, _)| i).collect();
+        let record: Vec<_> = group.iter().map(|&(.., r)| r).collect();
         encoder.copy_buffer(src.0, dst.vertex_buffer.handle(), &vertex);
         encoder.copy_buffer(src.1, dst.index_buffer.handle(), &index);
+        encoder.copy_buffer(src.2, dst.record_buffer.handle(), &record);
     }
 }
 
-/// Records `copies` grouped by their tag, from the vertex and index buffers
-/// `src_of` names for each tag; a tag it names none for is skipped.
+/// Records `copies` grouped by their tag, from the buffers `src_of` names
+/// for each tag; a tag it names none for is skipped.
 fn record_grouped<T: Copy + Ord>(
     encoder: &rhi::backend::CommandEncoder,
     arenas: &[Option<Arena>],
     copies: &mut [(T, ArenaCopy)],
-    mut src_of: impl FnMut(T) -> Option<(rhi::backend::BufferHandle, rhi::backend::BufferHandle)>,
+    mut src_of: impl FnMut(T) -> Option<CopySource>,
 ) {
     copies.sort_unstable_by_key(|&(tag, _)| tag);
     for group in copies.chunk_by(|a, b| a.0 == b.0) {
@@ -1384,7 +1411,8 @@ pub struct ChunkBufferStore {
     /// A frame began since the pending copies and moves were recorded.
     unrecorded: bool,
     use_staging: bool,
-    format: TerrainFormat,
+    /// [`RECORDS_LAYOUT`], which every arena's record group has.
+    records_layout: rhi::backend::BindGroupLayout,
     arena_size: ArenaSize,
     /// The most arenas there may be, whatever the budget.
     max_arenas: usize,
@@ -1471,7 +1499,6 @@ pub struct ChunkBufferStore {
 impl ChunkBufferStore {
     pub fn new(device: &rhi::backend::Device, indirect_draw: IndirectDrawFeatures) -> Self {
         let use_staging = device.discrete;
-        let format = TerrainFormat::Vanilla;
 
         // The integrated path writes mapped memory directly and never touches
         // the staging buffers.
@@ -1495,7 +1522,7 @@ impl ChunkBufferStore {
             } else {
                 "HOST_VISIBLE"
             },
-            ARENA_SIZE.bytes(format) / (1024 * 1024),
+            ARENA_SIZE.bytes() / (1024 * 1024),
             device.memory_bytes(location) / (1024 * 1024),
             if device.memory_budget(location).is_some() {
                 "on"
@@ -1535,7 +1562,7 @@ impl ChunkBufferStore {
             moved_from: Vec::new(),
             unrecorded: false,
             use_staging,
-            format,
+            records_layout: rhi::backend::create_bind_group_layout(device, RECORDS_LAYOUT),
             arena_size: ARENA_SIZE,
             max_arenas: MAX_ARENAS,
             waiting: Waitlist::default(),
@@ -1612,7 +1639,11 @@ impl ChunkBufferStore {
             return;
         }
         self.record_pending(encoder, self.frame_seq + MAX_FRAMES_IN_FLIGHT as u64);
-        encoder.transition_buffers(rhi::BufferUse::CopyDst, rhi::BufferUse::DrawInput);
+        // A shader pack's vertex shaders read the records as storage.
+        encoder.transition_buffers_many(&[
+            (rhi::BufferUse::CopyDst, rhi::BufferUse::DrawInput),
+            (rhi::BufferUse::CopyDst, rhi::BufferUse::ShaderRead),
+        ]);
     }
 
     fn has_pending(&self) -> bool {
@@ -1636,7 +1667,7 @@ impl ChunkBufferStore {
             self.staging_used[slot] = (0, 0);
             self.staging_busy[slot] = busy_until;
             let staging = self.staging[slot].handle();
-            Some((staging, staging))
+            Some((staging, staging, staging))
         });
         self.pending_copies.clear();
         if self.pending_moves.is_empty() {
@@ -1645,7 +1676,11 @@ impl ChunkBufferStore {
         encoder.transition_buffers(rhi::BufferUse::CopyDst, rhi::BufferUse::CopySrc);
         record_grouped(encoder, &self.arenas, &mut self.pending_moves, |from| {
             let src = self.arenas[from as usize].as_ref()?;
-            Some((src.vertex_buffer.handle(), src.index_buffer.handle()))
+            Some((
+                src.vertex_buffer.handle(),
+                src.index_buffer.handle(),
+                src.record_buffer.handle(),
+            ))
         });
         self.pending_moves.clear();
         let moved = std::mem::take(&mut self.moved_from);
@@ -1673,10 +1708,12 @@ impl ChunkBufferStore {
         // Sub-allocate an exact-size vertex + index slice for each non-empty
         // section. Indices stay section-local and `vertex_offset` rebases the
         // draw, so no packing or rebasing is needed — just one slice per
-        // section.
+        // section. Its records go at the vertex slice's record offset, in
+        // the same copies.
         struct Plan<'a> {
             section_index: i32,
             verts: &'a [u8],
+            records: &'a [u8],
             vertex_count: u32,
             indices: &'a [u32],
             translucent_indices: &'a [u32],
@@ -1723,7 +1760,6 @@ impl ChunkBufferStore {
         }
 
         let staging_half = STAGING_SIZE as usize / 2;
-        let vertex_size = self.format.vertex_size();
         let slot = self.upload_slot();
         // A frame that began but never drew left its staging buffer waiting
         // on copies no frame recorded; a frame may still be reading it.
@@ -1755,14 +1791,16 @@ impl ChunkBufferStore {
                     mesh.upload_epoch >= stored
                 })
                 .collect();
-            // A mesh from before a format change is remeshed anyway.
             let upload_secs: Vec<&SectionMesh> = mesh
                 .sections
                 .iter()
                 .filter(|s| accepted.contains(&s.section_index))
-                .filter(|s| s.vertices.format() == self.format)
                 .collect();
-            let v_bytes: usize = upload_secs.iter().map(|s| s.vertices.bytes().len()).sum();
+            // Records share the vertex half of the staging buffer.
+            let v_bytes: usize = upload_secs
+                .iter()
+                .map(|s| size_of_val(&s.vertices[..]) + size_of_val(&s.records[..]))
+                .sum();
             let i_bytes: usize = upload_secs
                 .iter()
                 .map(|s| s.index_len() as usize * INDEX_SIZE as usize)
@@ -1826,13 +1864,11 @@ impl ChunkBufferStore {
                     no_room = true;
                     continue;
                 };
-                debug_assert_eq!(
-                    sec.vertices.bytes().len() as u64,
-                    u64::from(vcount) * vertex_size
-                );
+                debug_assert_eq!(sec.records.len() * 4, sec.vertices.len());
                 plans.push(Plan {
                     section_index: sec.section_index,
-                    verts: sec.vertices.bytes(),
+                    verts: bytemuck::cast_slice(&sec.vertices),
+                    records: bytemuck::cast_slice(&sec.records),
                     vertex_count: vcount,
                     indices: &sec.indices,
                     translucent_indices: &sec.translucent_indices,
@@ -1895,7 +1931,7 @@ impl ChunkBufferStore {
             }
 
             if self.use_staging {
-                let mv: usize = plans.iter().map(|p| p.verts.len()).sum();
+                let mv: usize = plans.iter().map(|p| p.verts.len() + p.records.len()).sum();
                 let mi: usize = plans
                     .iter()
                     .map(|p| p.index_len as usize * INDEX_SIZE as usize)
@@ -1914,10 +1950,18 @@ impl ChunkBufferStore {
                     let vbytes = p.verts.len();
                     let vertex = rhi::BufferCopy {
                         src_offset: stg_v as u64,
-                        dst_offset: u64::from(p.vtx_off) * vertex_size,
+                        dst_offset: u64::from(p.vtx_off) * VERTEX_SIZE,
                         size: vbytes as u64,
                     };
                     stg_v += vbytes;
+
+                    self.staging[slot].write_at(stg_v, p.records);
+                    let record = rhi::BufferCopy {
+                        src_offset: stg_v as u64,
+                        dst_offset: record_bytes(p.vtx_off),
+                        size: p.records.len() as u64,
+                    };
+                    stg_v += p.records.len();
 
                     let off = staging_half + stg_i;
                     let ibytes = p.write_indices(&mut self.staging[slot], off);
@@ -1927,7 +1971,8 @@ impl ChunkBufferStore {
                         size: ibytes as u64,
                     };
                     stg_i += ibytes;
-                    self.pending_copies.push((slot, (p.arena, vertex, index)));
+                    self.pending_copies
+                        .push((slot, (p.arena, vertex, index, record)));
                 }
                 self.staging_used[slot] = (stg_v, stg_i);
             } else {
@@ -1935,8 +1980,11 @@ impl ChunkBufferStore {
                     let Some(arena) = self.arenas[p.arena as usize].as_mut() else {
                         continue;
                     };
-                    let base = u64::from(p.vtx_off) * vertex_size;
+                    let base = u64::from(p.vtx_off) * VERTEX_SIZE;
                     arena.vertex_buffer.write_at(base as usize, p.verts);
+                    arena
+                        .record_buffer
+                        .write_at(record_bytes(p.vtx_off) as usize, p.records);
                     p.write_indices(
                         &mut arena.index_buffer,
                         p.idx_off as usize * INDEX_SIZE as usize,
@@ -2145,7 +2193,7 @@ impl ChunkBufferStore {
         if cap == 0 || self.frame_seq < self.add_arena_after {
             return 0;
         }
-        let bytes = self.arena_size.bytes(self.format);
+        let bytes = self.arena_size.bytes();
         let location = arena_location(self.use_staging);
         let fit = match device.memory_budget(location) {
             Some(budget) => {
@@ -2165,7 +2213,12 @@ impl ChunkBufferStore {
     /// memory for one, none is added for a while, longer each time, so
     /// columns starve and evict instead.
     fn add_arena(&mut self, device: &rhi::backend::Device) -> bool {
-        let arena = match Arena::new(device, self.use_staging, self.format, self.arena_size) {
+        let arena = match Arena::new(
+            device,
+            self.use_staging,
+            self.records_layout,
+            self.arena_size,
+        ) {
             Ok(arena) => {
                 self.add_arena_failures = 0;
                 arena
@@ -2200,7 +2253,7 @@ impl ChunkBufferStore {
         let arenas = self.arena_count();
         tracing::info!(
             "Chunk arena {change}: {arenas} arenas, {} MB",
-            arenas * self.arena_size.bytes(self.format) / (1024 * 1024)
+            arenas * self.arena_size.bytes() / (1024 * 1024)
         );
     }
 
@@ -2430,7 +2483,6 @@ impl ChunkBufferStore {
             }
         };
 
-        let vertex_size = self.format.vertex_size();
         let mut moved = 0;
         let mut no_room = false;
         // The arena's list is the sections in it; nothing lands in it while
@@ -2471,14 +2523,19 @@ impl ChunkBufferStore {
                     (
                         to,
                         rhi::BufferCopy {
-                            src_offset: sec.vertex_offset as u64 * vertex_size,
-                            dst_offset: u64::from(vertex) * vertex_size,
-                            size: u64::from(sec.vtx_len) * vertex_size,
+                            src_offset: sec.vertex_offset as u64 * VERTEX_SIZE,
+                            dst_offset: u64::from(vertex) * VERTEX_SIZE,
+                            size: u64::from(sec.vtx_len) * VERTEX_SIZE,
                         },
                         rhi::BufferCopy {
                             src_offset: u64::from(sec.first_index) * INDEX_SIZE,
                             dst_offset: u64::from(index) * INDEX_SIZE,
                             size: u64::from(sec.idx_len) * INDEX_SIZE,
+                        },
+                        rhi::BufferCopy {
+                            src_offset: record_bytes(sec.vertex_offset as u32),
+                            dst_offset: record_bytes(vertex),
+                            size: record_bytes(sec.vtx_len),
                         },
                     ),
                 ));
@@ -2539,17 +2596,6 @@ impl ChunkBufferStore {
         self.bare_uploads.remove(pos);
     }
 
-    /// Drops every mesh and, for a new format, the arenas, remade at its
-    /// stride on the next upload. The caller waits for in-flight frames first.
-    pub fn set_format(&mut self, device: &rhi::backend::Device, format: TerrainFormat) {
-        self.clear();
-        if format == self.format {
-            return;
-        }
-        self.format = format;
-        self.drop_arenas(device);
-    }
-
     /// Destroys every arena; the next upload makes them anew.
     fn drop_arenas(&mut self, device: &rhi::backend::Device) {
         for arena in self.arenas.drain(..).flatten() {
@@ -2561,8 +2607,8 @@ impl ChunkBufferStore {
 
     /// Arenas of `vertices`, at most `max` of them, so the harness fills
     /// them at a small render distance. A new size, or a cap under the
-    /// arenas there are, drops every mesh as [`Self::set_format`] does;
-    /// returns whether it did. The caller waits for in-flight frames first.
+    /// arenas there are, drops every mesh and the arenas; returns whether it
+    /// did. The caller waits for in-flight frames first.
     #[cfg(feature = "test-harness")]
     pub fn set_arena_limits(
         &mut self,
@@ -2579,10 +2625,6 @@ impl ChunkBufferStore {
         self.clear();
         self.drop_arenas(device);
         true
-    }
-
-    pub fn format(&self) -> TerrainFormat {
-        self.format
     }
 
     pub fn clear(&mut self) {
@@ -2895,7 +2937,9 @@ impl ChunkBufferStore {
     /// Issue one render `layer`'s indirect draws for `view`, one call per
     /// arena over its segment of the draw lists; the caller binds the
     /// matching pipeline first. The layers share each arena's vertex/index
-    /// buffers, the meta buffer and the cull-written draw lists.
+    /// buffers, the meta buffer and the cull-written draw lists. With
+    /// `records`, each arena's [`RECORDS_LAYOUT`] group is bound at that set
+    /// for a pipeline that reads the quad records.
     ///
     /// TODO: water isn't depth-sorted (the cull appends it in no set order,
     /// arena by arena), so overlapping translucent surfaces (oceans at
@@ -2906,6 +2950,7 @@ impl ChunkBufferStore {
         frame: usize,
         layer: Layer,
         view: View,
+        records: Option<u32>,
     ) {
         if self.lists.columns.is_empty() {
             return;
@@ -2928,6 +2973,9 @@ impl ChunkBufferStore {
             // Binding 0: the arena's packed vertices.
             pass.set_vertex_buffer(0, arena.vertex_buffer.handle());
             pass.set_index_buffer(arena.index_buffer.handle());
+            if let Some(set) = records {
+                pass.set_bind_group(set, arena.records);
+            }
             let max_draws = segment.metas.len() as u32;
             let offset = u64::from(segment.base * stride);
             if self.indirect_draw.count {
@@ -2963,6 +3011,12 @@ impl ChunkBufferStore {
         self.compute_pipeline.destroy(device);
         self.compute_layout.destroy(device);
         self.cull_layout.destroy(device);
+        self.records_layout.destroy(device);
+    }
+
+    /// [`RECORDS_LAYOUT`], for pipelines that read the quad records.
+    pub fn records_layout(&self) -> rhi::backend::BindGroupLayout {
+        self.records_layout
     }
 }
 

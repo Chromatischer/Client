@@ -13,6 +13,7 @@ use crate::player::default_skin;
 use crate::renderer::camera::CameraUniform;
 use crate::renderer::chunk::block_lighter::{LightLevels, NO_CARDINAL_LIGHTING, UNLIT_LANE};
 use crate::renderer::entity_model::{BakedEntityModel, EntityVertex};
+use crate::renderer::geometry::Source;
 use crate::renderer::pipelines::held_item;
 use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::pipelines::shaderpack::PackGeometry;
@@ -5361,9 +5362,10 @@ pub(super) fn create_pipeline(
         ModelInput::PushConstant => shader::include_shader!("block_entity.vert"),
     };
     let vertex_buffers = match model_input {
-        ModelInput::Instanced => &INSTANCED_BUFFERS[..],
-        ModelInput::PushConstant => &INSTANCED_BUFFERS[..1],
-    };
+        ModelInput::Instanced => Source::Entity,
+        ModelInput::PushConstant => Source::BlockEntity,
+    }
+    .vertex_buffers();
     rhi::backend::create_render_pipeline(
         device,
         targets,

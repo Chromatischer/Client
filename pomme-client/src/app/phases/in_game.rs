@@ -3055,6 +3055,7 @@ fn pack_world(game: &mut GameState) -> PackWorld {
         temperature: climate.temperature,
         rainfall: climate.downfall,
         blindness,
+        cardinal_light: game.cardinal_light,
     }
 }
 
@@ -6173,20 +6174,14 @@ pub fn update_game(
             shader_pack.unwrap_or_default().display()
         );
     }
-    let block_ids = gfx.renderer.pack_block_ids();
-    if !game.mesh_dispatcher.meshes_for(block_ids.as_ref()) {
-        // TODO: rebuild after a datapack reload replaces the block tags.
-        let pack = block_ids.map(|ids| {
-            Arc::new(crate::shaderpack::block_ids::PackBlockIds::new(
-                ids,
+    // TODO: rebuild after a datapack reload replaces the block tags.
+    if let Some(block_ids) = gfx.renderer.pack_block_ids_wanted() {
+        gfx.renderer
+            .set_pack_block_ids(Arc::new(crate::shaderpack::block_ids::PackBlockIds::new(
+                block_ids,
                 game.block_registry.block_state_table(),
                 game.block_registry.tags(),
-            ))
-        });
-        game.mesh_dispatcher = game.mesh_dispatcher.with_pack(pack);
-        gfx.renderer
-            .set_terrain_format(game.mesh_dispatcher.format());
-        game.rebuild_meshes();
+            )));
     }
     gfx.renderer.set_skin_parts(game.player.skin_parts);
     if let Err(e) = gfx.renderer.render_world(
