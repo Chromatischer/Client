@@ -83,6 +83,9 @@ pub enum Step {
     },
     /// A blit of one mip into another.
     Copy { from: Access, to: Access },
+    /// The engine's geometry of each class through the class's stages, in
+    /// the open render pass.
+    Geometry,
 }
 
 /// One compiled pass as the executor records it.
@@ -193,6 +196,7 @@ pub fn plan(
                 },
                 EngineMode::Commands,
             ),
+            PassKind::Geometry { .. } => (Step::Geometry, EngineMode::Render),
         };
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
             return Err(format!("pass `{name}` draws without targets"));

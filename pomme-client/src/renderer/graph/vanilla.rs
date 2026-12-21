@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use pomme_shader::ir::{
     Access, Binding, BindingSource, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph,
-    Lifetime, Load, Pass, PassKind, Resource, ResourceId, ResourceKind, ShaderId, ShaderModule,
-    TextureDesc,
+    GeometryDraw, Lifetime, Load, Pass, PassKind, Resource, ResourceId, ResourceKind, ShaderId,
+    ShaderModule, TextureDesc,
 };
 
 use super::{EngineMode, Executor};
@@ -280,6 +280,16 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
                     from: access(*from),
                     to: access(*to),
                 },
+                PassKind::Geometry { draws } => PassKind::Geometry {
+                    draws: draws
+                        .iter()
+                        .map(|d| GeometryDraw {
+                            vertex: shader(d.vertex),
+                            fragment: shader(d.fragment),
+                            ..d.clone()
+                        })
+                        .collect(),
+                },
             },
             reads: p.reads.iter().copied().map(access).collect(),
             writes: p.writes.iter().copied().map(access).collect(),
@@ -309,7 +319,9 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
                     source: match &binding.source {
                         BindingSource::Sampled(a) => BindingSource::Sampled(access(*a)),
                         BindingSource::Storage(a) => BindingSource::Storage(access(*a)),
-                        engine @ BindingSource::Engine(_) => engine.clone(),
+                        engine @ (BindingSource::Engine(_) | BindingSource::Draw(_)) => {
+                            engine.clone()
+                        }
                     },
                     ..binding.clone()
                 })
@@ -754,6 +766,44 @@ mod tests {
             graph.shader(fragment).bindings[1].source,
             BindingSource::Sampled(present.reads[0])
         );
+    }
+
+    /// The geometry fixture's passes draw in render passes of their own
+    /// after the clouds; the one over `pomme:depth` reopens the stored
+    /// depth as an attachment it only tests.
+    #[test]
+    fn native_geometry_passes_draw_after_the_world() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/ingame/fixtures/shaderpacks/pomme_geometry");
+        let source = pomme_shader::source::FolderSource::open(&path).expect("the fixture opens");
+        let pack = pomme_shader::native::build(&source).expect("the fixture builds");
+        NativeGraphs::new(&pack.graph).expect("every shape builds");
+        let shape = Shape {
+            world: true,
+            native: true,
+            ..Shape::default()
+        };
+        let graph = with_native(shape, Some(&pack.graph)).expect("the pack joins");
+        let compiled = compile(&graph).expect("the frame compiles");
+        let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
+        let opens = names(&plan, true);
+        for geometry in ["gbuffer", "mark"] {
+            assert!(opens.contains(&geometry), "{geometry} opens {opens:?}");
+            assert_eq!(pass(&plan, geometry).mode, EngineMode::Render);
+        }
+        // It draws into fewer targets than the G-buffer pass.
+        assert!(opens.contains(&"translucent"));
+        assert_eq!(plan.groups[0].depth.map(|d| d.store), Some(StoreOp::Store));
+        let mark = &plan.groups[pass(&plan, "mark").group.expect("it draws").0];
+        let depth = mark.depth.expect("it tests the depth");
+        assert_eq!(depth.image, id(&graph, DEPTH));
+        assert_eq!(depth.load, Load::Keep);
+        assert!(pass(&plan, "light").transitions.contains(&Transition {
+            image: id(&graph, DEPTH),
+            mip: None,
+            from: From::Use(Use::DepthAttachment),
+            to: Use::DepthRead,
+        }));
     }
 
     #[test]

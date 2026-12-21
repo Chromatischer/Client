@@ -74,8 +74,14 @@ impl NativePack {
     }
 
     /// What this frame's shaders read: `in_flight` names the frame's
-    /// uniform buffer, `size` the render and output size.
-    pub fn frame(&mut self, in_flight: usize, size: [u32; 2]) -> ShaderFrame {
+    /// uniform buffers, `size` the render and output size, `view` the
+    /// camera.
+    pub fn frame(
+        &mut self,
+        in_flight: usize,
+        size: [u32; 2],
+        view: pomme_shader::catalog::View,
+    ) -> ShaderFrame {
         let now = Instant::now();
         let frame = ShaderFrame {
             in_flight,
@@ -84,6 +90,7 @@ impl NativePack {
             seconds: now.duration_since(self.activated).as_secs_f32() % 3600.0,
             delta: now.duration_since(self.last_frame).as_secs_f32(),
             index: self.frames,
+            view,
         };
         self.last_frame = now;
         self.frames = self.frames.wrapping_add(1);
