@@ -1,30 +1,25 @@
 //! The frame graph compiler: checks a [`FrameGraph`]'s accesses and hazards
-//! and derives what a renderer records per pass: frame-start clears,
-//! barriers, and attachment load and store operations. It also computes when
-//! each resource is in use, which transients can share memory, and which
-//! history resources swap copies after the frame.
+//! and derives what a renderer records per pass: the barriers between uses,
+//! and attachment load and store operations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::diagnostic::{self, Diagnostic};
 use crate::ir::*;
 
-/// How a subresource is used between two barriers; these map one to one
-/// onto the renderer's texture uses.
+/// How a subresource is used between two barriers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Use {
     /// Contents do not matter; only valid as the use being left.
     Undefined,
-    /// A clear's destination.
-    CopyDst,
-    /// A depth clear's destination.
-    DepthCopyDst,
     /// Sampled by a vertex or fragment shader.
     ShaderRead,
-    /// Sampled as depth, or a depth attachment that is only tested.
+    /// A depth texture sampled by a vertex or fragment shader.
     DepthRead,
     ColorAttachment,
     DepthAttachment,
+    /// A depth attachment the pass only tests.
+    DepthTest,
     /// Handed to presentation; only engine images leave the frame in it.
     Present,
 }
@@ -32,29 +27,18 @@ pub enum Use {
 impl Use {
     /// Whether this use can modify the contents.
     pub fn writes(self) -> bool {
-        matches!(
-            self,
-            Self::CopyDst | Self::DepthCopyDst | Self::ColorAttachment | Self::DepthAttachment
-        )
+        matches!(self, Self::ColorAttachment | Self::DepthAttachment)
     }
 }
 
 /// `subresource` moving from one use to the next. `mip` or `layer` `None`
-/// means all of them.
+/// means all of them. A resource's first barrier in the frame comes from
+/// `Undefined`: what it was in before the frame is its owner's to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Barrier {
     pub subresource: Access,
     pub from: Use,
     pub to: Use,
-}
-
-/// A frame-start clear recorded before a pass, after `barrier` moves the
-/// subresource to `CopyDst` or `DepthCopyDst`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FrameClear {
-    pub subresource: Access,
-    pub value: ClearValue,
-    pub barrier: Barrier,
 }
 
 /// Attachment contents at the beginning of a render pass.
@@ -79,77 +63,55 @@ pub struct AttachmentOps {
     pub store: StoreOp,
 }
 
-/// What a renderer records for one pass, in order: `clears`, then
-/// `barriers`, then the pass.
+/// What a renderer records for one pass: `barriers`, then the pass.
 #[derive(Clone, Debug)]
 pub struct CompiledPass {
     /// Index into [`FrameGraph::passes`].
     pub pass: usize,
     pub name: String,
-    pub clears: Vec<FrameClear>,
     pub barriers: Vec<Barrier>,
     /// Per color target, in the pass's order.
     pub color: Vec<AttachmentOps>,
     pub depth: Option<AttachmentOps>,
 }
 
-/// The passes in which a resource is used, inclusive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResourceLifetime {
-    pub first: usize,
-    pub last: usize,
-}
-
-/// Resources sharing one allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AliasAllocation {
-    pub resources: Vec<ResourceId>,
-}
-
 /// The result of [`compile`].
 #[derive(Clone, Debug)]
 pub struct CompiledGraph {
     pub passes: Vec<CompiledPass>,
-    /// Per resource, the passes using it; `None` if none does.
-    pub lifetimes: Vec<Option<ResourceLifetime>>,
-    /// Graph-owned resources grouped by the allocation they share; every
-    /// used graph-owned resource is in exactly one group.
-    pub allocations: Vec<AliasAllocation>,
-    /// Per resource, the use it rests in between frames: after creation, and
-    /// after `end_barriers`. `Undefined` for transient, cleared and engine
-    /// resources.
-    pub rest_uses: Vec<Use>,
-    /// Barriers after the last pass that return history and persistent
-    /// resources to their rest use.
-    pub end_barriers: Vec<Barrier>,
-    /// History resources whose two copies swap after the frame.
-    pub history_swaps: Vec<ResourceId>,
+    /// Per resource, the use the last pass touching its first mip and layer
+    /// leaves them in; `Undefined` if no pass does.
+    pub final_uses: Vec<Use>,
 }
 
-/// Mips tracked for a `Mips::Full` chain whose size follows the screen:
+/// Mips tracked for a `Mips::Full` chain whose size follows the frame:
 /// enough for 16,384 texels.
 const DYNAMIC_MIPS: u32 = 15;
 
-/// Resolutions at which screen-relative sizes are compared.
-const PROBES: [[u32; 2]; 4] = [[1920, 1080], [1280, 720], [2560, 1440], [1366, 768]];
+/// Render and output sizes at which frame-relative sizes are compared; the
+/// two differ, so a screen-sized and an output-sized target never match.
+const PROBES: [([u32; 2], [u32; 2]); 4] = [
+    ([1920, 1080], [2560, 1440]),
+    ([1280, 720], [1920, 1080]),
+    ([2560, 1440], [3840, 2160]),
+    ([1366, 768], [1366, 768]),
+];
 
-/// The description of a graph-owned texture, or of an engine image that has
-/// one.
-pub fn texture(r: &Resource) -> Option<&TextureDesc> {
+/// The description of a resource.
+pub fn texture(r: &Resource) -> &TextureDesc {
     match &r.kind {
-        ResourceKind::Texture(d) | ResourceKind::Engine { desc: Some(d), .. } => Some(d),
-        ResourceKind::Engine { desc: None, .. } => None,
+        ResourceKind::Texture(d) | ResourceKind::Engine { desc: d, .. } => d,
     }
 }
 
 fn is_depth(r: &Resource) -> bool {
-    texture(r).is_some_and(|d| d.format.is_depth())
+    texture(r).format.is_depth()
 }
 
-/// The mips the compiler tracks for `d`.
+/// The mips the compiler tracks for `d`, at least one.
 pub fn mip_count(d: &TextureDesc) -> u32 {
     match d.mips {
-        Mips::Count(n) => n,
+        Mips::Count(n) => n.max(1),
         Mips::Full if d.size.is_dynamic() => DYNAMIC_MIPS,
         Mips::Full => {
             let side = d
@@ -163,16 +125,15 @@ pub fn mip_count(d: &TextureDesc) -> u32 {
     }
 }
 
-/// The layers of `d`; cube maps have 6 per cube.
+/// The layers of `d`, at least one; cube maps have 6 per cube.
 pub fn layer_count(d: &TextureDesc) -> u32 {
     d.layers.max(1)
 }
 
-/// One mip of one layer of one copy.
+/// One mip of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Cell {
     resource: ResourceId,
-    previous: bool,
     mip: u32,
     layer: u32,
 }
@@ -207,15 +168,13 @@ impl Compiler<'_> {
     }
 
     fn cells(&self, access: Access) -> Vec<Cell> {
-        let (mips, layers) = texture(self.resource(access.resource))
-            .map_or((1, 1), |d| (mip_count(d), layer_count(d)));
-        let mip_range = access.mip.map_or(0..mips, |m| m..m + 1);
-        let layer_range = access.layer.map_or(0..layers, |l| l..l + 1);
+        let d = texture(self.resource(access.resource));
+        let mip_range = access.mip.map_or(0..mip_count(d), |m| m..m + 1);
+        let layer_range = access.layer.map_or(0..layer_count(d), |l| l..l + 1);
         mip_range
             .flat_map(|mip| {
                 layer_range.clone().map(move |layer| Cell {
                     resource: access.resource,
-                    previous: access.previous,
                     mip,
                     layer,
                 })
@@ -252,9 +211,11 @@ impl Compiler<'_> {
             });
         }
         for (i, c) in pass.color.iter().enumerate() {
-            let keep = matches!(c.load, Some(Load::Keep));
-            let clear = matches!(c.load, Some(Load::Clear(_)));
-            let read = (keep || c.blends) && !clear;
+            let read = match c.load {
+                Some(Load::Clear(_)) => false,
+                Some(Load::Keep) => true,
+                None => c.blends,
+            };
             out.push(Touch {
                 access: c.target,
                 usage: Use::ColorAttachment,
@@ -264,17 +225,21 @@ impl Compiler<'_> {
             });
         }
         if let Some(d) = &pass.depth {
-            let clear = matches!(d.load, Some(Load::Clear(_)));
-            let read = (d.test || matches!(d.load, Some(Load::Keep)) || !d.write) && !clear;
+            // A clear writes the depth whether or not the pass does.
+            let (read, write) = match d.load {
+                Some(Load::Clear(_)) => (false, true),
+                Some(Load::Keep) => (true, d.write),
+                None => (d.test || !d.write, d.write),
+            };
             out.push(Touch {
                 access: d.target,
                 usage: if d.write {
                     Use::DepthAttachment
                 } else {
-                    Use::DepthRead
+                    Use::DepthTest
                 },
                 read,
-                write: d.write,
+                write,
                 slot: Slot::Depth,
             });
         }
@@ -284,7 +249,8 @@ impl Compiler<'_> {
     /// E0107, E0212, E0214: each access names a resource that allows it.
     fn check_accesses(&mut self, index: usize, touches: &[Touch]) -> bool {
         let before = self.diagnostics.len();
-        let name = self.graph.passes[index].name.clone();
+        let pass = &self.graph.passes[index];
+        let name = pass.name.clone();
         for t in touches {
             let Some(r) = self.graph.resources.get(t.access.resource.0 as usize) else {
                 self.error(
@@ -297,30 +263,15 @@ impl Compiler<'_> {
                 continue;
             };
             let rname = r.name.clone();
-            let history = matches!(r.lifetime, Lifetime::History { .. });
-            if t.access.previous && !history {
-                self.error(
-                    "E0212",
-                    format!(
-                        "pass `{name}` reads `{rname}.previous`, but `{rname}` keeps no history"
-                    ),
-                );
-            }
-            if t.access.previous && t.write {
-                self.error(
-                    "E0212",
-                    format!("pass `{name}` writes `{rname}.previous`, which is read-only"),
-                );
-            }
-            let desc = texture(r).cloned();
-            match (&desc, t.slot) {
-                (Some(d), Slot::Color(_)) if d.format.is_depth() => {
+            let d = texture(r).clone();
+            match t.slot {
+                Slot::Color(_) if d.format.is_depth() => {
                     self.error(
                         "E0212",
                         format!("pass `{name}` uses depth texture `{rname}` as a color attachment"),
                     );
                 }
-                (Some(d), Slot::Depth) if !d.format.is_depth() => {
+                Slot::Depth if !d.format.is_depth() => {
                     self.error(
                         "E0212",
                         format!(
@@ -331,30 +282,59 @@ impl Compiler<'_> {
                 }
                 _ => {}
             }
-            if let Some(d) = &desc {
-                if let Some(mip) = t.access.mip
-                    && mip >= mip_count(d)
-                {
-                    self.error(
-                        "E0214",
-                        format!(
-                            "pass `{name}` selects mip {mip} of `{rname}`, which has {} mips",
-                            mip_count(d)
-                        ),
-                    );
-                }
-                if let Some(layer) = t.access.layer
-                    && layer >= layer_count(d)
-                {
-                    self.error(
-                        "E0214",
-                        format!(
-                            "pass `{name}` selects layer {layer} of `{rname}`, which has {} layers",
-                            layer_count(d)
-                        ),
-                    );
-                }
+            if t.slot != Slot::Read && (t.access.mip.is_none() || t.access.layer.is_none()) {
+                self.error(
+                    "E0212",
+                    format!("pass `{name}` attaches `{rname}` without selecting one mip and layer"),
+                );
             }
+            if let Some(mip) = t.access.mip
+                && mip >= mip_count(&d)
+            {
+                self.error(
+                    "E0214",
+                    format!(
+                        "pass `{name}` selects mip {mip} of `{rname}`, which has {} mips",
+                        mip_count(&d)
+                    ),
+                );
+            }
+            if let Some(layer) = t.access.layer
+                && layer >= layer_count(&d)
+            {
+                self.error(
+                    "E0214",
+                    format!(
+                        "pass `{name}` selects layer {layer} of `{rname}`, which has {} layers",
+                        layer_count(&d)
+                    ),
+                );
+            }
+        }
+        let color_clears = pass.color.iter().map(|c| (c.load, false));
+        let depth_clear = pass.depth.iter().map(|d| (d.load, true));
+        for (load, depth) in color_clears.chain(depth_clear) {
+            if let Some(Load::Clear(value)) = load
+                && matches!(value, ClearValue::Depth(_)) != depth
+            {
+                let what = if depth { "depth" } else { "color" };
+                self.error(
+                    "E0212",
+                    format!(
+                        "pass `{name}` clears its {what} attachment with a value of another kind"
+                    ),
+                );
+            }
+        }
+        if let Some(d) = &pass.depth
+            && !d.write
+            && matches!(d.load, Some(Load::Clear(_)))
+        {
+            self.error(
+                "E0212",
+                format!("pass `{name}` clears a depth attachment it doesn't write"),
+            )
+            .help = Some("set `write`, or keep the depth".to_owned());
         }
         self.diagnostics.len() == before
     }
@@ -367,10 +347,7 @@ impl Compiler<'_> {
                 let conflicting = (a.read && !a.write && b.write)
                     || (b.read && !b.write && a.write)
                     || (a.write && b.write);
-                if !conflicting
-                    || a.access.resource != b.access.resource
-                    || a.access.previous != b.access.previous
-                {
+                if !conflicting || a.access.resource != b.access.resource {
                     continue;
                 }
                 let same = |x: Option<u32>, y: Option<u32>| x.is_none() || y.is_none() || x == y;
@@ -387,8 +364,7 @@ impl Compiler<'_> {
         }
     }
 
-    /// E0215: the attachments of one pass have the same size at every probe
-    /// resolution.
+    /// E0215: the attachments of one pass have the same size at every probe.
     fn check_sizes(&mut self, index: usize) {
         let pass = &self.graph.passes[index];
         let targets: Vec<Access> = pass
@@ -398,18 +374,17 @@ impl Compiler<'_> {
             .chain(pass.depth.as_ref().map(|d| d.target))
             .collect();
         let graph = self.graph;
-        let extent = |a: &Access| -> Option<Vec<[u32; 2]>> {
-            let d = texture(graph.resource(a.resource))?;
+        let extent = |a: &Access| -> Vec<[u32; 2]> {
+            let d = texture(graph.resource(a.resource));
             let mip = a.mip.unwrap_or(0);
-            Some(
-                PROBES
-                    .iter()
-                    .map(|p| {
-                        let [w, h] = d.size.resolve(*p, *p);
-                        [(w >> mip).max(1), (h >> mip).max(1)]
-                    })
-                    .collect(),
-            )
+            let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
+            PROBES
+                .iter()
+                .map(|(screen, output)| {
+                    let [w, h] = d.size.resolve(*screen, *output);
+                    [shrink(w), shrink(h)]
+                })
+                .collect()
         };
         let Some(first) = targets.first() else {
             return;
@@ -432,19 +407,20 @@ impl Compiler<'_> {
 
     /// E0207: transient subresources are written before they are read.
     fn check_initialization(&mut self, touches: &[Vec<Touch>]) {
-        let mut written: BTreeSet<Cell> = BTreeSet::new();
-        let mut reported = BTreeSet::new();
+        let mut written: Vec<Cell> = Vec::new();
+        let mut reported: Vec<(usize, ResourceId)> = Vec::new();
         for (index, ts) in touches.iter().enumerate() {
             for t in ts {
                 let r = self.resource(t.access.resource);
-                if !t.read || t.access.previous || r.lifetime != Lifetime::Transient {
+                if !t.read || r.lifetime != Lifetime::Transient {
                     continue;
                 }
                 if self.cells(t.access).iter().all(|c| written.contains(c))
-                    || !reported.insert((index, t.access.resource))
+                    || reported.contains(&(index, t.access.resource))
                 {
                     continue;
                 }
+                reported.push((index, t.access.resource));
                 let name = self.graph.passes[index].name.clone();
                 let rname = r.name.clone();
                 let later = touches[index + 1..]
@@ -459,17 +435,12 @@ impl Compiler<'_> {
                     format!("pass `{name}` reads `{rname}` before any pass writes it this frame"),
                 )
                 .note(format!("`{rname}` is transient"));
-                if let Some(writer) = later {
-                    diagnostic = diagnostic
+                diagnostic = match later {
+                    Some(writer) => diagnostic
                         .note(format!("pass `{writer}` writes `{rname}` but runs later"))
-                        .help(format!(
-                            "move pass `{writer}` above `{name}`, or give `{rname}` a lifetime that keeps or clears it"
-                        ));
-                } else {
-                    diagnostic = diagnostic.help(format!(
-                        "write `{rname}` in an earlier pass, or give it a lifetime that keeps or clears it"
-                    ));
-                }
+                        .help(format!("move pass `{writer}` above `{name}`")),
+                    None => diagnostic.help(format!("write `{rname}` in an earlier pass")),
+                };
                 self.diagnostics.push(diagnostic);
             }
             for t in ts.iter().filter(|t| t.write) {
@@ -479,47 +450,31 @@ impl Compiler<'_> {
     }
 }
 
-/// The use a resource rests in between frames.
-fn rest_use(r: &Resource) -> Use {
-    match r.lifetime {
-        Lifetime::Transient | Lifetime::Cleared(_) | Lifetime::External => Use::Undefined,
-        Lifetime::History { .. } | Lifetime::Persistent { .. } if is_depth(r) => Use::DepthRead,
-        Lifetime::History { .. } | Lifetime::Persistent { .. } => Use::ShaderRead,
-    }
-}
-
 /// Merges per-cell transitions into whole-resource, per-mip or per-cell
 /// barriers.
 fn merge(compiler: &Compiler, transitions: Vec<(Cell, Use, Use)>) -> Vec<Barrier> {
-    type Key = (ResourceId, bool, Use, Use);
-    let mut groups: BTreeMap<Key, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(ResourceId, Use, Use), Vec<(u32, u32)>> = BTreeMap::new();
     for (cell, from, to) in transitions {
         groups
-            .entry((cell.resource, cell.previous, from, to))
+            .entry((cell.resource, from, to))
             .or_default()
-            .insert((cell.mip, cell.layer));
+            .push((cell.mip, cell.layer));
     }
     let mut out = Vec::new();
-    for ((resource, previous, from, to), cells) in groups {
-        let all: BTreeSet<(u32, u32)> = compiler
-            .cells(Access::whole(resource))
-            .into_iter()
-            .map(|c| (c.mip, c.layer))
-            .collect();
-        let base = Access {
-            previous,
-            ..Access::whole(resource)
-        };
-        if cells == all {
+    for ((resource, from, to), mut cells) in groups {
+        cells.sort();
+        let whole = Access::whole(resource);
+        if cells.len() == compiler.cells(whole).len() {
             out.push(Barrier {
-                subresource: base,
+                subresource: whole,
                 from,
                 to,
             });
             continue;
         }
-        let layers = texture(compiler.resource(resource)).map_or(1, layer_count);
-        let mips: BTreeSet<u32> = cells.iter().map(|(m, _)| *m).collect();
+        let layers = layer_count(texture(compiler.resource(resource)));
+        let mut mips: Vec<u32> = cells.iter().map(|(m, _)| *m).collect();
+        mips.dedup();
         for mip in mips {
             let in_mip: Vec<u32> = cells
                 .iter()
@@ -530,7 +485,7 @@ fn merge(compiler: &Compiler, transitions: Vec<(Cell, Use, Use)>) -> Vec<Barrier
                 out.push(Barrier {
                     subresource: Access {
                         mip: Some(mip),
-                        ..base
+                        ..whole
                     },
                     from,
                     to,
@@ -540,7 +495,7 @@ fn merge(compiler: &Compiler, transitions: Vec<(Cell, Use, Use)>) -> Vec<Barrier
                     subresource: Access {
                         mip: Some(mip),
                         layer: Some(layer),
-                        ..base
+                        ..whole
                     },
                     from,
                     to,
@@ -574,151 +529,57 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
         return Err(c.diagnostics);
     }
 
-    let rest: Vec<Use> = graph.resources.iter().map(rest_use).collect();
     let mut state: BTreeMap<Cell, Use> = BTreeMap::new();
-    for (id, r) in graph.resources.iter().enumerate() {
-        let id = ResourceId(id as u32);
-        let mut cells = c.cells(Access::whole(id));
-        if matches!(r.lifetime, Lifetime::History { .. }) {
-            cells.extend(c.cells(Access {
-                previous: true,
-                ..Access::whole(id)
-            }));
-        }
-        for cell in cells {
-            state.insert(cell, rest[id.0 as usize]);
-        }
-    }
-    let mut touched: BTreeSet<Cell> = BTreeSet::new();
-    let mut lifetimes: Vec<Option<ResourceLifetime>> = vec![None; graph.resources.len()];
     let mut passes = Vec::new();
     for (index, pass) in graph.passes.iter().enumerate() {
         let ts = &touches[index];
-        let later_reads = |cell: &Cell| {
-            touches[index + 1..].iter().any(|later| {
-                later
-                    .iter()
-                    .any(|t| t.read && c.cells(t.access).contains(cell))
-            })
-        };
-
-        // A cleared resource's first touch this frame clears it: by its load
-        // operation where a pass writes it as an attachment that sets none,
-        // else by a clear before the pass.
-        let mut clears = Vec::new();
-        let mut attachment_clears: BTreeMap<Slot, ClearValue> = BTreeMap::new();
-        for t in ts {
-            let r = c.resource(t.access.resource);
-            let Lifetime::Cleared(value) = r.lifetime else {
-                continue;
-            };
-            let fresh: Vec<Cell> = c
-                .cells(t.access)
-                .into_iter()
-                .filter(|cell| !touched.contains(cell))
-                .collect();
-            if fresh.is_empty() {
-                continue;
-            }
-            let load = match t.slot {
-                Slot::Color(i) => pass.color[i].load,
-                Slot::Depth => pass.depth.as_ref().and_then(|d| d.load),
-                Slot::Read => Some(Load::Keep),
-            };
-            if load.is_none() && t.write {
-                attachment_clears.insert(t.slot, value);
-            } else {
-                let to = if is_depth(r) {
-                    Use::DepthCopyDst
-                } else {
-                    Use::CopyDst
-                };
-                for cell in &fresh {
-                    let from = state.get(cell).copied().unwrap_or(Use::Undefined);
-                    state.insert(*cell, to);
-                    let subresource = Access {
-                        resource: cell.resource,
-                        previous: false,
-                        mip: Some(cell.mip),
-                        layer: Some(cell.layer),
-                    };
-                    clears.push(FrameClear {
-                        subresource,
-                        value,
-                        barrier: Barrier {
-                            subresource,
-                            from,
-                            to,
-                        },
-                    });
+        // Whether a later pass reads `cell` before one writes all of it
+        // again.
+        let read_later = |cell: &Cell| {
+            for later in &touches[index + 1..] {
+                let mut overwritten = false;
+                for t in later.iter().filter(|t| c.cells(t.access).contains(cell)) {
+                    if t.read {
+                        return true;
+                    }
+                    overwritten |= t.write;
+                }
+                if overwritten {
+                    return false;
                 }
             }
-            touched.extend(fresh);
-        }
-        if let Some(first) = clears.first().copied()
-            && clears.len() == c.cells(Access::whole(first.subresource.resource)).len()
-            && clears
-                .iter()
-                .all(|cl| cl.subresource.resource == first.subresource.resource)
-        {
-            let whole = Access::whole(first.subresource.resource);
-            clears = vec![FrameClear {
-                subresource: whole,
-                value: first.value,
-                barrier: Barrier {
-                    subresource: whole,
-                    ..first.barrier
-                },
-            }];
-        }
-
+            false
+        };
         let mut transitions = Vec::new();
-        let mut first_touch: BTreeMap<Slot, bool> = BTreeMap::new();
         for t in ts {
-            let cells = c.cells(t.access);
-            first_touch.insert(
-                t.slot,
-                cells.iter().all(|cell| !touched.contains(cell))
-                    || attachment_clears.contains_key(&t.slot),
-            );
-            for cell in cells {
+            for cell in c.cells(t.access) {
                 let from = state.get(&cell).copied().unwrap_or(Use::Undefined);
                 if from != t.usage || from.writes() || t.usage.writes() {
                     transitions.push((cell, from, t.usage));
                 }
                 state.insert(cell, t.usage);
-                touched.insert(cell);
-            }
-            let slot = &mut lifetimes[t.access.resource.0 as usize];
-            match slot {
-                Some(interval) => interval.last = index,
-                None => {
-                    *slot = Some(ResourceLifetime {
-                        first: index,
-                        last: index,
-                    })
-                }
             }
         }
-        transitions.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
-
-        let ops = |target: Access, load: Option<Load>, slot: Slot| -> AttachmentOps {
+        let first_touch = |target: Access| {
+            graph.passes[..index].iter().all(|p| {
+                p.reads
+                    .iter()
+                    .copied()
+                    .chain(p.color.iter().map(|c| c.target))
+                    .chain(p.depth.as_ref().map(|d| d.target))
+                    .all(|a| a.resource != target.resource)
+            })
+        };
+        let ops = |target: Access, load: Option<Load>| -> AttachmentOps {
             let r = c.resource(target.resource);
+            let transient = r.lifetime == Lifetime::Transient;
             let load = match load {
                 Some(Load::Keep) => LoadOp::Keep,
                 Some(Load::Clear(v)) => LoadOp::Clear(v),
-                None => match attachment_clears.get(&slot) {
-                    Some(v) => LoadOp::Clear(*v),
-                    None if first_touch.get(&slot) == Some(&true)
-                        && r.lifetime == Lifetime::Transient =>
-                    {
-                        LoadOp::Discard
-                    }
-                    None => LoadOp::Keep,
-                },
+                None if transient && first_touch(target) => LoadOp::Discard,
+                None => LoadOp::Keep,
             };
-            let persists = !matches!(r.lifetime, Lifetime::Transient | Lifetime::Cleared(_));
-            let store = if persists || c.cells(target).iter().any(&later_reads) {
+            let store = if !transient || c.cells(target).iter().any(&read_later) {
                 StoreOp::Store
             } else {
                 StoreOp::Discard
@@ -732,84 +593,16 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
         passes.push(CompiledPass {
             pass: index,
             name: pass.name.clone(),
-            clears,
             barriers: merge(&c, transitions),
-            color: pass
-                .color
-                .iter()
-                .enumerate()
-                .map(|(i, t)| ops(t.target, t.load, Slot::Color(i)))
-                .collect(),
-            depth: pass
-                .depth
-                .as_ref()
-                .map(|d| ops(d.target, d.load, Slot::Depth)),
+            color: pass.color.iter().map(|t| ops(t.target, t.load)).collect(),
+            depth: pass.depth.as_ref().map(|d| ops(d.target, d.load)),
         });
     }
-
-    let last = passes.len().saturating_sub(1);
-    for (id, usage) in rest.iter().enumerate() {
-        if *usage != Use::Undefined
-            && let Some(interval) = &mut lifetimes[id]
-        {
-            *interval = ResourceLifetime { first: 0, last };
+    let mut final_uses = vec![Use::Undefined; graph.resources.len()];
+    for (cell, usage) in state {
+        if cell.mip == 0 && cell.layer == 0 {
+            final_uses[cell.resource.0 as usize] = usage;
         }
     }
-    let end: Vec<(Cell, Use, Use)> = state
-        .iter()
-        .filter_map(|(cell, usage)| {
-            let want = rest[cell.resource.0 as usize];
-            (want != Use::Undefined && *usage != want).then_some((*cell, *usage, want))
-        })
-        .collect();
-    let end_barriers = merge(&c, end);
-
-    // Transients of one description share an allocation when their passes
-    // don't overlap.
-    let mut allocations: Vec<Vec<ResourceId>> = Vec::new();
-    let mut by_first: Vec<usize> = (0..graph.resources.len())
-        .filter(|i| {
-            lifetimes[*i].is_some() && matches!(graph.resources[*i].kind, ResourceKind::Texture(_))
-        })
-        .collect();
-    by_first.sort_by_key(|i| lifetimes[*i].map(|l| l.first));
-    for id in by_first {
-        let r = &graph.resources[id];
-        let interval = lifetimes[id].unwrap_or(ResourceLifetime { first: 0, last });
-        let shared = (r.lifetime == Lifetime::Transient)
-            .then(|| {
-                allocations.iter_mut().find(|group| {
-                    group.iter().all(|other| {
-                        let o = graph.resource(*other);
-                        o.lifetime == Lifetime::Transient
-                            && texture(o) == texture(r)
-                            && lifetimes[other.0 as usize]
-                                .is_some_and(|l| l.last < interval.first || interval.last < l.first)
-                    })
-                })
-            })
-            .flatten();
-        match shared {
-            Some(group) => group.push(ResourceId(id as u32)),
-            None => allocations.push(vec![ResourceId(id as u32)]),
-        }
-    }
-    let history_swaps = graph
-        .resources
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| lifetimes[*i].is_some() && matches!(r.lifetime, Lifetime::History { .. }))
-        .map(|(i, _)| ResourceId(i as u32))
-        .collect();
-    Ok(CompiledGraph {
-        passes,
-        lifetimes,
-        allocations: allocations
-            .into_iter()
-            .map(|resources| AliasAllocation { resources })
-            .collect(),
-        rest_uses: rest,
-        end_barriers,
-        history_swaps,
-    })
+    Ok(CompiledGraph { passes, final_uses })
 }

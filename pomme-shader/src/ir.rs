@@ -3,8 +3,8 @@
 //! [`crate::graph`] compiles it; the renderer's executor records the result.
 //!
 //! A resource is either the engine's own image, which it binds every frame,
-//! or a texture the graph owns, whose contents carry across frames as its
-//! [`Lifetime`] says. A pass is engine work run by name; the engine records
+//! or a texture the graph owns; its [`Lifetime`] says whether its contents
+//! outlive the frame. A pass is engine work run by name; the engine records
 //! it, the graph only knows its accesses.
 
 /// Index into [`FrameGraph::resources`].
@@ -37,13 +37,9 @@ pub struct Resource {
 pub enum ResourceKind {
     /// Allocated by whoever runs the graph.
     Texture(TextureDesc),
-    /// Owned and bound by the engine, such as the swapchain image. `desc` is
-    /// set when passes attach or sample it, so the compiler can check formats
-    /// and sizes.
-    Engine {
-        name: String,
-        desc: Option<TextureDesc>,
-    },
+    /// Owned and bound by the engine, such as the swapchain image, described
+    /// so the compiler can check formats and sizes.
+    Engine { name: String, desc: TextureDesc },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,8 +94,9 @@ pub enum Format {
     Rgba32Float,
     Rg11b10Float,
     Depth32Float,
-    /// The swapchain's 8-bit sRGB; only engine resources have it.
-    Bgra8UnormSrgb,
+    /// Whatever 8-bit color format the swapchain was made with, which the
+    /// engine picks per surface; only engine images have it.
+    Swapchain,
 }
 
 impl Format {
@@ -118,7 +115,7 @@ impl Format {
             Self::Rgba32Float => "rgba32float",
             Self::Rg11b10Float => "rg11b10float",
             Self::Depth32Float => "depth32float",
-            Self::Bgra8UnormSrgb => "bgra8unorm_srgb",
+            Self::Swapchain => "swapchain",
         }
     }
 
@@ -205,20 +202,14 @@ impl SizeExpr {
     }
 }
 
-/// How a resource's contents carry across frames.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Whether a resource's contents outlive the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifetime {
-    /// Undefined until a pass writes it this frame; the compiler may alias
-    /// it with transients whose passes don't overlap.
+    /// Undefined until a pass writes it this frame, and kept only while a
+    /// later pass reads it, such as the frame's depth.
     Transient,
-    /// Equal to the value at the start of every frame.
-    Cleared(ClearValue),
-    /// Two copies swapped at frame end; [`Access::previous`] reads last
-    /// frame's.
-    History { clear: Option<ClearValue> },
-    /// One copy whose contents survive frames.
-    Persistent { clear: Option<ClearValue> },
-    /// Contents the engine owns.
+    /// Kept after every pass that writes it: the engine uses it after the
+    /// frame, as it presents the swapchain image.
     External,
 }
 
@@ -265,8 +256,6 @@ pub enum PassKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Access {
     pub resource: ResourceId,
-    /// Last frame's copy of a history resource.
-    pub previous: bool,
     /// One mip, or every mip if `None`.
     pub mip: Option<u32>,
     /// One layer, or every layer if `None`.
@@ -274,11 +263,10 @@ pub struct Access {
 }
 
 impl Access {
-    /// All of this frame's `resource`.
+    /// All of `resource`.
     pub fn whole(resource: ResourceId) -> Self {
         Self {
             resource,
-            previous: false,
             mip: None,
             layer: None,
         }
@@ -298,8 +286,8 @@ impl Access {
 pub struct ColorTarget {
     /// `mip` and `layer` are always set.
     pub target: Access,
-    /// `None` lets the compiler decide: the frame's first write of a cleared
-    /// resource clears, a transient's first write discards, others keep.
+    /// `None` lets the compiler decide: a transient's first write discards,
+    /// later ones keep.
     pub load: Option<Load>,
     /// The pass blends onto what is there, so it reads the target.
     pub blends: bool,
@@ -310,6 +298,7 @@ pub struct DepthTarget {
     /// `mip` and `layer` are always set.
     pub target: Access,
     pub test: bool,
+    /// Without writes, the pass keeps the depth attached read-only.
     pub write: bool,
     pub load: Option<Load>,
 }

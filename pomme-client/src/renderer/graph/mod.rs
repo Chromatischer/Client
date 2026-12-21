@@ -13,9 +13,9 @@ pub mod plan;
 pub mod vanilla;
 
 pub use plan::EngineMode;
-use plan::{From, Group, Plan, Transition};
-use pomme_shader::graph::{self as compiler, CompiledGraph, LoadOp, StoreOp, Use};
-use pomme_shader::ir::{Access, ClearValue, FrameGraph, PassKind, ResourceId, ResourceKind};
+use plan::{From, Group, Load, Plan, Transition};
+use pomme_shader::graph::{self as compiler, StoreOp, Use};
+use pomme_shader::ir::{FrameGraph, ResourceKind};
 
 use crate::renderer::rhi::{self, backend};
 
@@ -58,11 +58,13 @@ pub trait Hooks {
 
 /// A graph built once and recorded every frame by [`Self::execute`].
 pub struct Executor {
-    graph: FrameGraph,
-    compiled: CompiledGraph,
     plan: Plan,
-    /// Per IR resource, this frame's engine binding.
-    engine: Vec<Option<EngineTexture>>,
+    /// Per IR resource, the engine image's name.
+    images: Vec<String>,
+    /// This frame's bindings, per IR resource.
+    bound: Vec<EngineTexture>,
+    /// Scratch for each barrier's transitions.
+    barriers: Vec<backend::TextureTransition>,
 }
 
 impl Executor {
@@ -80,140 +82,92 @@ impl Executor {
                 .join("; ")
         })?;
         let plan = plan::plan(&graph, &compiled, mode)?;
-        let engine = vec![None; graph.resources.len()];
+        let images = graph
+            .resources
+            .iter()
+            .map(|r| match &r.kind {
+                ResourceKind::Engine { name, .. } => name.clone(),
+                ResourceKind::Texture(_) => r.name.clone(),
+            })
+            .collect();
         Ok(Self {
-            graph,
-            compiled,
             plan,
-            engine,
+            images,
+            bound: Vec::new(),
+            barriers: Vec::new(),
         })
     }
 
-    /// Records the frame, leaving each engine image in its exit use. Fails
-    /// before recording anything if the engine lacks an image the graph
-    /// names.
+    /// Records the frame, leaving each engine image in its exit use. Fails,
+    /// recording nothing, if the engine lacks an image the graph names.
     pub fn execute(
         &mut self,
         encoder: &backend::CommandEncoder,
         hooks: &mut dyn Hooks,
     ) -> Result<(), String> {
-        for (id, resource) in self.graph.resources.iter().enumerate() {
-            if let ResourceKind::Engine { name, .. } = &resource.kind {
-                let texture = hooks
-                    .engine_texture(name)
-                    .ok_or_else(|| format!("the engine lacks image `{name}`"))?;
-                self.engine[id] = Some(texture);
-            }
+        self.bound.clear();
+        for name in &self.images {
+            let texture = hooks
+                .engine_texture(name)
+                .ok_or_else(|| format!("the engine lacks image `{name}`"))?;
+            self.bound.push(texture);
         }
-        let mut open = None;
-        let recorded = self.record(encoder, hooks, &mut open);
-        if let Some(pass) = open {
-            pass.end();
-        }
-        for id in 0..self.engine.len() {
-            let Some(texture) = self.engine[id].take() else {
-                continue;
-            };
-            let left = self
-                .plan
-                .engine_final
-                .iter()
-                .find(|(r, _)| *r == ResourceId(id as u32))
-                .map_or(texture.current, |(_, usage)| *usage);
-            if let Some(exit) = texture.exit
-                && exit != left
-            {
-                encoder.transition_textures(&[backend::TextureTransition::color(
-                    texture.texture,
-                    texture_use(left),
-                    texture_use(exit),
-                )]);
-            }
-        }
-        recorded
-    }
-
-    /// Records the plan's passes; the render pass still open at the end, or
-    /// at an error, is left in `open`.
-    fn record(
-        &self,
-        encoder: &backend::CommandEncoder,
-        hooks: &mut dyn Hooks,
-        open: &mut Option<backend::RenderPassEncoder>,
-    ) -> Result<(), String> {
+        let mut open: Option<backend::RenderPassEncoder> = None;
         for step in &self.plan.passes {
-            let opening = step
-                .opens
-                .then(|| step.group.map(|g| &self.plan.groups[g]))
-                .flatten();
-            if (step.mode == EngineMode::Commands || step.opens)
+            let opening = match step.group {
+                Some((group, true)) => Some(&self.plan.groups[group]),
+                _ => None,
+            };
+            if (step.mode == EngineMode::Commands || opening.is_some())
                 && let Some(pass) = open.take()
             {
                 pass.end();
             }
-            self.transition(encoder, &step.transitions, opening);
+            self.barriers.clear();
+            self.barriers.extend(
+                step.transitions
+                    .iter()
+                    .filter_map(|t| barrier(&self.bound, t, opening)),
+            );
+            if !self.barriers.is_empty() {
+                encoder.transition_textures(&self.barriers);
+            }
             if let Some(group) = opening {
-                *open = Some(self.begin(hooks.device(), encoder, group)?);
+                open = Some(self.begin(hooks.device(), encoder, group));
             }
-            let pass = &self.graph.passes[self.compiled.passes[step.compiled].pass];
-            let PassKind::Engine { name } = &pass.kind;
-            match step.mode {
-                EngineMode::Render => {
-                    let render = open.as_mut().ok_or("no render pass is open")?;
-                    hooks.engine_pass(name, Target::Render(render));
+            match (step.mode, open.as_mut()) {
+                (EngineMode::Render, Some(render)) => {
+                    hooks.engine_pass(&step.name, Target::Render(render));
                 }
-                EngineMode::Commands => hooks.engine_pass(name, Target::Commands(encoder)),
+                (EngineMode::Commands, _) => {
+                    hooks.engine_pass(&step.name, Target::Commands(encoder));
+                }
+                // The planner opens a render pass before every pass that
+                // draws in one.
+                (EngineMode::Render, None) => debug_assert!(false, "no render pass is open"),
             }
-            hooks.pass_recorded(encoder, name);
+            hooks.pass_recorded(encoder, &step.name);
+        }
+        if let Some(pass) = open {
+            pass.end();
+        }
+        self.barriers.clear();
+        for &(image, left) in &self.plan.engine_final {
+            let texture = &self.bound[image.0 as usize];
+            if let Some(exit) = texture.exit
+                && exit != left
+            {
+                self.barriers.push(backend::TextureTransition::color(
+                    texture.texture,
+                    texture_use(left),
+                    texture_use(exit),
+                ));
+            }
+        }
+        if !self.barriers.is_empty() {
+            encoder.transition_textures(&self.barriers);
         }
         Ok(())
-    }
-
-    fn engine(&self, id: ResourceId) -> Result<&EngineTexture, String> {
-        self.engine[id.0 as usize]
-            .as_ref()
-            .ok_or_else(|| format!("`{}` is not bound", self.graph.resource(id).name))
-    }
-
-    /// Records `transitions` as one barrier. Moving into an attachment that
-    /// the render pass `opening` clears needs none: the pass starts from
-    /// `Undefined`, and its dependency waits on earlier attachment writes and
-    /// shader reads, though not on transfers.
-    fn transition(
-        &self,
-        encoder: &backend::CommandEncoder,
-        transitions: &[Transition],
-        opening: Option<&Group>,
-    ) {
-        let cleared = |access: Access| {
-            opening.is_some_and(|g| {
-                g.color
-                    .iter()
-                    .chain(&g.depth)
-                    .any(|a| a.load != LoadOp::Keep && a.target.resource == access.resource)
-            })
-        };
-        let barriers: Vec<_> = transitions
-            .iter()
-            .filter_map(|t| {
-                let texture = self.engine[t.access.resource.0 as usize]?;
-                let from = match t.from {
-                    From::Use(usage) => usage,
-                    From::Entry => texture.current,
-                };
-                let transfer = matches!(from, Use::CopyDst | Use::DepthCopyDst);
-                (from != t.to && (transfer || !cleared(t.access))).then(|| {
-                    backend::TextureTransition::color(
-                        texture.texture,
-                        texture_use(from),
-                        texture_use(t.to),
-                    )
-                })
-            })
-            .collect();
-        if !barriers.is_empty() {
-            encoder.transition_textures(&barriers);
-        }
     }
 
     /// Begins the render pass of `group`.
@@ -222,57 +176,47 @@ impl Executor {
         device: &backend::Device,
         encoder: &backend::CommandEncoder,
         group: &Group,
-    ) -> Result<backend::RenderPassEncoder, String> {
-        let mut colors = Vec::new();
-        for attachment in &group.color {
-            let engine = self.engine(attachment.target.resource)?;
-            let load = match attachment.load {
-                LoadOp::Keep => rhi::LoadOp::Load,
-                LoadOp::Clear(ClearValue::Color(c)) => {
-                    rhi::LoadOp::Clear(engine.clear.unwrap_or(c))
-                }
-                LoadOp::Clear(ClearValue::Depth(_)) => {
-                    return Err("a color attachment cleared to a depth".to_owned());
-                }
-                // Nothing to keep: any value will do.
-                LoadOp::Discard => rhi::LoadOp::Clear([0.0; 4]),
-            };
-            colors.push(backend::ColorAttachment {
-                texture: engine.texture,
-                format: engine.format,
-                load,
-                store: store(attachment.store),
-            });
-        }
+    ) -> backend::RenderPassEncoder {
         // The RHI stores every color target as the first says.
-        if let Some(first) = colors.first_mut()
-            && group.color.iter().any(|a| a.store == StoreOp::Store)
-        {
-            first.store = rhi::StoreOp::Store;
-        }
-        let depth = match &group.depth {
-            Some(attachment) => Some(backend::DepthAttachment {
-                texture: self.engine(attachment.target.resource)?.texture,
-                load: match attachment.load {
-                    LoadOp::Keep => rhi::LoadOp::Load,
-                    LoadOp::Clear(ClearValue::Depth(d)) => rhi::LoadOp::Clear(d),
-                    LoadOp::Clear(ClearValue::Color(_)) => {
-                        return Err("a depth attachment cleared to a color".to_owned());
-                    }
-                    LoadOp::Discard => rhi::LoadOp::Clear(1.0),
-                },
-                store: store(attachment.store),
-            }),
-            None => None,
+        let color_store = if group.color.iter().any(|a| a.store == StoreOp::Store) {
+            rhi::StoreOp::Store
+        } else {
+            rhi::StoreOp::Discard
         };
+        let mut colors = group.color.iter().map(|a| {
+            let image = &self.bound[a.image.0 as usize];
+            backend::ColorAttachment {
+                texture: image.texture,
+                format: image.format,
+                load: match a.load {
+                    Load::Keep => rhi::LoadOp::Load,
+                    Load::Clear(c) => rhi::LoadOp::Clear(image.clear.unwrap_or(c)),
+                },
+                store: color_store,
+            }
+        });
+        let depth = group.depth.map(|a| backend::DepthAttachment {
+            texture: self.bound[a.image.0 as usize].texture,
+            load: match a.load {
+                Load::Keep => rhi::LoadOp::Load,
+                Load::Clear(d) => rhi::LoadOp::Clear(d),
+            },
+            store: store(a.store),
+        });
         let first = group
             .color
             .first()
-            .or(group.depth.as_ref())
-            .ok_or("a render pass without targets")?;
-        let extent = self.engine(first.target.resource)?.extent;
-        let mut colors = colors.into_iter();
-        Ok(encoder.begin_render_pass(
+            .map(|a| a.image)
+            .or(group.depth.map(|a| a.image));
+        // The planner gives every render pass a target.
+        let extent = first.map_or(
+            rhi::Extent {
+                width: 1,
+                height: 1,
+            },
+            |image| self.bound[image.0 as usize].extent,
+        );
+        encoder.begin_render_pass(
             device,
             &backend::RenderPassDesc {
                 color: colors.next(),
@@ -280,8 +224,41 @@ impl Executor {
                 depth,
                 extent,
             },
-        ))
+        )
     }
+}
+
+/// The RHI barrier `t` needs, if any. Moving into an attachment that the
+/// render pass `opening` clears needs none when the pass's dependency covers
+/// what the image was in: it starts from `Undefined` and waits on earlier
+/// attachment writes, but not on vertex shader reads or transfers.
+fn barrier(
+    bound: &[EngineTexture],
+    t: &Transition,
+    opening: Option<&Group>,
+) -> Option<backend::TextureTransition> {
+    let image = &bound[t.image.0 as usize];
+    let from = match t.from {
+        From::Use(usage) => usage,
+        From::Entry => image.current,
+    };
+    let cleared = opening.is_some_and(|g| {
+        let color = g
+            .color
+            .iter()
+            .any(|a| a.image == t.image && a.load != Load::Keep);
+        let depth = g
+            .depth
+            .is_some_and(|a| a.image == t.image && a.load != Load::Keep);
+        color || depth
+    });
+    let covered = matches!(
+        from,
+        Use::Undefined | Use::ColorAttachment | Use::DepthAttachment | Use::DepthTest
+    );
+    (from != t.to && !(cleared && covered)).then(|| {
+        backend::TextureTransition::color(image.texture, texture_use(from), texture_use(t.to))
+    })
 }
 
 fn store(store: StoreOp) -> rhi::StoreOp {
@@ -291,16 +268,15 @@ fn store(store: StoreOp) -> rhi::StoreOp {
     }
 }
 
-/// The RHI's texture use for `usage`.
+/// The RHI's texture use for `usage`; a tested depth stays in the attachment
+/// layout.
 fn texture_use(usage: Use) -> rhi::TextureUse {
     match usage {
         Use::Undefined => rhi::TextureUse::Undefined,
-        Use::CopyDst => rhi::TextureUse::CopyDst,
-        Use::DepthCopyDst => rhi::TextureUse::DepthCopyDst,
         Use::ShaderRead => rhi::TextureUse::ShaderRead,
         Use::DepthRead => rhi::TextureUse::DepthRead,
         Use::ColorAttachment => rhi::TextureUse::ColorAttachment,
-        Use::DepthAttachment => rhi::TextureUse::DepthAttachment,
+        Use::DepthAttachment | Use::DepthTest => rhi::TextureUse::DepthAttachment,
         Use::Present => rhi::TextureUse::Present,
     }
 }

@@ -1,16 +1,13 @@
 //! What the executor records for a compiled graph, worked out once per
-//! build and without a GPU: the transitions before each pass from the use
-//! each image is in, which passes share a render pass, and the attachment
-//! operations of each render pass.
+//! build and without a GPU: the transitions before each pass, which passes
+//! share a render pass, and each render pass's attachments.
 //!
-//! Graphs over the engine's own images plan; a graph-owned texture is
-//! refused until something allocates them, clears them at frame start and
-//! swaps their history.
-
-use std::collections::HashMap;
+//! Graphs over the engine's own images plan. A graph-owned texture is
+//! refused until something allocates them, as is a pass sampling the depth
+//! it tests, which needs a read-only depth layout the RHI lacks.
 
 use pomme_shader::graph::{self, CompiledGraph, LoadOp, StoreOp, Use};
-use pomme_shader::ir::{Access, FrameGraph, Mips, PassKind, ResourceId, ResourceKind};
+use pomme_shader::ir::{ClearValue, FrameGraph, Mips, PassKind, ResourceId, ResourceKind};
 
 /// How an engine pass records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,52 +21,57 @@ pub enum EngineMode {
     Commands,
 }
 
-/// The use a subresource leaves for a transition.
+/// The use an image leaves for a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum From {
     Use(Use),
-    /// The use an engine image is in when the frame starts, which only the
-    /// engine knows.
+    /// The use the image is in when the frame starts, which only the engine
+    /// knows.
     Entry,
 }
 
-/// A subresource moving to `to` before a pass; `mip` and `layer` of
-/// `access` are `None` for all of them.
+/// An engine image moving to `to` before a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
-    pub access: Access,
+    pub image: ResourceId,
     pub from: From,
     pub to: Use,
+}
+
+/// What an attachment holds when its render pass begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Load<T> {
+    Keep,
+    Clear(T),
 }
 
 /// An attachment of a render pass, with the load operation of the pass
 /// that begins it and the store operation of the pass that ends it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Attachment {
-    pub target: Access,
-    pub load: LoadOp,
+pub struct Attachment<T> {
+    pub image: ResourceId,
+    pub load: Load<T>,
     pub store: StoreOp,
 }
 
 /// Consecutive passes drawing into one render pass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
-    pub color: Vec<Attachment>,
-    pub depth: Option<Attachment>,
+    pub color: Vec<Attachment<[f32; 4]>>,
+    pub depth: Option<Attachment<f32>>,
 }
 
 /// One compiled pass as the executor records it.
 #[derive(Clone, Debug)]
 pub struct PassPlan {
-    /// Index into [`CompiledGraph::passes`].
-    pub compiled: usize,
+    /// The engine pass's name.
+    pub name: String,
     pub mode: EngineMode,
     /// Transitions before the pass.
     pub transitions: Vec<Transition>,
-    /// The render pass an [`EngineMode::Render`] pass draws in.
-    pub group: Option<usize>,
-    /// Whether the pass begins its group's render pass, ending the open one.
-    pub opens: bool,
+    /// The render pass an [`EngineMode::Render`] pass draws in, and whether
+    /// the pass begins it.
+    pub group: Option<(usize, bool)>,
 }
 
 /// The whole frame.
@@ -77,136 +79,29 @@ pub struct PassPlan {
 pub struct Plan {
     pub passes: Vec<PassPlan>,
     pub groups: Vec<Group>,
-    /// Each engine image the frame touches and the use the frame leaves it
-    /// in.
+    /// Each engine image the frame touches and the use it leaves it in.
     pub engine_final: Vec<(ResourceId, Use)>,
 }
 
-/// One mip of one layer of one copy of a resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Cell {
-    resource: ResourceId,
-    previous: bool,
-    mip: u32,
-    layer: u32,
-}
-
-impl Cell {
-    fn access(self) -> Access {
-        Access {
-            resource: self.resource,
-            previous: self.previous,
-            mip: Some(self.mip),
-            layer: Some(self.layer),
-        }
+/// The use the RHI knows `usage` as: a depth attachment that is only tested
+/// is in the attachment layout.
+fn attached(usage: Use) -> Use {
+    match usage {
+        Use::DepthTest => Use::DepthAttachment,
+        other => other,
     }
-}
-
-fn is_depth(graph: &FrameGraph, id: ResourceId) -> bool {
-    graph::texture(graph.resource(id)).is_some_and(|d| d.format.is_depth())
-}
-
-/// Mips and layers of an image as the compiler counts them; images without
-/// a description have one of each.
-fn extent(graph: &FrameGraph, id: ResourceId) -> (u32, u32) {
-    graph::texture(graph.resource(id))
-        .map_or((1, 1), |d| (graph::mip_count(d), graph::layer_count(d)))
-}
-
-fn cells(graph: &FrameGraph, access: Access) -> Vec<Cell> {
-    let (mips, layers) = extent(graph, access.resource);
-    let mip_range = access.mip.map_or(0..mips, |m| m..m + 1);
-    let layer_range = access.layer.map_or(0..layers, |l| l..l + 1);
-    mip_range
-        .flat_map(|mip| {
-            layer_range.clone().map(move |layer| Cell {
-                resource: access.resource,
-                previous: access.previous,
-                mip,
-                layer,
-            })
-        })
-        .collect()
-}
-
-/// The transitions that bring `cells` to `to`, updating `state`; cells of
-/// one image moving alike are merged into one whole-image transition.
-/// Moving between equal uses needs no barrier: these are attachment writes,
-/// which render pass dependencies order, and reads.
-fn transition(
-    graph: &FrameGraph,
-    state: &mut HashMap<Cell, From>,
-    cells: &[Cell],
-    to: Use,
-) -> Vec<Transition> {
-    let mut moved: Vec<(Cell, From)> = Vec::new();
-    for &cell in cells {
-        let from = state
-            .get(&cell)
-            .copied()
-            .unwrap_or(From::Use(Use::Undefined));
-        if from == From::Use(to) {
-            continue;
-        }
-        state.insert(cell, From::Use(to));
-        moved.push((cell, from));
-    }
-    let mut out: Vec<Transition> = Vec::new();
-    let mut i = 0;
-    while i < moved.len() {
-        let (cell, from) = moved[i];
-        let run = moved[i..]
-            .iter()
-            .take_while(|(c, f)| {
-                c.resource == cell.resource && c.previous == cell.previous && *f == from
-            })
-            .count();
-        let (mips, layers) = extent(graph, cell.resource);
-        if run as u32 == mips * layers {
-            out.push(Transition {
-                access: Access {
-                    previous: cell.previous,
-                    ..Access::whole(cell.resource)
-                },
-                from,
-                to,
-            });
-        } else {
-            out.extend(moved[i..i + run].iter().map(|(c, f)| Transition {
-                access: c.access(),
-                from: *f,
-                to,
-            }));
-        }
-        i += run;
-    }
-    out
-}
-
-/// The attachments a pass draws into, in order: color targets, then depth.
-fn targets(graph: &FrameGraph, pass: usize) -> Vec<Access> {
-    let p = &graph.passes[pass];
-    p.color
-        .iter()
-        .map(|c| c.target)
-        .chain(p.depth.as_ref().map(|d| d.target))
-        .collect()
 }
 
 /// Plans `compiled`, the compiled form of `graph`. `mode` says how each
-/// engine pass records; an engine pass it doesn't know, or a graph-owned
-/// texture, is an error.
+/// engine pass records; an engine pass it doesn't know is an error.
 pub fn plan(
     graph: &FrameGraph,
     compiled: &CompiledGraph,
     mode: &dyn Fn(&str) -> Option<EngineMode>,
 ) -> Result<Plan, String> {
-    let mut state: HashMap<Cell, From> = HashMap::new();
-    for (id, resource) in graph.resources.iter().enumerate() {
+    for resource in &graph.resources {
         match &resource.kind {
-            ResourceKind::Engine { desc: Some(d), .. }
-                if d.layers > 1 || d.mips != Mips::Count(1) =>
-            {
+            ResourceKind::Engine { desc, .. } if desc.layers > 1 || desc.mips != Mips::Count(1) => {
                 return Err(format!(
                     "engine image `{}` has more than one mip or layer",
                     resource.name
@@ -220,109 +115,111 @@ pub fn plan(
                 ));
             }
         }
-        for cell in cells(graph, Access::whole(ResourceId(id as u32))) {
-            state.insert(cell, From::Entry);
-        }
     }
 
     let mut passes: Vec<PassPlan> = Vec::new();
     let mut groups: Vec<Group> = Vec::new();
-    // The open group and the targets it draws into.
-    let mut open: Option<(usize, Vec<Access>)> = None;
-    for (index, cp) in compiled.passes.iter().enumerate() {
+    // The open group and the images it draws into.
+    let mut open: Option<(usize, Vec<ResourceId>)> = None;
+    for cp in &compiled.passes {
         let pass = &graph.passes[cp.pass];
         let PassKind::Engine { name } = &pass.kind;
         let mode = mode(name).ok_or_else(|| format!("the engine has no pass `{name}`"))?;
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
-            return Err(format!("pass `{}` draws without targets", cp.name));
+            return Err(format!("pass `{name}` draws without targets"));
+        }
+        if let Some(depth) = &pass.depth
+            && pass
+                .reads
+                .iter()
+                .any(|r| r.resource == depth.target.resource)
+        {
+            return Err(format!(
+                "pass `{name}` samples the depth it tests, which needs a read-only depth layout"
+            ));
         }
 
-        let depth_target = pass.depth.as_ref().map(|d| d.target.resource);
-        let mut transitions = Vec::new();
-        for barrier in &cp.barriers {
-            // A depth target the pass only tests is still attached, which
-            // needs the attachment use; `DepthRead` there means sampling
-            // elsewhere.
-            let to = if barrier.to == Use::DepthRead
-                && Some(barrier.subresource.resource) == depth_target
-            {
-                Use::DepthAttachment
-            } else {
-                barrier.to
-            };
-            let cells = cells(graph, barrier.subresource);
-            transitions.extend(transition(graph, &mut state, &cells, to));
-        }
-        // To the compiler, testing a depth target and sampling it are both
-        // `DepthRead`, with nothing to move between them; here one is
-        // attached and the other not.
-        if let Some(depth) = &pass.depth {
-            let cells = cells(graph, depth.target);
-            transitions.extend(transition(graph, &mut state, &cells, Use::DepthAttachment));
-        }
-        for read in &pass.reads {
-            if Some(read.resource) != depth_target && is_depth(graph, read.resource) {
-                let cells = cells(graph, *read);
-                transitions.extend(transition(graph, &mut state, &cells, Use::DepthRead));
-            }
-        }
+        // Moving between equal uses needs no barrier: these are attachment
+        // writes, which render pass dependencies order, and reads.
+        let transitions: Vec<Transition> = cp
+            .barriers
+            .iter()
+            .filter_map(|b| {
+                let to = attached(b.to);
+                let from = match b.from {
+                    Use::Undefined => From::Entry,
+                    from => From::Use(attached(from)),
+                };
+                (from != From::Use(to)).then_some(Transition {
+                    image: b.subresource.resource,
+                    from,
+                    to,
+                })
+            })
+            .collect();
 
-        let attachments = targets(graph, cp.pass);
+        let images: Vec<ResourceId> = cp
+            .color
+            .iter()
+            .chain(&cp.depth)
+            .map(|a| a.target.resource)
+            .collect();
         let continues = mode == EngineMode::Render
             && transitions.is_empty()
-            && open.as_ref().is_some_and(|(_, t)| *t == attachments)
+            && open.as_ref().is_some_and(|(_, t)| *t == images)
             && cp
                 .color
                 .iter()
                 .chain(&cp.depth)
                 .all(|a| a.load == LoadOp::Keep);
-        let (group, opens) = match mode {
+        let group = match mode {
             EngineMode::Render if continues => {
-                let (group, _) = open.as_ref().ok_or("no render pass is open")?;
-                let g = &mut groups[*group];
+                let index = open.as_ref().map_or(0, |(g, _)| *g);
+                let g = &mut groups[index];
                 for (slot, ops) in g.color.iter_mut().zip(&cp.color) {
                     slot.store = ops.store;
                 }
                 if let (Some(slot), Some(ops)) = (&mut g.depth, &cp.depth) {
                     slot.store = ops.store;
                 }
-                (Some(*group), false)
+                Some((index, false))
             }
             EngineMode::Render => {
-                let attachment = |ops: &graph::AttachmentOps| Attachment {
-                    target: ops.target,
-                    load: ops.load,
-                    store: ops.store,
-                };
                 groups.push(Group {
-                    color: cp.color.iter().map(attachment).collect(),
-                    depth: cp.depth.as_ref().map(attachment),
+                    color: cp
+                        .color
+                        .iter()
+                        .map(|ops| attachment(ops, name, color_clear))
+                        .collect::<Result<_, _>>()?,
+                    depth: cp
+                        .depth
+                        .as_ref()
+                        .map(|ops| attachment(ops, name, depth_clear))
+                        .transpose()?,
                 });
-                open = Some((groups.len() - 1, attachments));
-                (Some(groups.len() - 1), true)
+                open = Some((groups.len() - 1, images));
+                Some((groups.len() - 1, true))
             }
             EngineMode::Commands => {
                 open = None;
-                (None, false)
+                None
             }
         };
         passes.push(PassPlan {
-            compiled: index,
+            name: name.clone(),
             mode,
             transitions,
             group,
-            opens,
         });
     }
 
-    let mut engine_final: Vec<(ResourceId, Use)> = state
-        .into_iter()
-        .filter_map(|(cell, from)| match from {
-            From::Use(usage) => Some((cell.resource, usage)),
-            From::Entry => None,
-        })
+    let engine_final = compiled
+        .final_uses
+        .iter()
+        .enumerate()
+        .filter(|(_, usage)| **usage != Use::Undefined)
+        .map(|(id, usage)| (ResourceId(id as u32), attached(*usage)))
         .collect();
-    engine_final.sort();
     Ok(Plan {
         passes,
         groups,
@@ -330,25 +227,74 @@ pub fn plan(
     })
 }
 
+/// A color attachment's clear; a discarded one clears to anything.
+fn color_clear(load: LoadOp) -> Option<Load<[f32; 4]>> {
+    match load {
+        LoadOp::Keep => Some(Load::Keep),
+        LoadOp::Clear(ClearValue::Color(c)) => Some(Load::Clear(c)),
+        LoadOp::Discard => Some(Load::Clear([0.0; 4])),
+        LoadOp::Clear(ClearValue::Depth(_)) => None,
+    }
+}
+
+/// A depth attachment's clear; a discarded one clears to anything.
+fn depth_clear(load: LoadOp) -> Option<Load<f32>> {
+    match load {
+        LoadOp::Keep => Some(Load::Keep),
+        LoadOp::Clear(ClearValue::Depth(d)) => Some(Load::Clear(d)),
+        LoadOp::Discard => Some(Load::Clear(1.0)),
+        LoadOp::Clear(ClearValue::Color(_)) => None,
+    }
+}
+
+fn attachment<T>(
+    ops: &graph::AttachmentOps,
+    pass: &str,
+    load: fn(LoadOp) -> Option<Load<T>>,
+) -> Result<Attachment<T>, String> {
+    Ok(Attachment {
+        image: ops.target.resource,
+        load: load(ops.load)
+            .ok_or_else(|| format!("pass `{pass}` clears an attachment to the wrong kind"))?,
+        store: ops.store,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use pomme_shader::graph::compile;
-    use pomme_shader::ir::*;
+    use pomme_shader::ir::{
+        Access, ColorTarget, DepthTarget, Format, Lifetime, Pass, Resource, TextureDesc,
+    };
 
     use super::*;
 
-    fn engine(name: &str, format: Format) -> Resource {
+    fn engine(name: &str, format: Format, lifetime: Lifetime) -> Resource {
         Resource {
             name: name.to_owned(),
             kind: ResourceKind::Engine {
                 name: name.to_owned(),
-                desc: Some(TextureDesc::screen(format)),
+                desc: TextureDesc::screen(format),
             },
-            lifetime: Lifetime::External,
+            lifetime,
         }
     }
 
-    fn color(resource: u32, load: Option<Load>) -> ColorTarget {
+    /// The swapchain image and the frame's depth, then any others.
+    fn images(extra: &[(&str, Format)]) -> Vec<Resource> {
+        let mut out = vec![
+            engine("swapchain", Format::Swapchain, Lifetime::External),
+            engine("depth", Format::Depth32Float, Lifetime::Transient),
+        ];
+        out.extend(
+            extra
+                .iter()
+                .map(|(name, format)| engine(name, *format, Lifetime::External)),
+        );
+        out
+    }
+
+    fn color(resource: u32, load: Option<pomme_shader::ir::Load>) -> ColorTarget {
         ColorTarget {
             target: Access::base(ResourceId(resource)),
             load,
@@ -356,7 +302,7 @@ mod tests {
         }
     }
 
-    fn depth(resource: u32, write: bool, load: Option<Load>) -> DepthTarget {
+    fn depth(resource: u32, write: bool, load: Option<pomme_shader::ir::Load>) -> DepthTarget {
         DepthTarget {
             target: Access::base(ResourceId(resource)),
             test: true,
@@ -365,7 +311,11 @@ mod tests {
         }
     }
 
-    fn drawing(name: &str, load: Option<Load>, depth_load: Option<Load>) -> Pass {
+    fn drawing(
+        name: &str,
+        load: Option<pomme_shader::ir::Load>,
+        depth_load: Option<pomme_shader::ir::Load>,
+    ) -> Pass {
         Pass {
             color: vec![color(0, load)],
             depth: Some(depth(1, true, depth_load)),
@@ -385,23 +335,25 @@ mod tests {
         plan(graph, &compiled, &modes).expect("the graph plans")
     }
 
-    fn whole(resource: u32) -> Access {
-        Access::whole(ResourceId(resource))
+    fn opens(plan: &Plan) -> Vec<bool> {
+        plan.passes
+            .iter()
+            .map(|p| p.group.is_some_and(|(_, opens)| opens))
+            .collect()
     }
 
-    const CLEAR: Option<Load> = Some(Load::Clear(ClearValue::Color([0.0; 4])));
-    const CLEAR_DEPTH: Option<Load> = Some(Load::Clear(ClearValue::Depth(1.0)));
-    const KEEP: Option<Load> = Some(Load::Keep);
+    const CLEAR: Option<pomme_shader::ir::Load> =
+        Some(pomme_shader::ir::Load::Clear(ClearValue::Color([0.0; 4])));
+    const CLEAR_DEPTH: Option<pomme_shader::ir::Load> =
+        Some(pomme_shader::ir::Load::Clear(ClearValue::Depth(1.0)));
+    const KEEP: Option<pomme_shader::ir::Load> = Some(pomme_shader::ir::Load::Keep);
 
     /// Sky, terrain and hand over the cleared swapchain image and depth
     /// share one render pass.
     #[test]
     fn passes_over_the_same_targets_share_a_render_pass() {
         let graph = FrameGraph {
-            resources: vec![
-                engine("swapchain", Format::Bgra8UnormSrgb),
-                engine("depth", Format::Depth32Float),
-            ],
+            resources: images(&[]),
             passes: vec![
                 Pass::engine("uploads"),
                 drawing("sky", CLEAR, CLEAR_DEPTH),
@@ -413,16 +365,14 @@ mod tests {
         let plan = planned(&graph);
         assert_eq!(plan.groups.len(), 1);
         let group = &plan.groups[0];
-        assert_eq!(
-            group.color[0].load,
-            LoadOp::Clear(ClearValue::Color([0.0; 4]))
-        );
-        assert_eq!(group.depth.map(|d| d.store), Some(StoreOp::Store));
-        let opens: Vec<bool> = plan.passes.iter().map(|p| p.opens).collect();
-        assert_eq!(opens, [false, true, false, false]);
+        assert_eq!(group.color[0].load, Load::Clear([0.0; 4]));
+        assert_eq!(group.color[0].store, StoreOp::Store);
+        // Nothing reads the depth after the frame.
+        assert_eq!(group.depth.map(|d| d.store), Some(StoreOp::Discard));
+        assert_eq!(opens(&plan), [false, true, false, false]);
         assert_eq!(plan.passes[0].mode, EngineMode::Commands);
-        // The first touch of each engine image leaves whatever the engine
-        // had it in; nothing after that moves.
+        // The first touch of each image leaves whatever the engine had it
+        // in; nothing after that moves.
         let first = &plan.passes[1].transitions;
         assert_eq!(first.len(), 2);
         assert!(first.iter().all(|t| t.from == From::Entry));
@@ -437,25 +387,22 @@ mod tests {
     }
 
     /// Distant terrain samples the depth between two render passes over it:
-    /// the depth moves to `DepthRead` and back, and the image it draws moves
-    /// to be sampled by the composite.
+    /// the depth moves to `DepthRead` and back, the first render pass stores
+    /// it for that, and the image distant terrain draws moves to be sampled
+    /// by the composite.
     #[test]
     fn a_pass_sampling_the_depth_splits_the_render_pass() {
         let graph = FrameGraph {
-            resources: vec![
-                engine("swapchain", Format::Bgra8UnormSrgb),
-                engine("depth", Format::Depth32Float),
-                engine("distant_color", Format::Rgba8Unorm),
-            ],
+            resources: images(&[("distant_color", Format::Rgba8Unorm)]),
             passes: vec![
                 drawing("terrain", CLEAR, CLEAR_DEPTH),
                 Pass {
-                    reads: vec![whole(1)],
+                    reads: vec![Access::whole(ResourceId(1))],
                     color: vec![color(2, CLEAR)],
                     ..Pass::engine("distant")
                 },
                 Pass {
-                    reads: vec![whole(2)],
+                    reads: vec![Access::whole(ResourceId(2))],
                     ..drawing("composite", KEEP, KEEP)
                 },
             ],
@@ -463,30 +410,59 @@ mod tests {
         };
         let plan = planned(&graph);
         assert_eq!(plan.groups.len(), 2);
+        assert_eq!(plan.groups[0].depth.map(|d| d.store), Some(StoreOp::Store));
         let distant = &plan.passes[1];
         assert_eq!(distant.mode, EngineMode::Commands);
         assert!(distant.transitions.contains(&Transition {
-            access: whole(1),
+            image: ResourceId(1),
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
         assert!(distant.transitions.contains(&Transition {
-            access: whole(2),
+            image: ResourceId(2),
             from: From::Entry,
             to: Use::ColorAttachment,
         }));
         let composite = &plan.passes[2];
-        assert!(composite.opens);
+        assert_eq!(composite.group, Some((1, true)));
         assert!(composite.transitions.contains(&Transition {
-            access: whole(1),
+            image: ResourceId(1),
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
-            access: whole(2),
+            image: ResourceId(2),
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
+    }
+
+    /// A pass over the open render pass's targets still begins its own when
+    /// an image it samples has to move first.
+    #[test]
+    fn a_transition_ends_the_open_render_pass() {
+        let graph = FrameGraph {
+            resources: images(&[("lightmap", Format::Rgba8Unorm)]),
+            passes: vec![
+                drawing("sky", CLEAR, CLEAR_DEPTH),
+                Pass {
+                    reads: vec![Access::whole(ResourceId(2))],
+                    ..drawing("terrain", KEEP, KEEP)
+                },
+            ],
+            ..FrameGraph::default()
+        };
+        let plan = planned(&graph);
+        assert_eq!(opens(&plan), [true, true]);
+        assert_eq!(
+            plan.passes[1].transitions,
+            [Transition {
+                image: ResourceId(2),
+                from: From::Entry,
+                to: Use::ShaderRead,
+            }]
+        );
+        assert_eq!(plan.groups[1].color[0].load, Load::Keep);
     }
 
     /// A depth target the pass only tests stays attached, so sampling it in
@@ -494,11 +470,7 @@ mod tests {
     #[test]
     fn a_tested_depth_target_is_attached_before_it_is_sampled() {
         let graph = FrameGraph {
-            resources: vec![
-                engine("scene", Format::Rgba16Float),
-                engine("depth", Format::Depth32Float),
-                engine("swapchain", Format::Bgra8UnormSrgb),
-            ],
+            resources: images(&[]),
             passes: vec![
                 drawing("opaque", CLEAR, CLEAR_DEPTH),
                 Pass {
@@ -507,26 +479,42 @@ mod tests {
                     ..Pass::engine("water")
                 },
                 Pass {
-                    reads: vec![whole(0), whole(1)],
-                    color: vec![color(2, KEEP)],
-                    ..Pass::engine("fog")
+                    reads: vec![Access::whole(ResourceId(1))],
+                    ..Pass::engine("uploads")
                 },
             ],
             ..FrameGraph::default()
         };
         let plan = planned(&graph);
-        assert!(!plan.passes[1].opens);
-        assert_eq!(plan.passes[1].group, Some(0));
-        let fog = &plan.passes[2];
-        assert!(
-            fog.transitions.contains(&Transition {
-                access: whole(1),
+        assert_eq!(plan.passes[1].group, Some((0, false)));
+        assert_eq!(
+            plan.passes[2].transitions,
+            [Transition {
+                image: ResourceId(1),
                 from: From::Use(Use::DepthAttachment),
                 to: Use::DepthRead,
-            }),
-            "{:?}",
-            fog.transitions
+            }]
         );
+    }
+
+    #[test]
+    fn sampling_the_tested_depth_is_refused() {
+        let graph = FrameGraph {
+            resources: images(&[]),
+            passes: vec![
+                drawing("opaque", CLEAR, CLEAR_DEPTH),
+                Pass {
+                    reads: vec![Access::whole(ResourceId(1))],
+                    color: vec![color(0, KEEP)],
+                    depth: Some(depth(1, false, KEEP)),
+                    ..Pass::engine("water")
+                },
+            ],
+            ..FrameGraph::default()
+        };
+        let compiled = compile(&graph).expect("the compiler allows it");
+        let error = plan(&graph, &compiled, &modes).expect_err("the RHI can't");
+        assert!(error.contains("water"));
     }
 
     #[test]

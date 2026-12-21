@@ -571,6 +571,8 @@ impl Renderer {
         font_sources: FontSources<'_>,
         game_dir: &Path,
     ) -> Result<Self, RendererError> {
+        // Before anything is made, so a graph that doesn't build leaks nothing.
+        let vanilla_graphs = graph::vanilla::VanillaGraphs::new().map_err(RendererError::Graph)?;
         let FontSources {
             resources,
             options: font_options,
@@ -772,7 +774,7 @@ impl Renderer {
             shader_pack: None,
             shader_pack_selected: None,
             pack_world: Default::default(),
-            vanilla_graphs: Default::default(),
+            vanilla_graphs,
             chunk_border_pipeline,
             item_entity_pipeline,
             held_item_pipeline,
@@ -2808,36 +2810,53 @@ impl Renderer {
         let (shape, distant_targets) = self.frame_shape(frame, &mode, &menu);
 
         let mut graphs = std::mem::take(&mut self.vanilla_graphs);
-        let recorded = graphs.get(shape).and_then(|executor| {
-            let mut hooks = frame::VanillaFrame::new(
-                self,
-                &mode,
-                frame,
-                image_index,
-                clear_color,
-                bake_list,
-                menu,
-                distant_targets,
-            );
-            let recorded = executor.execute(&encoder, &mut hooks);
-            let cull_ms = hooks.cull_ms;
-            if shape.world {
-                self.last_timings.cull_ms = cull_ms;
-                self.last_timings.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        let recorded = match graphs.get(shape) {
+            Some(executor) => {
+                let mut hooks = frame::VanillaFrame::new(
+                    self,
+                    &mode,
+                    frame,
+                    image_index,
+                    clear_color,
+                    bake_list,
+                    menu,
+                    distant_targets,
+                );
+                let recorded = executor.execute(&encoder, &mut hooks);
+                let cull_ms = hooks.cull_ms;
+                if shape.world {
+                    self.last_timings.cull_ms = cull_ms;
+                    self.last_timings.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+                }
+                recorded
             }
-            recorded
-        });
+            None => Err(format!("no vanilla frame graph has shape {shape:?}")),
+        };
         self.vanilla_graphs = graphs;
 
-        // The image is ready to present; grab it first if F2 was pressed.
-        self.screenshot.record_if_armed(
-            &self.ctx.device,
-            &encoder,
-            frame,
-            self.swapchain.image(image_index),
-            self.swapchain.extent,
-            self.swapchain.is_bgra(),
-        );
+        if recorded.is_ok() {
+            // The image is ready to present; grab it first if F2 was pressed.
+            self.screenshot.record_if_armed(
+                &self.ctx.device,
+                &encoder,
+                frame,
+                self.swapchain.image(image_index),
+                self.swapchain.extent,
+                self.swapchain.is_bgra(),
+            );
+        } else {
+            // Nothing was recorded: present the image cleared rather than in
+            // whatever use acquiring it left it.
+            encoder
+                .begin_render_pass(
+                    &self.ctx.device,
+                    &self
+                        .swapchain
+                        .pass(image_index, rhi::LoadOp::Clear(clear_color)),
+                )
+                .end();
+            self.swapchain.ready_to_present(&encoder, image_index);
+        }
 
         self.gui_item_atlas.end_frame();
 

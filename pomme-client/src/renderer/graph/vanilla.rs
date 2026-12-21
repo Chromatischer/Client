@@ -5,7 +5,6 @@
 //! shape; each shape is built once.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use pomme_shader::ir::{
     Access, ClearValue, ColorTarget, DepthTarget, Format, FrameGraph, Lifetime, Load, Pass,
@@ -80,30 +79,6 @@ pub enum VanillaPass {
 }
 
 impl VanillaPass {
-    const ALL: [Self; 21] = [
-        Self::Uploads,
-        Self::Cull,
-        Self::GuiItems,
-        Self::Pack,
-        Self::PackFinal,
-        Self::Sky,
-        Self::Terrain,
-        Self::Distant,
-        Self::DistantComposite,
-        Self::Entities,
-        Self::Translucent,
-        Self::Clouds,
-        Self::Hand,
-        Self::Outline,
-        Self::OutlineComposite,
-        Self::Post,
-        Self::PostComposite,
-        Self::Panorama,
-        Self::GuiBack,
-        Self::Blur,
-        Self::Gui,
-    ];
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Uploads => "uploads",
@@ -131,7 +106,30 @@ impl VanillaPass {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.name() == name)
+        Some(match name {
+            "uploads" => Self::Uploads,
+            "cull" => Self::Cull,
+            "gui_items" => Self::GuiItems,
+            "pack" => Self::Pack,
+            "pack_final" => Self::PackFinal,
+            "sky" => Self::Sky,
+            "terrain" => Self::Terrain,
+            "distant" => Self::Distant,
+            "distant_composite" => Self::DistantComposite,
+            "entities" => Self::Entities,
+            "translucent" => Self::Translucent,
+            "clouds" => Self::Clouds,
+            "hand" => Self::Hand,
+            "outline" => Self::Outline,
+            "outline_composite" => Self::OutlineComposite,
+            "post" => Self::Post,
+            "post_composite" => Self::PostComposite,
+            "panorama" => Self::Panorama,
+            "gui_back" => Self::GuiBack,
+            "blur" => Self::Blur,
+            "gui" => Self::Gui,
+            _ => return None,
+        })
     }
 
     /// Passes that record render passes of their own, or none, run on the
@@ -166,7 +164,9 @@ struct Builder {
 }
 
 impl Builder {
-    /// Engine image `name`, added the first time.
+    /// Engine image `name`, added the first time. Only the frame's depth
+    /// is the frame's alone: the swapchain image is presented, and distant
+    /// terrain's image and depth keep what its passes drew for its composite.
     fn image(&mut self, name: &str, format: Format) -> ResourceId {
         if let Some(i) = self.graph.resources.iter().position(|r| r.name == name) {
             return ResourceId(i as u32);
@@ -175,9 +175,13 @@ impl Builder {
             name: name.to_owned(),
             kind: ResourceKind::Engine {
                 name: name.to_owned(),
-                desc: Some(TextureDesc::screen(format)),
+                desc: TextureDesc::screen(format),
             },
-            lifetime: Lifetime::External,
+            lifetime: if name == DEPTH {
+                Lifetime::Transient
+            } else {
+                Lifetime::External
+            },
         });
         ResourceId(self.graph.resources.len() as u32 - 1)
     }
@@ -190,7 +194,7 @@ impl Builder {
 
     /// A pass drawing into the swapchain image over the frame's depth.
     fn draw(&mut self, pass: VanillaPass, color: Option<Load>, depth: Option<Load>) -> &mut Pass {
-        let swapchain = self.image(SWAPCHAIN, Format::Bgra8UnormSrgb);
+        let swapchain = self.image(SWAPCHAIN, Format::Swapchain);
         let frame_depth = self.image(DEPTH, Format::Depth32Float);
         let pass = self.pass(pass);
         pass.color = vec![target(swapchain, color)];
@@ -202,7 +206,7 @@ impl Builder {
     /// image can't be sampled, so the pass keeps it in its attachment use
     /// around the copy, and the graph sees it as an attachment kept.
     fn copies_frame(&mut self, pass: VanillaPass) {
-        let swapchain = self.image(SWAPCHAIN, Format::Bgra8UnormSrgb);
+        let swapchain = self.image(SWAPCHAIN, Format::Swapchain);
         self.pass(pass).color = vec![target(swapchain, KEEP)];
     }
 }
@@ -282,27 +286,62 @@ pub fn graph(shape: Shape) -> FrameGraph {
     b.graph
 }
 
-/// The executors of the vanilla shapes drawn so far.
+/// Every shape the vanilla frame can take, with world-only passes only in a
+/// world.
+fn shapes() -> impl Iterator<Item = Shape> {
+    (0..64u32).filter_map(|bits| {
+        let bit = |n: u32| bits & (1 << n) != 0;
+        let shape = Shape {
+            world: bit(0),
+            pack: bit(1),
+            distant: bit(2),
+            outline: bit(3),
+            post: bit(4),
+            blur: bit(5),
+        };
+        let world_only = shape.pack || shape.distant || shape.outline || shape.post;
+        (shape.world || !world_only).then_some(shape)
+    })
+}
+
+/// The executor of every vanilla shape, built before any frame records.
 #[derive(Default)]
 pub struct VanillaGraphs {
     built: HashMap<Shape, Executor>,
 }
 
 impl VanillaGraphs {
-    /// The executor of `shape`, built the first time it's drawn.
-    pub fn get(&mut self, shape: Shape) -> Result<&mut Executor, String> {
-        Ok(match self.built.entry(shape) {
-            Entry::Occupied(built) => built.into_mut(),
-            Entry::Vacant(slot) => slot.insert(Executor::new(graph(shape), &mode)?),
-        })
+    pub fn new() -> Result<Self, String> {
+        let built = shapes()
+            .map(|shape| {
+                Executor::new(graph(shape), &mode)
+                    .map(|executor| (shape, executor))
+                    .map_err(|e| format!("vanilla frame {shape:?}: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { built })
+    }
+
+    /// The executor of `shape`; a main menu frame ignores the world-only
+    /// passes.
+    pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
+        let shape = if shape.world {
+            shape
+        } else {
+            Shape {
+                blur: shape.blur,
+                ..Shape::default()
+            }
+        };
+        self.built.get_mut(&shape)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::graph::{LoadOp, StoreOp, Use, compile};
+    use pomme_shader::graph::{StoreOp, Use, compile};
 
-    use super::super::plan::{From, Plan, Transition, plan};
+    use super::super::plan::{From, Load, Plan, Transition, plan};
     use super::*;
 
     fn planned(shape: Shape) -> (FrameGraph, Plan) {
@@ -324,35 +363,34 @@ mod tests {
     }
 
     /// The passes that begin a render pass, or draw in one they don't begin.
-    fn names(graph: &FrameGraph, plan: &Plan, opens: bool) -> Vec<String> {
+    fn names(plan: &Plan, opens: bool) -> Vec<&str> {
         plan.passes
             .iter()
-            .filter(|p| p.opens == opens && p.mode == EngineMode::Render)
-            .map(|p| graph.passes[p.compiled].name.clone())
+            .filter(|p| p.group.is_some_and(|(_, o)| o == opens))
+            .map(|p| p.name.as_str())
             .collect()
+    }
+
+    fn pass<'a>(plan: &'a Plan, name: &str) -> &'a super::super::plan::PassPlan {
+        plan.passes
+            .iter()
+            .find(|p| p.name == name)
+            .expect("the pass runs")
     }
 
     #[test]
     fn every_shape_builds() {
-        for bits in 0..64u32 {
-            let bit = |n: u32| bits & (1 << n) != 0;
-            let shape = Shape {
-                world: bit(0),
-                pack: bit(1),
-                distant: bit(2),
-                outline: bit(3),
-                post: bit(4),
-                blur: bit(5),
-            };
+        let graphs = VanillaGraphs::new().expect("every vanilla shape builds");
+        assert_eq!(graphs.built.len(), 34);
+        for shape in shapes() {
             let (graph, plan) = planned(shape);
             assert_eq!(plan.passes.len(), graph.passes.len(), "{shape:?}");
-            Executor::new(graph, &mode).expect("the vanilla graph is engine work only");
         }
     }
 
     /// Without distant terrain, outlines, post effects or a blur, the whole
-    /// world frame is one render pass, cleared once and stored, with no
-    /// barrier inside it.
+    /// world frame is one render pass, cleared once, with no barrier inside
+    /// it. The depth isn't stored: nothing reads it after.
     #[test]
     fn a_plain_world_frame_is_one_render_pass() {
         let (graph, plan) = planned(Shape {
@@ -360,18 +398,16 @@ mod tests {
             ..Shape::default()
         });
         assert_eq!(plan.groups.len(), 1);
-        assert_eq!(names(&graph, &plan, true), ["sky"]);
+        assert_eq!(names(&plan, true), ["sky"]);
         let group = &plan.groups[0];
-        assert!(matches!(group.color[0].load, LoadOp::Clear(_)));
-        assert_eq!(
-            group.depth.map(|d| d.load),
-            Some(LoadOp::Clear(ClearValue::Depth(1.0)))
-        );
+        assert!(matches!(group.color[0].load, Load::Clear(_)));
+        assert_eq!(group.depth.map(|d| d.load), Some(Load::Clear(1.0)));
         assert_eq!(group.color[0].store, StoreOp::Store);
+        assert_eq!(group.depth.map(|d| d.store), Some(StoreOp::Discard));
         let sky = plan
             .passes
             .iter()
-            .position(|p| p.opens)
+            .position(|p| p.name == "sky")
             .expect("sky opens it");
         assert!(
             plan.passes[sky + 1..]
@@ -384,8 +420,9 @@ mod tests {
         );
     }
 
-    /// Distant terrain ends the frame's render pass, samples the depth, and
-    /// the composite reopens it keeping both color and depth.
+    /// Distant terrain ends the frame's render pass, which stores the depth
+    /// for it to sample, and the composite reopens it keeping both color and
+    /// depth.
     #[test]
     fn distant_terrain_samples_the_depth_between_two_render_passes() {
         let (graph, plan) = planned(Shape {
@@ -393,33 +430,50 @@ mod tests {
             distant: true,
             ..Shape::default()
         });
-        assert_eq!(names(&graph, &plan, true), ["sky", "distant_composite"]);
+        assert_eq!(names(&plan, true), ["sky", "distant_composite"]);
+        assert_eq!(plan.groups[0].depth.map(|d| d.store), Some(StoreOp::Store));
         let depth = id(&graph, DEPTH);
-        let at = |name: &str| {
-            plan.passes
-                .iter()
-                .find(|p| graph.passes[p.compiled].name == name)
-                .expect("the pass runs")
-        };
-        assert!(at("distant").transitions.contains(&Transition {
-            access: Access::whole(depth),
+        assert!(pass(&plan, "distant").transitions.contains(&Transition {
+            image: depth,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
-        let composite = at("distant_composite");
+        let composite = pass(&plan, "distant_composite");
         assert!(composite.transitions.contains(&Transition {
-            access: Access::whole(depth),
+            image: depth,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
-            access: Access::whole(id(&graph, DISTANT_COLOR)),
+            image: id(&graph, DISTANT_COLOR),
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
-        let group = &plan.groups[composite.group.expect("it draws")];
-        assert_eq!(group.color[0].load, LoadOp::Keep);
-        assert_eq!(group.depth.map(|d| d.load), Some(LoadOp::Keep));
+        assert!(composite.transitions.contains(&Transition {
+            image: id(&graph, DISTANT_DEPTH),
+            from: From::Use(Use::DepthAttachment),
+            to: Use::DepthRead,
+        }));
+        let group = &plan.groups[composite.group.expect("it draws").0];
+        assert_eq!(group.color[0].load, Load::Keep);
+        assert_eq!(group.depth.map(|d| d.load), Some(Load::Keep));
+    }
+
+    /// Glowing outlines draw into their own image between the frame's render
+    /// passes; their composite reopens the frame with its depth cleared.
+    #[test]
+    fn outlines_work_between_render_passes() {
+        let (_, plan) = planned(Shape {
+            world: true,
+            outline: true,
+            ..Shape::default()
+        });
+        assert_eq!(pass(&plan, "outline").mode, EngineMode::Commands);
+        assert!(pass(&plan, "outline").transitions.is_empty());
+        assert_eq!(names(&plan, true), ["sky", "outline_composite"]);
+        let composite = &plan.groups[1];
+        assert_eq!(composite.color[0].load, Load::Keep);
+        assert_eq!(composite.depth.map(|d| d.load), Some(Load::Clear(1.0)));
     }
 
     /// A post effect ends the frame's render pass and copies the frame in
@@ -427,47 +481,50 @@ mod tests {
     /// reopens the frame with its depth cleared.
     #[test]
     fn post_effects_work_between_render_passes() {
-        let (graph, plan) = planned(Shape {
+        let (_, plan) = planned(Shape {
             world: true,
             post: true,
             ..Shape::default()
         });
-        let post = plan
-            .passes
-            .iter()
-            .find(|p| graph.passes[p.compiled].name == "post")
-            .expect("the effect runs");
+        let post = pass(&plan, "post");
         assert_eq!(post.mode, EngineMode::Commands);
         assert!(post.transitions.is_empty(), "{:?}", post.transitions);
-        assert_eq!(names(&graph, &plan, true), ["sky", "post_composite"]);
+        assert_eq!(names(&plan, true), ["sky", "post_composite"]);
         let composite = &plan.groups[1];
-        assert_eq!(composite.color[0].load, LoadOp::Keep);
-        assert!(matches!(
-            composite.depth.map(|d| d.load),
-            Some(LoadOp::Clear(ClearValue::Depth(_)))
-        ));
+        assert_eq!(composite.color[0].load, Load::Keep);
+        assert_eq!(composite.depth.map(|d| d.load), Some(Load::Clear(1.0)));
     }
 
     /// A shader pack draws its passes outside the frame's render pass, which
     /// its `final` then opens.
     #[test]
     fn a_shader_pack_replaces_the_world_passes() {
-        let (graph, plan) = planned(Shape {
+        let (_, plan) = planned(Shape {
             world: true,
             pack: true,
             ..Shape::default()
         });
-        assert_eq!(names(&graph, &plan, true), ["pack_final"]);
-        assert_eq!(names(&graph, &plan, false), ["hand", "gui"]);
+        assert_eq!(names(&plan, true), ["pack_final"]);
+        assert_eq!(names(&plan, false), ["hand", "gui"]);
     }
 
     #[test]
     fn the_menu_blur_splits_the_gui() {
-        let (graph, plan) = planned(Shape {
+        let (_, plan) = planned(Shape {
             blur: true,
             ..Shape::default()
         });
-        assert_eq!(names(&graph, &plan, true), ["panorama", "gui"]);
-        assert_eq!(names(&graph, &plan, false), ["gui_back"]);
+        assert_eq!(names(&plan, true), ["panorama", "gui"]);
+        assert_eq!(names(&plan, false), ["gui_back"]);
+    }
+
+    #[test]
+    fn pass_names_round_trip() {
+        for shape in shapes() {
+            for pass in graph(shape).passes {
+                let parsed = VanillaPass::from_name(&pass.name).expect("a vanilla pass");
+                assert_eq!(parsed.name(), pass.name);
+            }
+        }
     }
 }

@@ -142,7 +142,19 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                 r.post_effects
                     .blur(&r.ctx.device, encoder, image, r.menu_blur_radius);
             }
-            _ => {}
+            VanillaPass::PackFinal
+            | VanillaPass::Sky
+            | VanillaPass::Terrain
+            | VanillaPass::DistantComposite
+            | VanillaPass::Entities
+            | VanillaPass::Translucent
+            | VanillaPass::Clouds
+            | VanillaPass::Hand
+            | VanillaPass::OutlineComposite
+            | VanillaPass::PostComposite
+            | VanillaPass::Panorama
+            | VanillaPass::GuiBack
+            | VanillaPass::Gui => debug_assert!(false, "{pass:?} draws in a render pass"),
         }
     }
 
@@ -496,7 +508,17 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             }
             VanillaPass::OutlineComposite => r.entity_outline.composite(render),
             VanillaPass::PostComposite => r.post_effects.finish(render),
-            _ => {}
+            VanillaPass::Uploads
+            | VanillaPass::Cull
+            | VanillaPass::GuiItems
+            | VanillaPass::Pack
+            | VanillaPass::Distant
+            | VanillaPass::Outline
+            | VanillaPass::Post
+            | VanillaPass::Blur
+            | VanillaPass::Panorama
+            | VanillaPass::GuiBack
+            | VanillaPass::Gui => debug_assert!(false, "{pass:?} isn't a world pass"),
         }
     }
 
