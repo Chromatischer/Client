@@ -1092,7 +1092,8 @@ pub struct EntityRenderer {
     pack_layers: [Vec<DrawRecord>; PackLayer::ALL.len()],
     /// The instances this frame's buffer holds.
     instance_count: usize,
-    /// The last `prepare`'s draws, until they're recorded.
+    /// The camera's draws [`EntityRenderer::prepare`] built, until they're
+    /// recorded.
     prepared: Option<Prepared>,
     pipeline_layout: rhi::backend::PipelineLayout,
     camera_layout: rhi::backend::BindGroupLayout,
@@ -4143,13 +4144,18 @@ impl EntityRenderer {
         cull_dist: f32,
         target: DrawTarget,
     ) {
-        self.prepare(frame, entities, frustum, anchor, eye, cull_dist, target);
-        self.draw_prepared(pass, frame);
+        let pack = self.pack_binding.is_some();
+        if let Some(prepared) = self.build(
+            frame, entities, frustum, anchor, eye, cull_dist, target, pack,
+        ) {
+            self.record(pass, frame, prepared);
+        }
     }
 
-    /// The CPU half of [`Self::draw`]: builds and writes the instances and
-    /// draw records, which [`Self::draw_prepared`] records. After it,
-    /// [`Self::has_outlines`] answers for these entities.
+    /// The CPU half of drawing `entities` for the camera, ahead of the frame:
+    /// after it, [`Self::has_outlines`] answers for them, and
+    /// [`Self::draw_prepared`] records them. `pack` says whether a shader
+    /// pack's programs will be bound when they draw.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -4159,15 +4165,48 @@ impl EntityRenderer {
         anchor: glam::DVec3,
         eye: glam::DVec3,
         cull_dist: f32,
-        target: DrawTarget,
+        pack: bool,
     ) {
-        self.prepared = None;
+        self.prepared = self.build(
+            frame,
+            entities,
+            frustum,
+            anchor,
+            eye,
+            cull_dist,
+            DrawTarget::Camera,
+            pack,
+        );
+    }
+
+    /// Records the draws [`Self::prepare`] built.
+    pub fn draw_prepared(&mut self, pass: &mut rhi::backend::RenderPassEncoder, frame: usize) {
+        if let Some(prepared) = self.prepared.take() {
+            self.record(pass, frame, prepared);
+        }
+    }
+
+    /// Builds and writes the instances and draw records of `entities` for
+    /// `target`, with `pack` saying whether a shader pack's programs will be
+    /// bound; `None` when nothing draws.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        frame: usize,
+        entities: &[EntityRenderInfo],
+        frustum: &[[f32; 4]; 6],
+        anchor: glam::DVec3,
+        eye: glam::DVec3,
+        cull_dist: f32,
+        target: DrawTarget,
+        pack: bool,
+    ) -> Option<Prepared> {
         if target == DrawTarget::Camera {
             self.outline_records = Default::default();
             self.pack_layers = Default::default();
         }
         if entities.is_empty() {
-            return;
+            return None;
         }
 
         // Build the per-frame instance buffer + draw records on the CPU
@@ -4204,7 +4243,7 @@ impl EntityRenderer {
                 });
             }
             if vis.is_empty() {
-                return;
+                return None;
             }
 
             // Opaque pass: base model + opaque overlays (sheep wool, villager
@@ -4297,7 +4336,7 @@ impl EntityRenderer {
             let body = body.emit(&vis, &mut instances, false);
             let wind = wind.emit(&vis, &mut instances, false);
             let eyes = eyes.emit(&vis, &mut instances, true);
-            let swirl = swirl.emit(&vis, &mut instances, self.pack_binding.is_none());
+            let swirl = swirl.emit(&vis, &mut instances, !pack);
             let water_mask = water_mask.emit(&vis, &mut instances, false);
             let outline_only = outline_only.emit(&vis, &mut instances, false);
             // Eyes and the energy swirl don't affect the outline; vanilla's
@@ -4344,34 +4383,33 @@ impl EntityRenderer {
                 self.outline_records = outline;
                 // TODO: under a shader pack, through its translucent entity
                 // program.
-                self.water_mask_records = if self.pack_binding.is_none() {
-                    water_mask
-                } else {
-                    Vec::new()
-                };
+                self.water_mask_records = if !pack { water_mask } else { Vec::new() };
                 &mut self.instance_buffers[frame]
             }
         };
         buffer.write(bytes);
-        self.prepared = Some(Prepared {
+        Some(Prepared {
             buffer: buffer.handle(),
             count,
             target,
             layers: [opaque, armor, culled, translucent, body, wind, eyes, swirl],
-        });
+        })
     }
 
-    /// Records the last [`Self::prepare`]'s draws.
-    pub fn draw_prepared(&mut self, pass: &mut rhi::backend::RenderPassEncoder, frame: usize) {
-        let Some(Prepared {
+    /// Records draws [`Self::build`] built, through the bound pack program
+    /// if any.
+    fn record(
+        &mut self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        prepared: Prepared,
+    ) {
+        let Prepared {
             buffer,
             count,
             target,
             layers: [opaque, armor, culled, translucent, body, wind, eyes, swirl],
-        }) = self.prepared.take()
-        else {
-            return;
-        };
+        } = prepared;
         let camera = if target == DrawTarget::Gui {
             self.gui_camera_sets[frame]
         } else {
@@ -4648,9 +4686,9 @@ impl PackLayer {
     }
 }
 
-/// What [`EntityRenderer::prepare`] leaves for
-/// [`EntityRenderer::draw_prepared`]: the instance buffer it wrote, how many
-/// instances it holds, where they draw, and each layer's draws.
+/// What [`EntityRenderer::build`] leaves to record: the instance buffer it
+/// wrote, how many instances it holds, where they draw, and each layer's
+/// draws.
 struct Prepared {
     buffer: rhi::backend::BufferHandle,
     count: usize,

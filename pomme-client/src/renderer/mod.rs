@@ -1088,16 +1088,21 @@ impl Renderer {
                     pack.begin_geometry(device, encoder, frame, geometry)
                 {
                     entity_renderer.pack_binding = Some(binding);
-                    entity_renderer.draw(
-                        &mut pass,
-                        frame,
-                        entities,
-                        frustum,
-                        anchor,
-                        eye,
-                        cull_distance,
-                        shadow,
-                    );
+                    // The camera's were prepared before the frame.
+                    if shadow == DrawTarget::Camera {
+                        entity_renderer.draw_prepared(&mut pass, frame);
+                    } else {
+                        entity_renderer.draw(
+                            &mut pass,
+                            frame,
+                            entities,
+                            frustum,
+                            anchor,
+                            eye,
+                            cull_distance,
+                            shadow,
+                        );
+                    }
                     entity_renderer.pack_binding = None;
                     pack.end_geometry(encoder, pass, geometry);
                 }
@@ -2935,7 +2940,6 @@ impl Renderer {
             }
         }
         shape.distant = distant_targets.is_some();
-        // A shader pack prepares them again with its programs bound.
         let frustum = self.camera.frustum_planes();
         self.entity_renderer.prepare(
             frame,
@@ -2944,7 +2948,7 @@ impl Renderer {
             self.camera.anchor(),
             eye,
             entity_cull_distance(*render_distance),
-            DrawTarget::Camera,
+            shape.pack,
         );
         // Packs don't draw item entities: the last vanilla frame's outlines
         // stay.
