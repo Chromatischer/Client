@@ -14,8 +14,28 @@ fn fixture(name: &str) -> PathBuf {
         .join(format!("../tests/ingame/fixtures/shaderpacks/{name}"))
 }
 
+/// A pack folder in the temp directory, removed when dropped.
+struct TempPack {
+    root: PathBuf,
+    pack: ShaderPack,
+}
+
+impl std::ops::Deref for TempPack {
+    type Target = ShaderPack;
+
+    fn deref(&self) -> &ShaderPack {
+        &self.pack
+    }
+}
+
+impl Drop for TempPack {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 /// A pack folder in the temp directory with `files` below `shaders/`.
-fn pack(name: &str, files: &[(&str, &str)]) -> ShaderPack {
+fn pack(name: &str, files: &[(&str, &str)]) -> TempPack {
     let root = std::env::temp_dir().join(format!("pomme-iris-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     for (path, text) in files {
@@ -23,7 +43,8 @@ fn pack(name: &str, files: &[(&str, &str)]) -> ShaderPack {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    ShaderPack::open(&root).expect("a pack")
+    let pack = ShaderPack::open(&root).expect("a pack");
+    TempPack { root, pack }
 }
 
 fn lowered(pack: &ShaderPack) -> Lowered {
@@ -262,7 +283,7 @@ fn full_screen_passes_flip_their_buffers() {
     assert_eq!(names(&graph, &[from, to]), ["colortex3.alt", "colortex3"]);
 }
 
-fn pack_with_odd_flip() -> ShaderPack {
+fn pack_with_odd_flip() -> TempPack {
     pack(
         "odd-flip",
         &[
@@ -322,9 +343,10 @@ fn findings_are_coded_and_placed() {
                 "#version 120\nvoid main() { gl_FragData[0] = vec4(oops); }\n",
             ),
             ("composite2.csh", "#version 430\nvoid main() {}\n"),
+            ("composite3.csh", "#version 430\nvoid main() {}\n"),
             (
                 "shaders.properties",
-                "texture.composite.colortex5 = noise.png\n",
+                "texture.composite.colortex5 = noise.png\nprogram.composite3.enabled = false\n",
             ),
         ],
     );
@@ -349,13 +371,12 @@ fn findings_are_coded_and_placed() {
     assert!(rendered.contains("1 | texture.composite.colortex5 = noise.png"));
 }
 
-/// The graph compiler checks a lowered pack like any other graph: copying
-/// a float32 buffer back at the end of the frame needs a filter not every
-/// device has.
+/// A kept 32-bit float buffer left flipped copies back exactly, which
+/// needs no filtering.
 #[test]
-fn graph_errors_reach_the_pack() {
+fn kept_float_buffers_copy_back_exactly() {
     let pack = pack(
-        "graph-error",
+        "float-swap",
         &[
             ("composite.vsh", VERTEX),
             (
@@ -367,10 +388,128 @@ fn graph_errors_reach_the_pack() {
             ),
         ],
     );
-    let findings = lower(&pack, OVERWORLD).expect_err("the copy back can't filter");
+    let graph = lowered(&pack).graph;
+    let PassKind::Copy { from, to } = pass(&graph, "swap colortex3").kind else {
+        panic!("a copy");
+    };
+    assert_eq!(names(&graph, &[from, to]), ["colortex3.alt", "colortex3"]);
+}
+
+/// A sampler a shared include declares but the stage never reads is no read,
+/// so a program drawing into it needs no copy.
+#[test]
+fn declared_but_unused_samplers_are_no_reads() {
+    let fragment = "#version 120\nuniform sampler2D colortex0;\nuniform sampler2D colortex2;\n\
+                    varying vec2 texcoord;\n/* DRAWBUFFERS:0 */\n\
+                    void main() {\n    gl_FragData[0] = texture2D(colortex2, texcoord);\n}\n";
+    let pack = pack(
+        "unused-sampler",
+        &[
+            ("gbuffers_terrain.vsh", VERTEX),
+            ("gbuffers_terrain.fsh", fragment),
+        ],
+    );
+    let lowered = lowered(&pack);
+    let graph = &lowered.graph;
+    let terrain = pass(graph, "terrain (gbuffers_terrain)");
+    assert_eq!(names(graph, &terrain.reads), ["colortex2"]);
+    assert!(lowered.warnings.iter().all(|w| w.code != "W1310"));
+}
+
+/// A dimension's folder replaces the root, and `dimension.properties` can
+/// name other folders.
+#[test]
+fn dimensions_read_their_folders() {
+    let composite = full_screen(&["colortex0"], "0");
+    let pack = pack(
+        "dimensions",
+        &[
+            ("composite.vsh", VERTEX),
+            ("composite.fsh", &composite),
+            ("world-1/composite.vsh", VERTEX),
+            ("world-1/composite.fsh", &composite),
+            ("world-1/composite1.vsh", VERTEX),
+            ("world-1/composite1.fsh", &composite),
+            ("sky/composite.vsh", VERTEX),
+            ("sky/composite.fsh", &composite),
+            (
+                "dimension.properties",
+                "dimension.sky = minecraft:the_end\n",
+            ),
+        ],
+    );
+    let programs = |dimension| {
+        let graph = lower(&pack, dimension)
+            .unwrap_or_else(|d| panic!("{}", render(&d, &pack)))
+            .graph;
+        graph
+            .passes
+            .iter()
+            .filter(|p| p.name.contains("composite"))
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(programs(OVERWORLD), ["composite"]);
+    assert_eq!(
+        programs("minecraft:the_nether"),
+        ["world-1/composite", "world-1/composite1"]
+    );
+    assert_eq!(programs("minecraft:the_end"), ["sky/composite"]);
+}
+
+/// A missing include is one finding at the `#include`, however many slots
+/// fall back to the program, and the program counts as drawn.
+#[test]
+fn a_missing_include_is_one_finding_at_its_line() {
+    let pack = pack(
+        "include",
+        &[
+            (
+                "gbuffers_textured_lit.vsh",
+                &VERTEX.replace("void main", "#include \"/lib/missing.glsl\"\nvoid main"),
+            ),
+            ("gbuffers_textured_lit.fsh", &full_screen(&[], "0")),
+        ],
+    );
+    let findings = lower(&pack, OVERWORLD).expect_err("the include is missing");
     let codes: Vec<&str> = findings.iter().map(|d| d.code).collect();
-    assert_eq!(codes, ["E0212"]);
-    assert!(findings[0].message.contains("swap colortex3"));
+    assert_eq!(codes, ["E1101"], "{}", render(&findings, &pack));
+    let span = findings[0].span.as_ref().unwrap();
+    assert_eq!(
+        (span.file.as_str(), span.line),
+        ("shaders/gbuffers_textured_lit.vsh", 3)
+    );
+}
+
+/// Draw buffers past what a program or the pack can have are E1302, and
+/// dropped before they reach the graph.
+#[test]
+fn draw_buffers_are_bounded() {
+    let pack = pack(
+        "draw-buffers",
+        &[
+            ("composite.vsh", VERTEX),
+            ("composite.fsh", &full_screen(&[], &"0".repeat(5000))),
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", &full_screen(&[], "9")),
+        ],
+    );
+    let findings = lower(&pack, OVERWORLD).expect_err("too many buffers");
+    let mut messages: Vec<String> = findings
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    messages.sort();
+    assert_eq!(
+        messages,
+        [
+            "E1302: `composite` draws into 5000 buffers; a program draws into at most 8",
+            "E1302: `composite` draws into colortex0 twice",
+            "E1302: `shadow` draws into shadowcolor9; buffers are shadowcolor0 to shadowcolor7",
+        ],
+        "{}",
+        render(&findings, &pack)
+    );
 }
 
 /// Lowers every pack in `POMME_IRIS_PACKS` in each dimension and counts the

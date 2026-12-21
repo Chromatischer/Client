@@ -369,7 +369,7 @@ pub fn translate(
         fs.push_str(&format!(
             "layout(location = {index}) out vec4 pomme_FragData{index};\n"
         ));
-        outputs = outputs.max(index + 1);
+        outputs = outputs.max(index.saturating_add(1));
     }
     for (position, (o, location)) in fragment_globals.outputs.iter().enumerate() {
         let location = location.unwrap_or(position as u32);
@@ -377,7 +377,7 @@ pub fn translate(
             "layout(location = {location}) out {} {}{};\n",
             o.ty, o.name, o.array
         ));
-        outputs = outputs.max(location + 1);
+        outputs = outputs.max(location.saturating_add(1));
     }
     fs.push_str(&show(&fragment));
     // Iris tests only `gl_FragData[0]`, not a declared output.

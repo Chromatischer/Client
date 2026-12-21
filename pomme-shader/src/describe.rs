@@ -36,8 +36,17 @@ pub fn describe(graph: &FrameGraph, compiled: &CompiledGraph) -> String {
     out.push_str("\npasses\n");
     let name = |a: &Access| {
         let mut s = graph.resource(a.resource).name.clone();
-        if let Some(mip) = a.mip.filter(|_| a.layer.is_some()) {
-            let _ = write!(s, "[{mip}]");
+        match (a.mip, a.layer) {
+            (Some(mip), Some(0) | None) => {
+                let _ = write!(s, "[{mip}]");
+            }
+            (Some(mip), Some(layer)) => {
+                let _ = write!(s, "[{mip}, layer {layer}]");
+            }
+            (None, Some(layer)) => {
+                let _ = write!(s, "[layer {layer}]");
+            }
+            (None, None) => {}
         }
         s
     };

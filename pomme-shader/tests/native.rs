@@ -295,6 +295,44 @@ source = "pomme:scene"
         native::render(&diagnostics, &source)
     );
     assert!(diagnostics[0].message.contains("copies are of color"));
+
+    // Nor do they copy what not every device can filter, even exactly.
+    let source = memory(&[(
+        "pomme-shader.toml",
+        &format!(
+            "{HEADER}{}",
+            r#"
+[resources.a]
+kind = "texture"
+format = "rgba32float"
+size = "screen"
+
+[resources.b]
+kind = "texture"
+format = "rgba32float"
+size = "screen"
+
+[[pass]]
+name = "copy"
+kind = "copy"
+from = "a"
+to = "b"
+
+[[pass]]
+kind = "present"
+source = "pomme:scene"
+"#
+        ),
+    )]);
+    let diagnostics = native::build(&source).expect_err("it copies rgba32float");
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(
+        codes,
+        ["E0212"],
+        "{}",
+        native::render(&diagnostics, &source)
+    );
+    assert!(diagnostics[0].message.contains("filter"));
 }
 
 /// What `render` prints: the code, the message, the line with carets, and

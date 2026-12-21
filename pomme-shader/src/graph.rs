@@ -371,27 +371,35 @@ impl Compiler<'_> {
                         ),
                     );
                 }
-                Slot::CopyFrom
-                    if matches!(
-                        d.format,
-                        Format::R32Float | Format::Rg32Float | Format::Rgba32Float
-                    ) =>
+                Slot::CopyFrom if matches!(self.copy_kind(&pass.kind), Some((_, _, false))) => {
+                    if d.format.is_depth() {
+                        self.error(
+                            "E0212",
+                            format!(
+                                "pass `{name}` copies depth texture `{rname}` into another format or size; depth is copied only exactly"
+                            ),
+                        );
+                    } else if d.format.unfilterable() {
+                        self.error(
+                            "E0212",
+                            format!(
+                                "pass `{name}` copies `{rname}` ({}) into another format or size, which not every device can filter; only exact copies of it are allowed",
+                                d.format.name()
+                            ),
+                        );
+                    }
+                }
+                // Once per copy: the source's error covers a depth source.
+                Slot::CopyTo
+                    if d.format.is_depth()
+                        && matches!(self.copy_kind(&pass.kind), Some((from, _, false)) if !from.is_depth()) =>
                 {
                     self.error(
                         "E0212",
                         format!(
-                            "pass `{name}` copies `{rname}` ({}), which not every device can filter; copies filter linearly",
-                            d.format.name()
+                            "pass `{name}` copies into depth texture `{rname}` from another format or size; depth is copied only exactly"
                         ),
                     );
-                }
-                Slot::CopyFrom | Slot::CopyTo if d.format.is_depth() => {
-                    if let Some(why) = self.depth_copy_mismatch(&pass.kind) {
-                        self.error(
-                            "E0212",
-                            format!("pass `{name}` copies depth texture `{rname}` {why}"),
-                        );
-                    }
                 }
                 Slot::Color(_) if d.format.is_depth() => {
                     self.error(
@@ -467,19 +475,16 @@ impl Compiler<'_> {
         self.diagnostics.len() == before
     }
 
-    /// Why a copy that touches depth can't be the exact copy depth
-    /// copies are, or `None` if it can.
-    fn depth_copy_mismatch(&self, kind: &PassKind) -> Option<&'static str> {
+    /// A copy pass's source and destination formats, and whether it copies
+    /// one mip into another of the same format and size, texel for texel,
+    /// with no filtering; `None` for any other pass, or a copy naming a
+    /// resource the graph lacks (E0107).
+    fn copy_kind(&self, kind: &PassKind) -> Option<(Format, Format, bool)> {
         let PassKind::Copy { from, to } = kind else {
             return None;
         };
-        let (a, b) = (
-            texture(self.resource(from.resource)),
-            texture(self.resource(to.resource)),
-        );
-        if a.format != b.format {
-            return Some("between formats; depth is copied only into depth of its format");
-        }
+        let get = |a: &Access| self.graph.resources.get(a.resource.0 as usize).map(texture);
+        let (a, b) = (get(from)?, get(to)?);
         let extent = |d: &TextureDesc, mip: Option<u32>| -> Vec<[u32; 2]> {
             let shrink = |v: u32| v.checked_shr(mip.unwrap_or(0)).unwrap_or(0).max(1);
             PROBES
@@ -487,8 +492,8 @@ impl Compiler<'_> {
                 .map(|(screen, output)| d.size.resolve(*screen, *output).map(shrink))
                 .collect()
         };
-        (extent(a, from.mip) != extent(b, to.mip))
-            .then_some("into one of another size; depth copies are exact")
+        let exact = a.format == b.format && extent(a, from.mip) == extent(b, to.mip);
+        Some((a.format, b.format, exact))
     }
 
     /// E0211: a pass reads and writes overlapping subresources. E0217: a

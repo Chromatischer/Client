@@ -427,7 +427,46 @@ fn depth_copies_are_exact() {
     // The depth is stored for the copy.
     assert_eq!(compiled.passes[0].depth.unwrap().store, StoreOp::Store);
     graph.passes[1] = copy(3);
-    assert_eq!(codes(&graph), ["E0212", "E0212"]);
+    assert_eq!(codes(&graph), ["E0212"]);
     graph.passes[1] = copy(4);
     assert_eq!(codes(&graph), ["E0212"]);
+}
+
+/// A 32-bit float texture copies exactly into one of its format and size,
+/// and only so: other copies filter, which not every device can.
+#[test]
+fn unfilterable_copies_are_exact() {
+    let float = |name: &str, side: u32| {
+        texture(
+            name,
+            TextureDesc {
+                size: Size::fixed(side, side),
+                ..TextureDesc::screen(Format::Rgba32Float)
+            },
+        )
+    };
+    let copy = |to: u32| Pass {
+        kind: PassKind::Copy {
+            from: Access::base(ResourceId(0)),
+            to: Access::base(ResourceId(to)),
+        },
+        ..Pass::engine("copy")
+    };
+    let mut graph = FrameGraph {
+        resources: vec![float("a", 64), float("b", 64), float("small", 32)],
+        passes: vec![
+            Pass {
+                color: vec![color(0, CLEAR)],
+                ..Pass::engine("fill")
+            },
+            copy(1),
+        ],
+        ..FrameGraph::default()
+    };
+    compile(&graph).expect("an exact copy");
+    graph.passes[1] = copy(2);
+    assert_eq!(codes(&graph), ["E0212"]);
+    // A copy naming a resource the graph lacks is E0107, not a panic.
+    graph.passes[1] = copy(9);
+    assert_eq!(codes(&graph), ["E0107"]);
 }

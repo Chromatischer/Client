@@ -1401,21 +1401,28 @@ impl Lowering<'_> {
                 let (Some(from), Some(to)) = (from, self.resolve(to, decl, true)) else {
                     return;
                 };
-                // The graph copies depth exactly, for Iris packs, but the
-                // executor copies color alone.
-                if let Some(depth) = [from, to].into_iter().find(|a| {
-                    texture(&self.graph.resources[a.resource.0 as usize])
-                        .format
-                        .is_depth()
-                }) {
-                    let name = self.graph.resources[depth.resource.0 as usize].name.clone();
-                    self.err(
-                        "E0212",
-                        format!(
-                            "pass `{label}` copies depth texture `{name}`; copies are of color"
-                        ),
-                        &decl.span,
-                    );
+                // The graph also allows exact copies of depth and 32-bit
+                // float textures, for Iris packs, but the executor blits.
+                let format =
+                    |a: &Access| texture(&self.graph.resources[a.resource.0 as usize]).format;
+                let refused = if let Some(depth) =
+                    [from, to].into_iter().find(|a| format(a).is_depth())
+                {
+                    let name = &self.graph.resources[depth.resource.0 as usize].name;
+                    Some(format!(
+                        "pass `{label}` copies depth texture `{name}`; copies are of color"
+                    ))
+                } else if format(&from).unfilterable() {
+                    let name = &self.graph.resources[from.resource.0 as usize].name;
+                    Some(format!(
+                        "pass `{label}` copies `{name}` ({}), which not every device can filter; copies filter linearly",
+                        format(&from).name()
+                    ))
+                } else {
+                    None
+                };
+                if let Some(message) = refused {
+                    self.err("E0212", message, &decl.span);
                     return;
                 }
                 self.first_write(to);

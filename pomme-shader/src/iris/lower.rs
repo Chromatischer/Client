@@ -38,6 +38,7 @@ use super::alpha_test::AlphaTest;
 use super::directives::{BufferSettings, TargetSettings, buffer_index, shadow_buffer_index};
 use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
+use super::include::IncludeError;
 use super::prelude::Geometry;
 use super::programs::{Gbuffers, Stage};
 use super::{CompiledProgram, PackError, ProgramText, ShaderPack};
@@ -49,7 +50,11 @@ use crate::ir::*;
 pub const SWAPCHAIN: &str = "swapchain";
 
 /// The `colortex` buffers the renderer has: `colortex0` to `colortex31`.
-const BUFFERS: u8 = 32;
+const BUFFERS: u32 = 32;
+/// The `shadowcolor` buffers Iris has: `shadowcolor0` to `shadowcolor7`.
+const SHADOW_BUFFERS: u32 = 8;
+/// The most buffers one program draws into, as OpenGL guarantees.
+const MAX_DRAW_BUFFERS: usize = 8;
 
 /// An Iris pack's frame, lowered and compiled.
 #[derive(Clone, Debug)]
@@ -122,7 +127,11 @@ enum Draw {
     ShadowBlockEntities,
     /// The `shadow` program over translucent terrain.
     ShadowWater,
-    /// The sky: runs of `gbuffers_skybasic` and `gbuffers_skytextured` draws.
+    /// The sky: runs of `gbuffers_skybasic` and `gbuffers_skytextured`
+    /// draws, interleaved as the sky's layers come. The pass declares both
+    /// programs' targets and reads, so the executor must record it on the
+    /// command encoder, each run in a render pass over its own program's
+    /// buffers, not as one render pass over them all.
     Sky,
     Terrain,
     Entities,
@@ -220,6 +229,7 @@ impl Draw {
                 | Self::ShadowWater
                 | Self::EntitiesTranslucent
                 | Self::EntityEyes
+                | Self::EntitiesSwirl
                 | Self::ParticlesTranslucent
         )
     }
@@ -230,20 +240,24 @@ impl Draw {
 struct Program {
     compiled: CompiledProgram,
     span: Span,
+    /// Its draw buffers, checked: the directive's, else one per
+    /// `gl_FragData` output.
+    buffers: Vec<u8>,
 }
 
 impl Program {
     fn path(&self) -> &str {
         &self.compiled.path
     }
+}
 
-    /// Its draw buffers: the directive's, else one per `gl_FragData` output.
-    fn draw_buffers(&self) -> Vec<u8> {
-        self.compiled
-            .draw_buffers
-            .clone()
-            .unwrap_or_else(|| (0..self.compiled.interface.outputs.max(1) as u8).collect())
-    }
+/// What a program's draw buffers name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Targets {
+    Colortex,
+    Shadowcolor,
+    /// `final`, which draws into the swapchain image whatever it names.
+    Swapchain,
 }
 
 /// Every program the renderer draws with in one dimension.
@@ -398,10 +412,16 @@ impl<'a> Lowering<'a> {
                 let text = if draw.shadow() {
                     self.shadow_source(draw)
                 } else {
-                    self.found(pack.gbuffers(self.dimension, gbuffers), gbuffers.name())
+                    self.found(pack.gbuffers(self.dimension, gbuffers))
                 };
                 let geometry = super::gbuffers_geometry(gbuffers);
-                if let Some(p) = text.and_then(|t| self.compile(t, geometry, draw.alpha_test()))
+                let targets = if draw.shadow() {
+                    Targets::Shadowcolor
+                } else {
+                    Targets::Colortex
+                };
+                if let Some(p) =
+                    text.and_then(|t| self.compile(t, geometry, draw.alpha_test(), targets))
                     && list.iter().all(|q: &Program| q.path() != p.path())
                 {
                     list.push(p);
@@ -413,22 +433,25 @@ impl<'a> Lowering<'a> {
         }
         for stage in Stage::ALL {
             for name in stage.names() {
-                let text = self.found(pack.program(self.dimension, &name), &name);
-                if let Some(p) =
-                    text.and_then(|t| self.compile(t, Geometry::FullScreen, AlphaTest::OFF))
-                {
+                let text = self.found(pack.program(self.dimension, &name));
+                if let Some(p) = text.and_then(|t| {
+                    self.compile(t, Geometry::FullScreen, AlphaTest::OFF, Targets::Colortex)
+                }) {
                     programs.full_screen[stage as usize].push(p);
                 }
             }
         }
-        let last = self
-            .found(pack.program(self.dimension, "final"), "final")
-            .or_else(|| {
-                // Iris's own `final`, which shows colortex0; its findings are
-                // Pomme's, not the pack's.
-                Some(super::copy_program())
-            });
-        programs.last = last.and_then(|t| self.compile(t, Geometry::Final, AlphaTest::OFF));
+        let last = match pack.program(self.dimension, "final") {
+            Ok(Some(text)) => Some(text),
+            // Iris's own `final`, which shows colortex0.
+            Ok(None) => Some(super::copy_program()),
+            Err(e) => {
+                self.pack_error(e);
+                None
+            }
+        };
+        programs.last =
+            last.and_then(|t| self.compile(t, Geometry::Final, AlphaTest::OFF, Targets::Swapchain));
         programs
     }
 
@@ -440,31 +463,19 @@ impl<'a> Lowering<'a> {
             _ => None,
         };
         if let Some(name) = own
-            && let Some(text) = self.found(self.pack.program(self.dimension, name), name)
+            && let Some(text) = self.found(self.pack.program(self.dimension, name))
         {
             return Some(text);
         }
-        self.found(self.pack.program(self.dimension, "shadow"), "shadow")
+        self.found(self.pack.program(self.dimension, "shadow"))
     }
 
     /// The program `result` read, its failure a finding.
-    fn found(
-        &mut self,
-        result: Result<Option<ProgramText>, PackError>,
-        name: &str,
-    ) -> Option<ProgramText> {
-        result
-            .map_err(|e| self.pack_error(e, &self.program_path(name)))
-            .ok()
-            .flatten()
-    }
-
-    /// `name`'s path below `shaders/` in this dimension.
-    fn program_path(&self, name: &str) -> String {
-        match self.pack.program_folder(self.dimension) {
-            Some(folder) => format!("{folder}/{name}"),
-            None => name.to_owned(),
-        }
+    fn found(&mut self, result: Result<Option<ProgramText>, PackError>) -> Option<ProgramText> {
+        result.unwrap_or_else(|e| {
+            self.pack_error(e);
+            None
+        })
     }
 
     fn compile(
@@ -472,28 +483,110 @@ impl<'a> Lowering<'a> {
         text: ProgramText,
         geometry: Geometry,
         alpha: AlphaTest,
+        targets: Targets,
     ) -> Option<Program> {
         let span = file_start(&format!("shaders/{}.fsh", text.path));
-        let path = text.path.clone();
-        self.read.insert(path.clone());
+        self.read.insert(text.path.clone());
         match super::compile(&text, geometry, alpha) {
-            Ok(compiled) => Some(Program { compiled, span }),
+            Ok(compiled) => {
+                let buffers = self.checked_buffers(&compiled, &span, targets);
+                Some(Program {
+                    compiled,
+                    span,
+                    buffers,
+                })
+            }
             Err(e) => {
-                self.pack_error(e, &path);
+                self.pack_error(e);
                 None
             }
         }
     }
 
-    /// A program that doesn't read, translate or compile.
-    fn pack_error(&mut self, error: PackError, path: &str) {
+    /// `compiled`'s draw buffers, E1302 for more than eight, for one named
+    /// twice, and for one past the buffers there are; those are dropped.
+    fn checked_buffers(
+        &mut self,
+        compiled: &CompiledProgram,
+        span: &Span,
+        targets: Targets,
+    ) -> Vec<u8> {
+        let listed: Vec<u32> = match &compiled.draw_buffers {
+            Some(list) => list.iter().map(|&b| u32::from(b)).collect(),
+            None => (0..compiled
+                .interface
+                .outputs
+                .clamp(1, MAX_DRAW_BUFFERS as u32 + 1))
+                .collect(),
+        };
+        let path = compiled.path.clone();
+        let (family, limit) = match targets {
+            Targets::Shadowcolor => ("shadowcolor", SHADOW_BUFFERS),
+            Targets::Colortex | Targets::Swapchain => ("colortex", BUFFERS),
+        };
+        let error = |l: &mut Self, key: String, message: String| {
+            if targets != Targets::Swapchain {
+                let d = Diagnostic::new("E1302", message).at(span.clone());
+                l.once(format!("E1302 {path} {key}"), d);
+            }
+        };
+        if listed.len() > MAX_DRAW_BUFFERS {
+            error(
+                self,
+                "count".to_owned(),
+                format!(
+                    "`{path}` draws into {} buffers; a program draws into at most {MAX_DRAW_BUFFERS}",
+                    listed.len()
+                ),
+            );
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for b in listed.into_iter().take(MAX_DRAW_BUFFERS) {
+            if b >= limit {
+                let last = limit - 1;
+                error(
+                    self,
+                    format!("{b}"),
+                    format!(
+                        "`{path}` draws into {family}{b}; buffers are {family}0 to {family}{last}"
+                    ),
+                );
+            } else if out.contains(&(b as u8)) {
+                error(
+                    self,
+                    format!("twice {b}"),
+                    format!("`{path}` draws into {family}{b} twice"),
+                );
+            } else {
+                out.push(b as u8);
+            }
+        }
+        out
+    }
+
+    /// A program that doesn't read, translate or compile, once per program
+    /// and message: one fallback program can fill several slots.
+    fn pack_error(&mut self, error: PackError) {
+        let path = match &error {
+            PackError::Source(_) => String::new(),
+            PackError::Include { program, .. }
+            | PackError::Translate { program, .. }
+            | PackError::Compile { program, .. } => program.clone(),
+        };
+        self.read.insert(path.clone());
         let stage_file = |vertex: bool| {
             let ext = if vertex { "vsh" } else { "fsh" };
             file_start(&format!("shaders/{path}.{ext}"))
         };
         let (code, message, span) = match &error {
             PackError::Source(e) => ("E1000", e.to_string(), None),
-            PackError::Include { error, .. } => ("E1101", error.to_string(), None),
+            PackError::Include { error, .. } => {
+                let code = match error {
+                    IncludeError::Missing { .. } => "E1101",
+                    _ => "E1102",
+                };
+                (code, error.to_string(), self.include_span(error))
+            }
             PackError::Translate { error, .. } => match error {
                 TranslateError::Parse { stage, message } => (
                     "E1201",
@@ -522,7 +615,26 @@ impl<'a> Lowering<'a> {
         if !rest.is_empty() {
             d = d.note(rest.join("\n"));
         }
-        self.diagnostics.push(d);
+        self.once(format!("{code} {path} {message}"), d);
+    }
+
+    /// Where an include fails: the `#include` line naming the missing file,
+    /// or the file that nests too deep.
+    fn include_span(&self, error: &IncludeError) -> Option<Span> {
+        let (file, missing) = match error {
+            IncludeError::Missing { from, path } => (from.as_str(), Some(path.as_str())),
+            IncludeError::TooDeep(file) => (file.as_str(), None),
+        };
+        let text = self.pack.read(file)?;
+        let name = missing.and_then(|p| p.rsplit('/').next());
+        let line = text
+            .lines()
+            .position(|l| l.contains("include") && name.is_some_and(|n| l.contains(n)))
+            .unwrap_or(0);
+        let mut span = file_start(&format!("shaders/{file}"));
+        span.line = line as u32 + 1;
+        span.end_line = span.line;
+        Some(span)
     }
 
     // --- what the renderer ignores ----------------------------------------
@@ -551,7 +663,9 @@ impl<'a> Lowering<'a> {
             }
             let path = format!("{prefix}{name}");
             let what = match ext {
-                "csh" => format!("the compute program `{path}` isn't run yet"),
+                "csh" if !self.pack.disabled(&path) => {
+                    format!("the compute program `{path}` isn't run yet")
+                }
                 "gsh" | "tcs" | "tes" if self.read.contains(&path) => {
                     format!("`{path}.{ext}`, a geometry or tessellation stage, is ignored")
                 }
@@ -578,12 +692,13 @@ impl<'a> Lowering<'a> {
             })
             .map(str::to_owned)
             .collect();
+        let lines = self.property_lines();
         for key in ignored {
             let what = IGNORED_PROPERTIES
                 .iter()
                 .find(|(prefix, _)| key.starts_with(prefix))
                 .map_or("", |(_, what)| what);
-            let span = self.property_span(&key);
+            let span = lines.get(&key).cloned();
             self.once(
                 key.clone(),
                 Diagnostic::new("W1503", format!("`{key}` is ignored: {what}")).at(span),
@@ -592,38 +707,51 @@ impl<'a> Lowering<'a> {
         static MIPMAPS: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"const\s+bool\s+(\w+)MipmapEnabled\s*=\s*true\s*;").expect("static regex")
         });
-        let mipmapped: BTreeSet<String> = programs
+        let mipmapped: Vec<(String, Span)> = programs
             .all()
-            .flat_map(|(_, p)| MIPMAPS.captures_iter(&p.compiled.text))
-            .map(|c| c[1].to_owned())
+            .flat_map(|(_, p)| {
+                MIPMAPS
+                    .captures_iter(&p.compiled.text)
+                    .map(|c| (c[1].to_owned(), p.span.clone()))
+            })
             .collect();
-        for buffer in mipmapped {
+        for (buffer, span) in mipmapped {
             self.once(
                 format!("mipmaps {buffer}"),
                 Diagnostic::new(
                     "W1503",
                     format!("`{buffer}MipmapEnabled` is ignored: buffers have no mips yet"),
-                ),
+                )
+                .at(span),
             );
         }
     }
 
-    /// The line of `shaders.properties` that sets `key`.
-    fn property_span(&self, key: &str) -> Option<Span> {
-        let text = self.pack.read("shaders.properties")?;
-        let line = text.lines().position(|l| {
-            l.trim_start()
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.trim_start().starts_with(['=', ':']))
-        })?;
-        let length = text.lines().nth(line)?.chars().count() as u32;
-        Some(Span {
-            file: "shaders/shaders.properties".to_owned(),
-            line: line as u32 + 1,
-            column: 1,
-            end_line: line as u32 + 1,
-            end_column: length + 1,
-        })
+    /// The line of `shaders.properties` that first sets each key.
+    fn property_lines(&self) -> BTreeMap<String, Span> {
+        let mut out = BTreeMap::new();
+        let Some(text) = self.pack.read("shaders.properties") else {
+            return out;
+        };
+        for (i, line) in text.lines().enumerate() {
+            let Some(at) = line.find(['=', ':']) else {
+                continue;
+            };
+            let key = line[..at].trim();
+            if key.is_empty() || key.starts_with('#') || out.contains_key(key) {
+                continue;
+            }
+            let line_no = i as u32 + 1;
+            let span = Span {
+                file: "shaders/shaders.properties".to_owned(),
+                line: line_no,
+                column: 1,
+                end_line: line_no,
+                end_column: line.chars().count() as u32 + 1,
+            };
+            out.insert(key.to_owned(), span);
+        }
+        out
     }
 
     // --- resources -------------------------------------------------------
@@ -646,44 +774,19 @@ impl<'a> Lowering<'a> {
         ResourceId(self.graph.resources.len() as u32 - 1)
     }
 
-    /// The buffers the programs use, with the `const` settings of them all;
-    /// E1302 for a draw buffer the renderer has no buffer for.
+    /// The buffers the programs use, with the `const` settings of them all.
     fn resources(&mut self, programs: &Programs) {
         let mut used: BTreeSet<u8> = BTreeSet::new();
         let mut used_shadow: BTreeSet<u8> = BTreeSet::new();
-        let last = programs.last.as_ref().map(Program::path);
         for (draw, p) in programs.all() {
             self.settings.read(&p.compiled.text);
-            let buffers = p.draw_buffers();
             if draw.is_some_and(Draw::shadow) {
-                used_shadow.extend(&buffers);
-                continue;
+                used_shadow.extend(&p.buffers);
+            } else {
+                used.extend(&p.buffers);
             }
-            used.extend(buffers.iter().filter(|&&b| b < BUFFERS));
-            // `final` draws into the swapchain image whatever it names.
-            if draw.is_none() && last == Some(p.path()) {
-                continue;
-            }
-            for &b in &buffers {
-                if b >= BUFFERS {
-                    self.once(
-                        format!("E1302 {} {b}", p.path()),
-                        Diagnostic::new(
-                            "E1302",
-                            format!(
-                                "`{}` draws into colortex{b}; buffers are colortex0 to colortex{}",
-                                p.path(),
-                                BUFFERS - 1
-                            ),
-                        )
-                        .at(p.span.clone()),
-                    );
-                }
-            }
-        }
-        for (_, p) in programs.all() {
             for s in &p.compiled.interface.samplers {
-                used.extend(buffer_index(&s.name).filter(|&i| i < BUFFERS));
+                used.extend(buffer_index(&s.name).filter(|&i| u32::from(i) < BUFFERS));
                 used_shadow.extend(shadow_buffer_index(&s.name));
             }
         }
@@ -980,7 +1083,7 @@ impl<'a> Lowering<'a> {
         let shadow = draw.shadow();
         let mut buffers: Vec<u8> = Vec::new();
         for p in programs {
-            for b in p.draw_buffers() {
+            for &b in &p.buffers {
                 if !buffers.contains(&b) {
                     buffers.push(b);
                 }
@@ -1012,7 +1115,6 @@ impl<'a> Lowering<'a> {
             write: draw.writes_depth(),
             load: None,
         });
-        let refs: Vec<&Program> = programs.iter().collect();
         let paths: Vec<&str> = programs.iter().map(Program::path).collect();
         let name = format!("{} ({})", &draw.name()["iris:".len()..], paths.join(", "));
         let span = programs.first().map(|p| p.span.clone());
@@ -1021,12 +1123,19 @@ impl<'a> Lowering<'a> {
             .map(|c| c.target.resource)
             .chain(depth.as_ref().map(|d| d.target.resource))
             .collect();
+        // Each program's samples of what the pass draws into, the sky's
+        // other program's targets included, read one copy taken before it.
         let mut reads = Vec::new();
-        for id in self.reads(&refs, false) {
-            if written.contains(&id) {
-                reads.push(self.snapshot(id, &paths.join(", "), span.clone()));
-            } else {
-                reads.push(id);
+        for p in programs {
+            for id in self.reads(&[p], false) {
+                let id = if written.contains(&id) {
+                    self.snapshot(id, p, &reads)
+                } else {
+                    id
+                };
+                if !reads.contains(&id) {
+                    reads.push(id);
+                }
             }
         }
         self.push(
@@ -1040,9 +1149,10 @@ impl<'a> Lowering<'a> {
         );
     }
 
-    /// `<resource>.snapshot`, filled by a copy just before the pass of
-    /// `programs`, which samples it while drawing into `resource` (W1310).
-    fn snapshot(&mut self, id: ResourceId, programs: &str, span: Option<Span>) -> ResourceId {
+    /// `<resource>.snapshot`, which `program` samples while its pass draws
+    /// into `resource` (W1310), filled by a copy just before the pass unless
+    /// the pass already `reads` it.
+    fn snapshot(&mut self, id: ResourceId, program: &Program, reads: &[ResourceId]) -> ResourceId {
         let resource = self.graph.resource(id).clone();
         let snapshot = match self.snapshots.get(&id) {
             Some(&s) => s,
@@ -1060,21 +1170,27 @@ impl<'a> Lowering<'a> {
                 s
             }
         };
-        self.copy(
-            &format!("copy {} for {programs}", resource.name),
-            id,
-            snapshot,
-        );
+        let path = program.path();
+        if !reads.contains(&snapshot) {
+            self.graph.passes.push(Pass {
+                kind: PassKind::Copy {
+                    from: Access::base(id),
+                    to: Access::base(snapshot),
+                },
+                ..Pass::engine(&format!("copy {} for {path}", resource.name))
+            });
+            self.spans.push(Some(program.span.clone()));
+        }
         self.once(
-            format!("W1310 {programs} {}", resource.name),
+            format!("W1310 {path} {}", resource.name),
             Diagnostic::new(
                 "W1310",
                 format!(
-                    "`{programs}` samples `{}` while its pass draws into it; it reads a copy taken right before the pass",
+                    "`{path}` samples `{}`, which its pass draws into; it reads a copy taken right before the pass",
                     resource.name
                 ),
             )
-            .at(span),
+            .at(program.span.clone()),
         );
         snapshot
     }
@@ -1089,7 +1205,7 @@ impl<'a> Lowering<'a> {
     /// others, which then flip; `final` draws into the swapchain image.
     fn full_screen_pass(&mut self, p: &Program, last: bool) {
         let reads = self.reads(&[p], true);
-        let buffers = p.draw_buffers();
+        let buffers = p.buffers.clone();
         let color = if last {
             vec![ColorTarget {
                 target: Access::base(self.swapchain),

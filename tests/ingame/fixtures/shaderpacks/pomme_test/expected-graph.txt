@@ -104,8 +104,8 @@ passes
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthTest
  20  entities_swirl (gbuffers_textured_lit)  (engine iris:entities_swirl)
-       color    colortex0[0] load keep · store store
-       color    colortex2[0] load keep · store store
+       color    colortex0[0] load keep · store store · blends
+       color    colortex2[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
