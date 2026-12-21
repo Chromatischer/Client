@@ -23,12 +23,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::graph::vanilla::PackGraphs;
 use super::native::NativePack;
 use super::pack_cache::CacheFile;
-use super::pipelines::shaderpack::{PackPrograms, PackRenderer};
+use super::pipelines::shaderpack::{CANCELLED, PackPrograms, PackRenderer};
 use super::rhi::backend;
 use crate::shaderpack::ShaderPack;
 use crate::shaderpack::block_ids::PackBlockIds;
+use crate::shaderpack::lower::{self, Lowered};
 
 /// How long a build may run before it counts as failed. Nothing waits for
 /// it, so this only reports a pack that never finishes: a translator or
@@ -48,15 +50,28 @@ pub(super) enum Active {
 /// An Iris pack drawing the world.
 pub(super) struct IrisActive {
     pub files: ShaderPack,
+    /// The world frame's executors, with the pack's passes and textures.
+    pub graphs: PackGraphs,
     pub renderer: PackRenderer,
     /// The block ids its terrain programs read.
     pub block_ids: Arc<PackBlockIds>,
 }
 
 impl Active {
+    /// Whether the pack's textures can be made at frame size `size`.
+    pub fn fits(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+        match self {
+            Self::Iris(iris) => iris.graphs.fits(device, size),
+            Self::Native(native) => native.fits(device, size),
+        }
+    }
+
     fn destroy(self, device: &backend::Device) {
         match self {
-            Self::Iris(mut iris) => iris.renderer.destroy(device),
+            Self::Iris(mut iris) => {
+                iris.graphs.destroy(device);
+                iris.renderer.destroy(device);
+            }
             Self::Native(native) => native.destroy(device),
         }
     }
@@ -71,10 +86,11 @@ pub(super) struct Drawing {
 
 /// What a worker built.
 pub(super) enum Built {
-    /// An Iris pack's programs for one dimension, which need the world's
-    /// block ids to draw.
+    /// An Iris pack's frame and programs for one dimension, which need the
+    /// world's block ids to draw.
     Iris {
         files: Box<ShaderPack>,
+        graphs: Box<PackGraphs>,
         programs: Box<PackPrograms>,
     },
     Native(Box<NativePack>),
@@ -83,7 +99,14 @@ pub(super) enum Built {
 impl Built {
     fn destroy(self, device: &backend::Device) {
         match self {
-            Self::Iris { mut programs, .. } => programs.destroy(device),
+            Self::Iris {
+                mut graphs,
+                mut programs,
+                ..
+            } => {
+                graphs.destroy(device);
+                programs.destroy(device);
+            }
             Self::Native(native) => native.destroy(device),
         }
     }
@@ -233,7 +256,6 @@ pub(super) struct IrisInputs {
 
 /// What activating an Iris build needs from the renderer.
 pub(super) struct IrisResources<'a> {
-    pub extent: super::rhi::Extent,
     pub swapchain_targets: backend::PipelineTargets,
     pub atlas: &'a super::chunk::atlas::TextureAtlas,
     pub lightmap: &'a super::pipelines::lightmap::Lightmap,
@@ -258,7 +280,7 @@ impl Packs {
         self.active.as_ref().map(|drawing| &drawing.pack)
     }
 
-    pub fn active_mut(&mut self) -> Option<&mut Active> {
+    fn active_mut(&mut self) -> Option<&mut Active> {
         self.active.as_mut().map(|drawing| &mut drawing.pack)
     }
 
@@ -410,20 +432,17 @@ impl Packs {
                 let device = worker_device;
                 let dimension = worker_dimension;
                 let started = Instant::now();
-                let compiled =
+                let lowered =
                     ShaderPack::open(&path)
                         .map_err(|e| e.to_string())
                         .and_then(|files| {
-                            PackPrograms::compile(
-                                &files,
-                                &dimension,
-                                device.max_texture_size,
-                                cancel,
-                            )
-                            .map(|compiled| (files, compiled))
+                            let lowered = lower_iris(&files, &dimension, &device, cancel)?;
+                            let graphs = PackGraphs::iris(lowered.graph.clone())?;
+                            graphs.check_formats(&device)?;
+                            Ok((files, lowered, graphs))
                         });
-                let (built, mut stats) = match compiled {
-                    Ok((files, compiled)) => {
+                let (built, mut stats) = match lowered {
+                    Ok((files, lowered, graphs)) => {
                         let file = cache_file(
                             cache_dir.as_deref(),
                             &path,
@@ -435,7 +454,8 @@ impl Packs {
                             PackPrograms::build(
                                 &device,
                                 cache,
-                                compiled,
+                                &files,
+                                &lowered,
                                 swapchain_targets,
                                 records_layout,
                                 cancel,
@@ -444,6 +464,7 @@ impl Packs {
                         (
                             programs.map(|programs| Built::Iris {
                                 files: Box::new(files),
+                                graphs: Box::new(graphs),
                                 programs: Box::new(programs),
                             }),
                             stats,
@@ -561,20 +582,25 @@ impl Packs {
             Built::Native(pack) => format!("{} ({})", selected.name, pack.name),
         };
         let active = match (*built, block_ids) {
-            (Built::Iris { files, programs }, Some(block_ids)) => {
-                Active::Iris(Box::new(IrisActive {
-                    renderer: PackRenderer::new(
-                        device,
-                        *programs,
-                        iris.extent,
-                        iris.atlas,
-                        iris.lightmap,
-                        &block_ids,
-                    ),
-                    files: *files,
-                    block_ids,
-                }))
-            }
+            (
+                Built::Iris {
+                    files,
+                    graphs,
+                    programs,
+                },
+                Some(block_ids),
+            ) => Active::Iris(Box::new(IrisActive {
+                renderer: PackRenderer::new(
+                    device,
+                    *programs,
+                    iris.atlas,
+                    iris.lightmap,
+                    &block_ids,
+                ),
+                graphs: *graphs,
+                files: *files,
+                block_ids,
+            })),
             (Built::Native(mut pack), _) => {
                 pack.restart_clock();
                 Active::Native(pack)
@@ -649,6 +675,17 @@ impl Packs {
         {
             let state = std::mem::take(&mut selected.state);
             self.drop_build(device, state);
+        }
+    }
+
+    /// The swapchain was made again, its depth with it, and `resized`: the
+    /// pack drawing drops what names the old views, and its textures of the
+    /// old size. One still building has made neither. The GPU is idle.
+    pub fn swapchain_recreated(&mut self, device: &backend::Device, resized: bool) {
+        match self.active_mut() {
+            Some(Active::Iris(iris)) => iris.graphs.swapchain_recreated(device, resized),
+            Some(Active::Native(native)) => native.graphs().swapchain_recreated(device, resized),
+            None => {}
         }
     }
 
@@ -729,6 +766,30 @@ impl Packs {
         self.deactivate(device);
         self.retired.is_empty()
     }
+}
+
+/// `pack`'s frame in `dimension` for `device`, its warnings logged at debug
+/// level; every finding, rendered with the pack's lines, if it fails.
+fn lower_iris(
+    pack: &ShaderPack,
+    dimension: &str,
+    device: &backend::Device,
+    cancel: &AtomicBool,
+) -> Result<Lowered, String> {
+    let lowered = lower::lower_for(pack, dimension, device.max_texture_size, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_owned());
+    }
+    let lowered = lowered.map_err(|findings| lower::render(&findings, pack))?;
+    if !lowered.warnings.is_empty() {
+        tracing::debug!(
+            "Shader pack {} in {dimension}: {} warnings\n{}",
+            pack.name,
+            lowered.warnings.len(),
+            lower::render(&lowered.warnings, pack)
+        );
+    }
+    Ok(lowered)
 }
 
 /// The pack's cache file in `dir`, if there is a dir and the pack can be

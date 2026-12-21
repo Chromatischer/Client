@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use pomme_shader::describe::describe;
 use pomme_shader::graph::{LoadOp, StoreOp, Use};
 use pomme_shader::ir::*;
 use pomme_shader::iris::ShaderPack;
-use pomme_shader::iris::lower::{Lowered, lower, render};
+use pomme_shader::iris::lower::{Draw, FINAL, Lowered, lower, lower_for, render};
+use pomme_shader::iris::programs::Gbuffers;
 
 const OVERWORLD: &str = "minecraft:overworld";
 
@@ -162,13 +165,9 @@ fn the_fixture_pack_follows_the_renderer() {
     let last = pass(graph, "final");
     assert_eq!(names(graph, &last.reads), ["colortex0.alt"]);
     assert_eq!(targets(graph, last), ["swapchain"]);
-    // colortex0 clears to the fog, which the engine draws.
+    // colortex0 clears to the fog, whose color the engine knows.
     let clear = pass(graph, "clear colortex0");
-    assert_eq!(
-        clear.kind_name(),
-        Some("iris:clear_fog"),
-        "the fog clear is the engine's"
-    );
+    assert_eq!(clear.kind_name(), Some("iris:clear"));
     let compiled = &lowered.compiled;
     let at = |name| {
         compiled
@@ -177,7 +176,10 @@ fn the_fixture_pack_follows_the_renderer() {
             .find(|p| graph.passes[p.pass].name == name)
             .unwrap()
     };
-    assert_eq!(at("clear colortex0").color[0].load, LoadOp::Discard);
+    assert_eq!(
+        at("clear colortex0").color[0].load,
+        LoadOp::Clear(ClearValue::EngineFog)
+    );
     assert_eq!(at("final").color[0].store, StoreOp::Store);
     // `depthtex1` is copied from what the opaque geometry drew.
     let copy = at("copy depthtex1");
@@ -185,7 +187,7 @@ fn the_fixture_pack_follows_the_renderer() {
         copy.barriers.iter().any(
             |b| graph.resource(b.subresource.resource).name == "depthtex0"
                 && b.from == Use::DepthAttachment
-                && b.to == Use::CopySrc
+                && b.to == Use::DepthCopySrc
         )
     );
 }
@@ -214,6 +216,166 @@ fn prepare_runs_before_the_sky_and_a_missing_final_shows_colortex0() {
     let graph = lowered(&pack).graph;
     let last = pass(&graph, "final (built in)");
     assert_eq!(targets(&graph, last), ["swapchain"]);
+}
+
+/// What the engine draws each pass with, in the graph's order: the programs,
+/// compiled once however many passes use them, the textures their outputs
+/// and samplers name, and nothing for what the engine binds itself.
+#[test]
+fn passes_say_what_the_engine_draws_with() {
+    let pack = ShaderPack::open(&fixture("pomme_test")).expect("the fixture");
+    let lowered = lowered(&pack);
+    let graph = &lowered.graph;
+    let engine: Vec<&str> = graph
+        .passes
+        .iter()
+        .filter_map(KindName::kind_name)
+        .filter(|n| *n != "iris:clear")
+        .collect();
+    let listed: Vec<&str> = lowered.passes.iter().map(|p| p.engine.as_str()).collect();
+    assert_eq!(listed, engine);
+    let unique: std::collections::BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(unique.len(), listed.len(), "{listed:?}");
+    let find = |name: &str| lowered.passes.iter().find(|p| p.engine == name).unwrap();
+
+    let sky = find("iris:sky");
+    assert_eq!(sky.draw, Some(Draw::Sky));
+    let fills: Vec<&[Gbuffers]> = sky.programs.iter().map(|p| p.fills.as_slice()).collect();
+    assert_eq!(fills, [[Gbuffers::SkyBasic], [Gbuffers::SkyTextured]]);
+    let (entities, swirl) = (find("iris:entities"), find("iris:entities_swirl"));
+    assert!(Arc::ptr_eq(
+        &entities.programs[0].compiled,
+        &swirl.programs[0].compiled
+    ));
+
+    for (pass, listed) in graph
+        .passes
+        .iter()
+        .filter(|p| p.kind_name().is_some_and(|n| n != "iris:clear"))
+        .zip(&lowered.passes)
+    {
+        for p in &listed.programs {
+            assert_eq!(p.samplers.len(), p.compiled.interface.samplers.len());
+            for s in p.samplers.iter().flatten() {
+                assert!(pass.reads.iter().any(|r| r.resource == s.resource));
+            }
+            for id in &p.color {
+                assert!(pass.color.iter().any(|c| c.target.resource == *id));
+            }
+            assert_eq!(p.depth, pass.depth.as_ref().map(|d| d.target.resource));
+        }
+    }
+    let last = lowered.passes.last().unwrap();
+    assert_eq!((last.engine.as_str(), last.draw), (FINAL, None));
+}
+
+/// A pack with one program for both of the sky's draws has it once.
+#[test]
+fn one_program_can_fill_both_skies() {
+    let pack = pack(
+        "one-sky",
+        &[
+            ("gbuffers_basic.vsh", VERTEX),
+            ("gbuffers_basic.fsh", &full_screen(&[], "0")),
+        ],
+    );
+    let lowered = lowered(&pack);
+    let sky = lowered.passes.iter().find(|p| p.engine == "iris:sky");
+    let programs = &sky.unwrap().programs;
+    assert_eq!(programs.len(), 1);
+    assert_eq!(
+        programs[0].fills,
+        [Gbuffers::SkyBasic, Gbuffers::SkyTextured]
+    );
+}
+
+/// Entities and block entities cast through their own shadow programs, or
+/// `shadow`, unless the pack turns their shadows off; shadow maps are no
+/// wider than the device's textures, and sampled as the pack says.
+#[test]
+fn shadow_casters_and_maps_follow_the_pack() {
+    const FRAGMENT: &str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+    let final_fragment = format!(
+        "/*\nconst int shadowMapResolution = 4096;\nconst bool shadowtex1Nearest = true;\n*/\n{}",
+        full_screen(&["shadowtex0", "shadowtex1", "depthtex0", "colortex0"], "0")
+    );
+    let files = |properties| {
+        [
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", FRAGMENT),
+            ("shadow_block.vsh", VERTEX),
+            ("shadow_block.fsh", FRAGMENT),
+            ("final.vsh", VERTEX),
+            ("final.fsh", final_fragment.as_str()),
+            ("shaders.properties", properties),
+        ]
+    };
+    let cast = |lowered: &Lowered| -> Vec<(String, String)> {
+        lowered
+            .passes
+            .iter()
+            .filter(|p| p.draw.is_some_and(Draw::shadow))
+            .map(|p| (p.engine.clone(), p.programs[0].compiled.path.clone()))
+            .collect()
+    };
+    let expect = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    };
+    let all = pack("casters", &files(""));
+    let limited = lower_for(&all, OVERWORLD, 2048, &AtomicBool::new(false))
+        .unwrap_or_else(|d| panic!("{}", render(&d, &all)));
+    assert_eq!(
+        cast(&limited),
+        expect(&[
+            ("iris:shadow_terrain", "shadow"),
+            ("iris:shadow_entities", "shadow"),
+            ("iris:shadow_block_entities", "shadow_block"),
+            ("iris:shadow_water", "shadow"),
+        ])
+    );
+    let shadowtex0 = limited
+        .graph
+        .resources
+        .iter()
+        .find(|r| r.name == "shadowtex0");
+    let ResourceKind::Texture(desc) = &shadowtex0.unwrap().kind else {
+        panic!("a texture");
+    };
+    assert_eq!(desc.size, Size::fixed(2048, 2048));
+    let last = &limited.passes.last().unwrap().programs[0];
+    let read: Vec<(String, bool)> = last
+        .samplers
+        .iter()
+        .flatten()
+        .map(|s| {
+            let name = limited.graph.resource(s.resource).name.clone();
+            (name, s.nearest)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("colortex0".to_owned(), false),
+            ("depthtex0".to_owned(), true),
+            ("shadowtex0".to_owned(), false),
+            ("shadowtex1".to_owned(), true),
+        ]
+    );
+
+    let none = pack(
+        "no-casters",
+        &files("shadowEntities = false\nshadowBlockEntities = false\n"),
+    );
+    assert_eq!(
+        cast(&lowered(&none)),
+        expect(&[
+            ("iris:shadow_terrain", "shadow"),
+            ("iris:shadow_water", "shadow"),
+        ])
+    );
+    assert!(lower_for(&all, OVERWORLD, 2048, &AtomicBool::new(true)).is_err());
 }
 
 /// Each full-screen pass writes the copies it doesn't read; a buffer that

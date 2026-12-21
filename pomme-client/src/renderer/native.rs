@@ -9,7 +9,7 @@ use std::time::Instant;
 use pomme_shader::source::FolderSource;
 
 use super::graph::ShaderFrame;
-use super::graph::vanilla::NativeGraphs;
+use super::graph::vanilla::PackGraphs;
 use super::rhi::backend;
 
 /// Whether `path` holds a native pack rather than an Iris one.
@@ -19,9 +19,7 @@ pub fn is_native(path: &Path) -> bool {
 
 pub struct NativePack {
     pub name: String,
-    /// The pack's own graph, before it joins the frame.
-    graph: pomme_shader::ir::FrameGraph,
-    graphs: NativeGraphs,
+    graphs: PackGraphs,
     activated: Instant,
     last_frame: Instant,
     frames: u32,
@@ -34,11 +32,10 @@ impl NativePack {
         let source = FolderSource::open(path).map_err(|d| d.to_string())?;
         let pack = pomme_shader::native::build(&source)
             .map_err(|d| pomme_shader::native::render(&d, &source))?;
-        let graphs = NativeGraphs::new(&pack.graph)?;
+        let graphs = PackGraphs::native(pack.graph)?;
         let now = Instant::now();
         Ok(Self {
             name: format!("{} {}", pack.name, pack.version),
-            graph: pack.graph,
             graphs,
             activated: now,
             last_frame: now,
@@ -56,6 +53,7 @@ impl NativePack {
         swapchain: backend::Format,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        self.graphs.check_formats(device)?;
         let engine = |name: &str| super::frame::engine_format(name, swapchain);
         self.graphs.make_pipelines(device, cache, &engine, cancel)
     }
@@ -69,7 +67,7 @@ impl NativePack {
     }
 
     /// The world frame's executors, with the pack's passes.
-    pub fn graphs(&mut self) -> &mut NativeGraphs {
+    pub fn graphs(&mut self) -> &mut PackGraphs {
         &mut self.graphs
     }
 
@@ -99,13 +97,7 @@ impl NativePack {
 
     /// Whether the pack's textures can be made at frame size `size`.
     pub fn fits(&self, device: &backend::Device, size: [u32; 2]) -> bool {
-        super::graph::gpu::fits(device, &self.graph, size, size)
-    }
-
-    /// The swapchain was made again, its depth with it, and `resized`: drop
-    /// what names the old views. The GPU is idle.
-    pub fn swapchain_recreated(&mut self, device: &backend::Device, resized: bool) {
-        self.graphs.forget_views(device, resized);
+        self.graphs.fits(device, size)
     }
 
     /// Frees the pack's GPU objects, which the GPU must be done with.

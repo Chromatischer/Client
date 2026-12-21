@@ -15,8 +15,9 @@ use super::{
     Acquired, AddressMode, BindGroupLayoutEntry, BindingType, BlendFactor, BlendState, Blit,
     BufferCopy, BufferUsages, BufferUse, CompareFunction, CullMode, Extent, FilterMode, FrontFace,
     LoadOp, MAX_COLOR_TARGETS, MemoryLocation, Presented, PushConstants, Rect, RenderPipelineDesc,
-    SamplerDesc, ShaderStages, StoreOp, TexelCopy, TextureDesc, TextureFormat, TextureRange,
-    TextureUsages, TextureUse, TextureViewDimension, Topology, VertexFormat, VertexStepMode,
+    SamplerDesc, ShaderStages, StoreOp, TexelCopy, TextureCopy, TextureDesc, TextureFormat,
+    TextureRange, TextureUsages, TextureUse, TextureViewDimension, Topology, VertexFormat,
+    VertexStepMode,
 };
 use crate::renderer::MAX_FRAMES_IN_FLIGHT;
 
@@ -313,12 +314,9 @@ impl Device {
     }
 
     /// Whether optimally tiled `format` textures support every use in
-    /// `usage`, copies as blits, and linear filtering if `filter`.
-    pub fn supports(&self, format: TextureFormat, usage: TextureUsages, filter: bool) -> bool {
-        let features = self
-            .physical_device
-            .get_format_properties(texture_format(format))
-            .optimal_tiling_features;
+    /// `usage`, copies as exact ones; [`Self::blits`] says of scaled ones.
+    pub fn supports(&self, format: TextureFormat, usage: TextureUsages) -> bool {
+        let features = self.features(format);
         let attachment = match format {
             TextureFormat::Depth32Float => vk::FormatFeatureFlags::DepthStencilAttachment,
             _ => vk::FormatFeatureFlags::ColorAttachment,
@@ -333,13 +331,27 @@ impl Device {
                 TextureUsages::STORAGE_BINDING,
                 vk::FormatFeatureFlags::StorageImage,
             ),
-            (TextureUsages::COPY_SRC, vk::FormatFeatureFlags::BlitSrc),
-            (TextureUsages::COPY_DST, vk::FormatFeatureFlags::BlitDst),
+            (TextureUsages::COPY_SRC, vk::FormatFeatureFlags::TransferSrc),
+            (TextureUsages::COPY_DST, vk::FormatFeatureFlags::TransferDst),
         ];
         needed
             .into_iter()
             .all(|(use_, feature)| !usage.contains(use_) || features.contains(feature))
-            && (!filter || features.contains(vk::FormatFeatureFlags::SampledImageFilterLinear))
+    }
+
+    /// Whether [`CommandEncoder::blit`] can read `format` textures if
+    /// `from`, which it filters linearly, and write them if `to`.
+    pub fn blits(&self, format: TextureFormat, from: bool, to: bool) -> bool {
+        use vk::FormatFeatureFlags as F;
+        let features = self.features(format);
+        (!from || features.contains(F::BlitSrc | F::SampledImageFilterLinear))
+            && (!to || features.contains(F::BlitDst))
+    }
+
+    fn features(&self, format: TextureFormat) -> vk::FormatFeatureFlags {
+        self.physical_device
+            .get_format_properties(texture_format(format))
+            .optimal_tiling_features
     }
 
     /// Whether optimally tiled `format` color attachments can blend.
@@ -1652,28 +1664,43 @@ impl CommandEncoder {
         );
     }
 
-    /// Copies `extent` of a depth texture `src` ([`TextureUse::DepthCopySrc`])
-    /// into `dst` ([`TextureUse::DepthCopyDst`]).
-    pub fn copy_depth(&self, src: TextureHandle, dst: TextureHandle, extent: Extent) {
-        let layers = vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::Depth,
-            mip_level: 0,
+    /// Copies one mip of `src` into one of `dst` of the same format and size,
+    /// texel for texel. `src` must be in [`TextureUse::CopySrc`] and `dst`
+    /// in [`TextureUse::CopyDst`], or in their depth forms if `copy.depth`.
+    pub fn copy_texture(&self, src: TextureHandle, dst: TextureHandle, copy: &TextureCopy) {
+        let (from, to, aspect_mask) = if copy.depth {
+            (
+                TextureUse::DepthCopySrc,
+                TextureUse::DepthCopyDst,
+                vk::ImageAspectFlags::Depth,
+            )
+        } else {
+            (
+                TextureUse::CopySrc,
+                TextureUse::CopyDst,
+                vk::ImageAspectFlags::Color,
+            )
+        };
+        let level = |mip_level| vk::ImageSubresourceLayers {
+            aspect_mask,
+            mip_level,
             base_array_layer: 0,
             layer_count: 1,
         };
+        let [width, height] = copy.size;
         self.cmd.copy_image(
             src.image,
-            TextureUse::DepthCopySrc.layout(),
+            from.layout(),
             dst.image,
-            TextureUse::DepthCopyDst.layout(),
+            to.layout(),
             &[vk::ImageCopy {
-                src_subresource: layers,
+                src_subresource: level(copy.src_level),
                 src_offset: vk::Offset3D::default(),
-                dst_subresource: layers,
+                dst_subresource: level(copy.dst_level),
                 dst_offset: vk::Offset3D::default(),
                 extent: vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
+                    width,
+                    height,
                     depth: 1,
                 },
             }],

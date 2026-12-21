@@ -1,0 +1,387 @@
+//! The textures a pack's graph owns, sized from the frame. Every shape of
+//! frame the pack draws joins the same graph, so they share one set, found
+//! by place among the graph's own textures: a buffer that keeps its
+//! contents has them whatever passes the last frame had.
+//!
+//! A texture outlives the frame even where its contents don't, so each mip's
+//! first barrier in a frame leaves the use the last frame left it in: that
+//! orders this frame's writes after the last frame's reads. Only a texture
+//! just made starts from `Undefined`.
+
+use pomme_shader::graph::{Use, exact_copy};
+use pomme_shader::ir::{
+    Format, FrameGraph, Lifetime, Mips, PassKind, ResourceId, ResourceKind, TextureDesc,
+};
+
+use super::plan::Plan;
+use crate::renderer::rhi::{self, backend};
+
+/// One texture.
+struct Owned {
+    texture: backend::Texture,
+    format: backend::Format,
+    size: [u32; 2],
+    /// It keeps its contents between frames.
+    kept: bool,
+    /// The use the last frame left each mip in.
+    uses: Vec<Use>,
+}
+
+/// A view of a graph-owned texture.
+#[derive(Clone, Copy)]
+pub struct View {
+    /// Every mip, or the one asked for.
+    pub texture: backend::TextureHandle,
+    pub format: backend::Format,
+    /// The size of its first mip.
+    pub size: [u32; 2],
+    pub mips: u32,
+}
+
+#[derive(Default)]
+pub struct Textures {
+    owned: Vec<Owned>,
+    /// The render and output sizes they were made for.
+    made_for: Option<([u32; 2], [u32; 2])>,
+    /// How many times they were made. A view made again can have a destroyed
+    /// one's handle, so what names a view is good for one generation only.
+    generation: u64,
+}
+
+impl Textures {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The whole of texture `index`.
+    pub fn view(&self, index: usize) -> Option<View> {
+        let o = self.owned.get(index)?;
+        Some(View {
+            texture: o.texture.handle(),
+            format: o.format,
+            size: o.size,
+            mips: o.uses.len() as u32,
+        })
+    }
+
+    /// Mip `mip` of texture `index`.
+    pub fn mip(&self, index: usize, mip: u32) -> Option<View> {
+        let o = self.owned.get(index)?;
+        ((mip as usize) < o.uses.len()).then(|| View {
+            texture: o.texture.mip_handle(mip),
+            format: o.format,
+            size: mip_size(o.size, mip),
+            mips: 1,
+        })
+    }
+
+    /// The use mip `mip` of texture `index` is in when the frame starts.
+    pub fn entry(&self, index: usize, mip: u32) -> Use {
+        self.owned
+            .get(index)
+            .and_then(|o| o.uses.get(mip as usize))
+            .copied()
+            .unwrap_or(Use::Undefined)
+    }
+
+    /// Makes the textures `graph` owns for render size `screen` and output
+    /// size `output`, unless they are.
+    pub fn prepare(
+        &mut self,
+        device: &backend::Device,
+        graph: &FrameGraph,
+        screen: [u32; 2],
+        output: [u32; 2],
+    ) -> Result<(), String> {
+        if self.made_for == Some((screen, output)) {
+            return Ok(());
+        }
+        if !self.owned.is_empty() {
+            // Earlier frames may still use the old ones.
+            device.wait_idle();
+        }
+        self.clear(device);
+        for (index, resource) in graph.resources.iter().enumerate() {
+            let ResourceKind::Texture(desc) = &resource.kind else {
+                continue;
+            };
+            let (size, mips) = sized(device, &resource.name, desc, screen, output)?;
+            supported(device, graph, index)?;
+            let kept = resource.lifetime == Lifetime::External && !desc.format.is_depth();
+            let mut usage = usages(graph, ResourceId(index as u32));
+            if kept {
+                usage = usage | rhi::TextureUsages::COPY_DST;
+            }
+            let format = texture_format(desc.format);
+            let texture = backend::Texture::try_new(
+                device,
+                &rhi::TextureDesc {
+                    mip_levels: mips,
+                    ..rhi::TextureDesc::new(&resource.name, size[0], size[1], format, usage)
+                },
+            )?;
+            self.owned.push(Owned {
+                texture,
+                format: backend::texture_format(format),
+                size,
+                kept,
+                uses: vec![Use::Undefined; mips as usize],
+            });
+        }
+        self.made_for = Some((screen, output));
+        Ok(())
+    }
+
+    /// Clears the textures just made whose contents the first frame may read
+    /// as the last one's, as Iris clears every buffer it makes.
+    pub fn clear_kept(&mut self, encoder: &backend::CommandEncoder) {
+        for o in self.owned.iter_mut().filter(|o| o.kept) {
+            if o.uses.iter().any(|u| *u != Use::Undefined) {
+                continue;
+            }
+            let range = rhi::TextureRange {
+                mips: o.uses.len() as u32,
+                ..rhi::TextureRange::BASE
+            };
+            let texture = o.texture.handle();
+            encoder.transition_textures(&[backend::TextureTransition {
+                range,
+                ..backend::TextureTransition::color(
+                    texture,
+                    rhi::TextureUse::Undefined,
+                    rhi::TextureUse::CopyDst,
+                )
+            }]);
+            encoder.clear_texture(texture, range, [0.0; 4]);
+            o.uses.fill(Use::CopyDst);
+        }
+    }
+
+    /// The frame `plan` was made for recorded: the next one starts where it
+    /// left the textures. `index` gives a resource's place among them.
+    pub fn recorded(&mut self, plan: &Plan, index: &dyn Fn(ResourceId) -> Option<usize>) {
+        for &(id, mip, usage) in &plan.owned_final {
+            let owned = index(id).and_then(|i| self.owned.get_mut(i));
+            if let Some(slot) = owned.and_then(|o| o.uses.get_mut(mip as usize)) {
+                *slot = usage;
+            }
+        }
+    }
+
+    /// Frees the textures, which the GPU must be done with, to be made again
+    /// by the next frame.
+    pub fn clear(&mut self, device: &backend::Device) {
+        for owned in self.owned.drain(..) {
+            owned.texture.destroy(device);
+        }
+        self.made_for = None;
+        self.generation += 1;
+    }
+}
+
+pub fn texture_format(format: Format) -> rhi::TextureFormat {
+    use rhi::TextureFormat as T;
+    match format {
+        Format::R8Unorm => T::R8Unorm,
+        Format::Rg8Unorm => T::Rg8Unorm,
+        Format::Rgba8Unorm => T::Rgba8Unorm,
+        Format::Rgba16Unorm => T::Rgba16Unorm,
+        Format::Rgb10a2Unorm => T::Rgb10a2Unorm,
+        Format::R16Float => T::R16Float,
+        Format::Rg16Float => T::Rg16Float,
+        Format::Rgba16Float => T::Rgba16Float,
+        Format::R32Float => T::R32Float,
+        Format::Rg32Float => T::Rg32Float,
+        Format::Rgba32Float => T::Rgba32Float,
+        Format::Rg11b10Float => T::Rg11b10Float,
+        Format::Depth32Float => T::Depth32Float,
+        // The compiler refuses graph-owned textures in the swapchain's
+        // format; engine images never come here.
+        Format::Swapchain => T::Rgba8Unorm,
+    }
+}
+
+/// What `graph`'s passes use texture `id` for.
+fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
+    let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
+    for pass in &graph.passes {
+        let attached = pass
+            .color
+            .iter()
+            .map(|c| c.target)
+            .chain(pass.depth.as_ref().map(|d| d.target));
+        if attached.into_iter().any(|a| a.resource == id) {
+            usage = usage | rhi::TextureUsages::RENDER_ATTACHMENT;
+        }
+        if pass.writes.iter().any(|a| a.resource == id) {
+            usage = usage | rhi::TextureUsages::STORAGE_BINDING;
+        }
+        if let PassKind::Copy { from, to } = pass.kind {
+            if from.resource == id {
+                usage = usage | rhi::TextureUsages::COPY_SRC;
+            }
+            if to.resource == id {
+                usage = usage | rhi::TextureUsages::COPY_DST;
+            }
+        }
+    }
+    usage
+}
+
+/// Whether `graph` blits out of texture `id`, and into it: its copies that
+/// aren't exact.
+fn blits(graph: &FrameGraph, id: ResourceId) -> (bool, bool) {
+    graph
+        .passes
+        .iter()
+        .filter_map(|p| match p.kind {
+            PassKind::Copy { from, to } if exact_copy(graph, from, to) != Some(true) => {
+                Some((from.resource == id, to.resource == id))
+            }
+            _ => None,
+        })
+        .fold((false, false), |(from, to), (f, t)| (from || f, to || t))
+}
+
+/// The mips a `size` texture has with `mips`: a full chain down to 1 × 1.
+fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
+    let chain = 32 - size[0].max(size[1]).max(1).leading_zeros();
+    match mips {
+        Mips::Count(n) => n.max(1),
+        Mips::Full => chain,
+    }
+}
+
+/// The size of mip `mip` of a `size` texture.
+pub fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
+    size.map(|v| (v >> mip.min(31)).max(1))
+}
+
+/// The size and mips texture `name` has at render size `screen` and output
+/// size `output`, or why the device can't make it.
+fn sized(
+    device: &backend::Device,
+    name: &str,
+    desc: &TextureDesc,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> Result<([u32; 2], u32), String> {
+    let size = desc.size.resolve(screen, output);
+    let mips = mip_count(desc.mips, size);
+    let chain = mip_count(Mips::Full, size);
+    if mips > chain {
+        return Err(format!(
+            "texture `{name}` has {mips} mips, but at {}×{} it can have {chain}",
+            size[0], size[1]
+        ));
+    }
+    let most = device.max_texture_size_for(texture_format(desc.format));
+    if size.into_iter().any(|v| v > most) {
+        return Err(format!(
+            "texture `{name}` is {}×{} at this frame size; this GPU makes at most {most}×{most}",
+            size[0], size[1]
+        ));
+    }
+    Ok((size, mips))
+}
+
+/// Whether the device can use graph-owned texture `index` as `graph`
+/// does; an error names it otherwise.
+fn supported(device: &backend::Device, graph: &FrameGraph, index: usize) -> Result<(), String> {
+    let resource = &graph.resources[index];
+    let ResourceKind::Texture(desc) = &resource.kind else {
+        return Ok(());
+    };
+    let id = ResourceId(index as u32);
+    let format = texture_format(desc.format);
+    let (from, to) = blits(graph, id);
+    if device.supports(format, usages(graph, id)) && device.blits(format, from, to) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this GPU can't use `{}` ({}) as the pack does",
+            resource.name,
+            desc.format.name()
+        ))
+    }
+}
+
+/// Whether the device can use every texture `graph` owns as it does, so
+/// render passes and pipelines for them can be made.
+pub fn check_formats(device: &backend::Device, graph: &FrameGraph) -> Result<(), String> {
+    (0..graph.resources.len()).try_for_each(|index| supported(device, graph, index))
+}
+
+/// Whether every texture `graph` sizes by the frame can be made at render
+/// size `screen` and output size `output`: a tiny window can leave too few
+/// texels for a texture's mips. A fixed-size texture that can't be made
+/// never will be, so it isn't deferred here: making it fails and the pack
+/// unloads.
+pub fn fits(
+    device: &backend::Device,
+    graph: &FrameGraph,
+    screen: [u32; 2],
+    output: [u32; 2],
+) -> bool {
+    graph.resources.iter().all(|r| match &r.kind {
+        ResourceKind::Texture(desc) if desc.size.is_dynamic() => {
+            sized(device, &r.name, desc, screen, output).is_ok()
+        }
+        ResourceKind::Texture(_) | ResourceKind::Engine { .. } => true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use pomme_shader::ir::{Access, Pass, Resource};
+
+    use super::*;
+
+    #[test]
+    fn mips_shrink_to_one_texel() {
+        assert_eq!(mip_count(Mips::Full, [1920, 1080]), 11);
+        assert_eq!(mip_count(Mips::Count(3), [1920, 1080]), 3);
+        assert_eq!(mip_size([1920, 1080], 10), [1, 1]);
+        assert_eq!(mip_size([1920, 1080], 1), [960, 540]);
+    }
+
+    /// Depth and kept 32-bit float buffers copy exactly, so they need no
+    /// format the device can blit or filter.
+    #[test]
+    fn only_scaled_copies_blit() {
+        let texture = |format, mips| Resource {
+            name: "t".to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                mips: Mips::Count(mips),
+                ..TextureDesc::screen(format)
+            }),
+            lifetime: Lifetime::External,
+        };
+        let copy = |from, to, mip| Pass {
+            kind: PassKind::Copy {
+                from: Access::base(ResourceId(from)),
+                to: Access {
+                    mip: Some(mip),
+                    ..Access::base(ResourceId(to))
+                },
+            },
+            ..Pass::engine("copy")
+        };
+        let graph = FrameGraph {
+            resources: vec![
+                texture(Format::Depth32Float, 1),
+                texture(Format::Depth32Float, 1),
+                texture(Format::Rgba16Float, 1),
+                texture(Format::Rgba16Float, 2),
+            ],
+            passes: vec![copy(0, 1, 0), copy(2, 3, 1)],
+            ..FrameGraph::default()
+        };
+        let all: Vec<_> = (0..4).map(|i| blits(&graph, ResourceId(i))).collect();
+        assert_eq!(
+            all,
+            [(false, false), (false, false), (true, false), (false, true)]
+        );
+        assert!(usages(&graph, ResourceId(1)).contains(rhi::TextureUsages::COPY_DST));
+    }
+}

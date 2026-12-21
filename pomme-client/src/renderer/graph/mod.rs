@@ -1,25 +1,27 @@
 //! The frame graph executor: compiles a [`FrameGraph`] with `pomme-shader`
 //! and plans it once, then records it every frame. The vanilla frame is
-//! such a graph ([`vanilla`]), and a native shader pack's passes join it.
+//! such a graph ([`vanilla`]), and a shader pack's passes join it.
 //!
 //! The executor records the transitions the plan calls for, begins and ends
 //! render passes with the compiled load and store operations, sharing one
 //! between consecutive passes over the same targets, and hands each engine
 //! pass to the engine through [`Hooks`]. It allocates the graph's own
-//! textures and records its full-screen, compute and copy passes itself
-//! ([`gpu`]); for a geometry pass it binds each class's pipeline and the
-//! engine draws the class's geometry.
+//! textures ([`textures`]) and records its full-screen, compute and copy
+//! passes itself ([`gpu`]); for a geometry pass it binds each class's
+//! pipeline and the engine draws the class's geometry.
 
 pub mod gpu;
 pub mod plan;
+pub mod textures;
 pub mod vanilla;
 
 pub use gpu::ShaderFrame;
 pub use plan::EngineMode;
-use plan::{From, Group, Load, Plan, Step, Transition};
+use plan::{Color, From, Group, Load, Plan, Step, Transition};
 use pomme_shader::classes::Class;
 use pomme_shader::graph::{self as compiler, StoreOp, Use};
 use pomme_shader::ir::{Access, FrameGraph, ResourceId, ResourceKind};
+use textures::{Textures, mip_size};
 
 use crate::renderer::pipelines::shaderpack::PackBinding;
 use crate::renderer::rhi::{self, backend};
@@ -60,6 +62,18 @@ pub trait Hooks {
         None
     }
 
+    /// What a clear to the engine's fog color clears to this frame.
+    fn fog_color(&self) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+
+    /// The graph's own textures are made, before anything records: where
+    /// the engine makes what its passes bind of them, again if their
+    /// generation changed.
+    fn textures_ready(&mut self, _textures: &Textures) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Records engine pass `name`.
     fn engine_pass(&mut self, name: &str, target: Target<'_>);
 
@@ -74,8 +88,8 @@ pub trait Hooks {
     ) {
     }
 
-    /// Pass `name`, an engine pass if `engine`, is recorded: where a GPU
-    /// timer stamps its end.
+    /// Pass `name` is recorded, an engine pass by its engine name if
+    /// `engine`: where a GPU timer stamps its end.
     fn pass_recorded(&mut self, encoder: &backend::CommandEncoder, name: &str, engine: bool);
 }
 
@@ -92,8 +106,9 @@ struct Image {
     current: Use,
     exit: Option<Use>,
     clear: Option<[f32; 4]>,
-    /// Mips of a graph-owned texture; 0 for an engine image.
-    owned_mips: u32,
+    /// A graph-owned texture's place in [`Textures`] and its mips; `None`
+    /// for an engine image.
+    owned: Option<(usize, u32)>,
 }
 
 impl std::convert::From<EngineTexture> for Image {
@@ -105,7 +120,7 @@ impl std::convert::From<EngineTexture> for Image {
             current: t.current,
             exit: t.exit,
             clear: t.clear,
-            owned_mips: 0,
+            owned: None,
         }
     }
 }
@@ -118,8 +133,24 @@ pub struct Executor {
     bound: Vec<Image>,
     /// Scratch for each barrier's transitions.
     barriers: Vec<backend::TextureTransition>,
-    /// The graph's own textures and shader passes, if it has any.
+    /// Per IR resource, its place among the graph's own textures.
+    owned: Vec<Option<usize>>,
+    /// The graph's shader passes, if it has any.
     gpu: Option<gpu::Gpu>,
+}
+
+/// Each of `graph`'s resources' place among its own textures, as
+/// [`Textures`] keeps them; `None` for an engine image.
+pub fn owned_places(graph: &FrameGraph) -> Vec<Option<usize>> {
+    let mut places = 0..;
+    graph
+        .resources
+        .iter()
+        .map(|r| match r.kind {
+            ResourceKind::Texture(_) => places.next(),
+            ResourceKind::Engine { .. } => None,
+        })
+        .collect()
 }
 
 impl Executor {
@@ -139,19 +170,19 @@ impl Executor {
         let plan = plan::plan(&graph, &compiled, mode)?;
         Ok(Self {
             plan,
-            gpu: gpu::needed(&graph).then(gpu::Gpu::default),
+            owned: owned_places(&graph),
+            gpu: (!graph.shaders.is_empty()).then(gpu::Gpu::default),
             graph,
             bound: Vec::new(),
             barriers: Vec::new(),
         })
     }
 
-    /// Drops the bind groups the executor made, and its textures if
-    /// `textures`, which the GPU must be done with: the views they name
-    /// changed.
-    pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
+    /// Drops the bind groups the executor made, which the GPU must be done
+    /// with: the views they name changed.
+    pub fn forget_groups(&mut self, device: &backend::Device) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.forget_views(device, textures);
+            gpu.forget_groups(device);
         }
     }
 
@@ -170,9 +201,6 @@ impl Executor {
             return Ok(());
         };
         let graph = &self.graph;
-        // Before a render pass is made for a format the device can't draw
-        // into, which would fail outright.
-        gpu::check_formats(device, graph)?;
         let format = |id: ResourceId| match &graph.resources.get(id.0 as usize)?.kind {
             ResourceKind::Engine { name, .. } => engine(name),
             ResourceKind::Texture(_) => None,
@@ -187,12 +215,14 @@ impl Executor {
         }
     }
 
-    /// Records the frame, leaving each engine image in its exit use. Fails,
+    /// Records the frame over `textures`, which every executor of the same
+    /// pack shares, leaving each engine image in its exit use. Fails,
     /// recording nothing, if the engine lacks an image the graph names or
     /// the graph's textures or pipelines can't be made.
     pub fn execute(
         &mut self,
         encoder: &backend::CommandEncoder,
+        textures: &mut Textures,
         hooks: &mut dyn Hooks,
     ) -> Result<(), String> {
         let Self {
@@ -200,56 +230,58 @@ impl Executor {
             graph,
             bound,
             barriers,
+            owned,
             gpu,
         } = self;
+        let place = |id: ResourceId| owned.get(id.0 as usize).copied().flatten();
+        let owns = owned.iter().any(Option::is_some);
+        let frame = if owns || gpu.is_some() {
+            let frame = hooks
+                .shader_frame()
+                .ok_or("the engine gives no frame values for the graph")?;
+            textures.prepare(hooks.device(), graph, frame.screen, frame.output)?;
+            Some(frame)
+        } else {
+            None
+        };
         bound.clear();
-        for resource in &graph.resources {
+        for (index, resource) in graph.resources.iter().enumerate() {
             let image = match &resource.kind {
                 ResourceKind::Engine { name, .. } => hooks
                     .engine_texture(name)
                     .ok_or_else(|| format!("the engine lacks image `{name}`"))?
                     .into(),
-                // Filled in below, once the textures are made.
-                ResourceKind::Texture(_) => Image {
-                    texture: backend::TextureHandle::default(),
-                    format: backend::Format::default(),
-                    extent: rhi::Extent {
-                        width: 1,
-                        height: 1,
-                    },
-                    current: Use::Undefined,
-                    exit: None,
-                    clear: None,
-                    owned_mips: 0,
-                },
+                ResourceKind::Texture(_) => {
+                    let (place, view) = owned[index]
+                        .and_then(|place| Some((place, textures.view(place)?)))
+                        .ok_or_else(|| format!("texture `{}` isn't made", resource.name))?;
+                    let [width, height] = view.size;
+                    Image {
+                        texture: view.texture,
+                        format: view.format,
+                        extent: rhi::Extent { width, height },
+                        current: Use::Undefined,
+                        exit: None,
+                        clear: None,
+                        owned: Some((place, view.mips)),
+                    }
+                }
             };
             bound.push(image);
         }
-        let frame = match gpu {
-            Some(gpu) => {
-                let frame = hooks
-                    .shader_frame()
-                    .ok_or("the engine gives no frame values for the graph's shaders")?;
-                let engine = |id: ResourceId| {
-                    let image = bound.get(id.0 as usize)?;
-                    Some((image.texture, image.format))
-                };
-                gpu.prepare(hooks.device(), graph, &frame, &engine)?;
-                for (index, image) in bound.iter_mut().enumerate() {
-                    if let Some((texture, format, [width, height], mips)) =
-                        gpu.texture(ResourceId(index as u32))
-                    {
-                        image.texture = texture;
-                        image.format = format;
-                        image.extent = rhi::Extent { width, height };
-                        image.owned_mips = mips;
-                    }
-                }
-                Some(frame)
-            }
-            None => None,
-        };
-        let gpu = gpu.as_mut();
+        if let (Some(gpu), Some(frame)) = (gpu.as_mut(), &frame) {
+            let engine = |id: ResourceId| {
+                let image = bound.get(id.0 as usize)?;
+                Some((image.texture, image.format))
+            };
+            gpu.prepare(hooks.device(), graph, frame, textures, &place, &engine)?;
+        }
+        if owns {
+            hooks.textures_ready(textures)?;
+            textures.clear_kept(encoder);
+        }
+        let fog = hooks.fog_color();
+        let gpu = gpu.as_ref();
 
         let mut open: Option<backend::RenderPassEncoder> = None;
         for (index, step) in plan.passes.iter().enumerate() {
@@ -264,13 +296,13 @@ impl Executor {
             }
             barriers.clear();
             for t in &step.transitions {
-                push_barriers(barriers, bound, plan, gpu.as_deref(), t, opening);
+                push_barriers(barriers, bound, textures, t, opening);
             }
             if !barriers.is_empty() {
                 encoder.transition_textures(barriers);
             }
             if let Some(group) = opening {
-                open = Some(begin(bound, gpu.as_deref(), hooks.device(), encoder, group));
+                open = Some(begin(bound, textures, fog, hooks.device(), encoder, group));
             }
             match (&step.step, step.mode, open.as_mut()) {
                 (Step::Engine(name), EngineMode::Render, Some(render)) => {
@@ -280,20 +312,26 @@ impl Executor {
                     hooks.engine_pass(name, Target::Commands(encoder));
                 }
                 (Step::Fullscreen { .. }, _, Some(render)) => {
-                    if let (Some(gpu), Some(frame)) = (gpu.as_deref(), &frame) {
+                    if let (Some(gpu), Some(frame)) = (gpu, &frame) {
                         let target = plan.groups[step.group.map_or(0, |(g, _)| g)].color[0];
                         let size = mip_extent(bound, target.image, target.mip);
                         gpu.draw(render, index, frame.in_flight, size);
                     }
                 }
                 (Step::Compute { .. }, _, _) => {
-                    if let (Some(gpu), Some(frame)) = (gpu.as_deref(), &frame) {
-                        gpu.dispatch(encoder, graph, index, frame);
+                    if let (Some(gpu), Some(frame)) = (gpu, &frame) {
+                        let written = graph.passes[index].writes.first();
+                        let target = written.map_or(frame.screen, |a| {
+                            mip_extent(bound, a.resource, a.mip.unwrap_or(0))
+                        });
+                        gpu.dispatch(encoder, graph, index, frame, target);
                     }
                 }
-                (Step::Copy { from, to }, _, _) => copy(encoder, bound, *from, *to),
+                (Step::Copy { from, to, exact }, _, _) => {
+                    copy(encoder, graph, bound, *from, *to, *exact);
+                }
                 (Step::Geometry, _, Some(render)) => {
-                    if let (Some(gpu), Some(frame)) = (gpu.as_deref(), &frame) {
+                    if let (Some(gpu), Some(frame)) = (gpu, &frame) {
                         for (class, binding) in gpu.geometry(index, frame.in_flight) {
                             hooks.geometry(class, render, &binding);
                         }
@@ -305,8 +343,10 @@ impl Executor {
                     debug_assert!(false, "no render pass is open");
                 }
             }
-            let engine = matches!(step.step, Step::Engine(_));
-            hooks.pass_recorded(encoder, &step.name, engine);
+            match &step.step {
+                Step::Engine(name) => hooks.pass_recorded(encoder, name, true),
+                _ => hooks.pass_recorded(encoder, &step.name, false),
+            }
         }
         if let Some(pass) = open {
             pass.end();
@@ -327,9 +367,7 @@ impl Executor {
         if !barriers.is_empty() {
             encoder.transition_textures(barriers);
         }
-        if let Some(gpu) = gpu {
-            gpu.recorded();
-        }
+        textures.recorded(plan, &place);
         Ok(())
     }
 }
@@ -337,27 +375,29 @@ impl Executor {
 /// The size of mip `mip` of `image`.
 fn mip_extent(bound: &[Image], image: ResourceId, mip: u32) -> [u32; 2] {
     let e = bound[image.0 as usize].extent;
-    [e.width, e.height].map(|v| (v >> mip.min(31)).max(1))
+    mip_size([e.width, e.height], mip)
 }
 
 /// The view of mip `mip` of `image`: an engine image's only view, or one
 /// mip of a graph-owned texture.
 fn mip_view(
     bound: &[Image],
-    gpu: Option<&gpu::Gpu>,
+    textures: &Textures,
     image: ResourceId,
     mip: u32,
 ) -> backend::TextureHandle {
-    match gpu.and_then(|g| g.mip(image, mip)) {
-        Some((view, _)) => view,
-        None => bound[image.0 as usize].texture,
+    let image = &bound[image.0 as usize];
+    match image.owned.and_then(|(place, _)| textures.mip(place, mip)) {
+        Some(view) => view.texture,
+        None => image.texture,
     }
 }
 
-/// Begins the render pass of `group`.
+/// Begins the render pass of `group`; `fog` is the engine's fog color.
 fn begin(
     bound: &[Image],
-    gpu: Option<&gpu::Gpu>,
+    textures: &Textures,
+    fog: [f32; 4],
     device: &backend::Device,
     encoder: &backend::CommandEncoder,
     group: &Group,
@@ -371,17 +411,18 @@ fn begin(
     let mut colors = group.color.iter().map(|a| {
         let image = &bound[a.image.0 as usize];
         backend::ColorAttachment {
-            texture: mip_view(bound, gpu, a.image, a.mip),
+            texture: mip_view(bound, textures, a.image, a.mip),
             format: image.format,
             load: match a.load {
                 Load::Keep => rhi::LoadOp::Load,
-                Load::Clear(c) => rhi::LoadOp::Clear(image.clear.unwrap_or(c)),
+                Load::Clear(Color::Value(c)) => rhi::LoadOp::Clear(image.clear.unwrap_or(c)),
+                Load::Clear(Color::EngineFog) => rhi::LoadOp::Clear(fog),
             },
             store: color_store,
         }
     });
     let depth = group.depth.map(|a| backend::DepthAttachment {
-        texture: mip_view(bound, gpu, a.image, a.mip),
+        texture: mip_view(bound, textures, a.image, a.mip),
         load: match a.load {
             Load::Keep => rhi::LoadOp::Load,
             Load::Clear(d) => rhi::LoadOp::Clear(d),
@@ -406,20 +447,42 @@ fn begin(
     )
 }
 
-/// Blits mip `from` into mip `to`, scaled to fit.
-fn copy(encoder: &backend::CommandEncoder, bound: &[Image], from: Access, to: Access) {
+/// Copies mip `from` into mip `to`: texel for texel if `exact`, else as a
+/// blit scaled to fit.
+fn copy(
+    encoder: &backend::CommandEncoder,
+    graph: &FrameGraph,
+    bound: &[Image],
+    from: Access,
+    to: Access,
+    exact: bool,
+) {
     let level = |a: Access| a.mip.unwrap_or(0);
-    encoder.blit(
+    let (src, dst) = (
         bound[from.resource.0 as usize].texture,
         bound[to.resource.0 as usize].texture,
-        &rhi::Blit {
-            src_level: level(from),
-            src_size: mip_extent(bound, from.resource, level(from)),
-            dst_level: level(to),
-            dst_size: mip_extent(bound, to.resource, level(to)),
-            layers: 1,
-        },
     );
+    let src_size = mip_extent(bound, from.resource, level(from));
+    if exact {
+        let copy = rhi::TextureCopy {
+            src_level: level(from),
+            dst_level: level(to),
+            size: src_size,
+            depth: compiler::texture(graph.resource(from.resource))
+                .format
+                .is_depth(),
+        };
+        encoder.copy_texture(src, dst, &copy);
+        return;
+    }
+    let blit = rhi::Blit {
+        src_level: level(from),
+        src_size,
+        dst_level: level(to),
+        dst_size: mip_extent(bound, to.resource, level(to)),
+        layers: 1,
+    };
+    encoder.blit(src, dst, &blit);
 }
 
 /// Pushes the RHI barriers `t` needs. A graph-owned texture moves mip by
@@ -428,8 +491,7 @@ fn copy(encoder: &backend::CommandEncoder, bound: &[Image], from: Access, to: Ac
 fn push_barriers(
     out: &mut Vec<backend::TextureTransition>,
     bound: &[Image],
-    plan: &Plan,
-    gpu: Option<&gpu::Gpu>,
+    textures: &Textures,
     t: &Transition,
     opening: Option<&Group>,
 ) {
@@ -446,7 +508,7 @@ fn push_barriers(
             color || depth
         })
     };
-    match gpu.filter(|_| image.owned_mips > 0) {
+    match image.owned {
         None => {
             let from = match t.from {
                 From::Use(usage) => usage,
@@ -460,15 +522,15 @@ fn push_barriers(
                 ));
             }
         }
-        Some(gpu) => {
+        Some((place, count)) => {
             let mips = match t.mip {
                 Some(mip) => mip..mip + 1,
-                None => 0..image.owned_mips,
+                None => 0..count,
             };
-            for mip in mips.filter(|m| *m < image.owned_mips) {
+            for mip in mips.filter(|m| *m < count) {
                 let from = match t.from {
                     From::Use(usage) => usage,
-                    From::Entry => gpu.entry(plan, t.image, mip),
+                    From::Entry => textures.entry(place, mip),
                 };
                 if needs_barrier(from, t.to, cleared(mip)) {
                     out.push(backend::TextureTransition {
@@ -522,6 +584,8 @@ fn texture_use(usage: Use) -> rhi::TextureUse {
         Use::StorageWrite => rhi::TextureUse::Storage,
         Use::CopySrc => rhi::TextureUse::CopySrc,
         Use::CopyDst => rhi::TextureUse::CopyDst,
+        Use::DepthCopySrc => rhi::TextureUse::DepthCopySrc,
+        Use::DepthCopyDst => rhi::TextureUse::DepthCopyDst,
         Use::ColorAttachment => rhi::TextureUse::ColorAttachment,
         Use::DepthAttachment | Use::DepthTest => rhi::TextureUse::DepthAttachment,
         Use::Present => rhi::TextureUse::Present,
@@ -532,7 +596,7 @@ fn texture_use(usage: Use) -> rhi::TextureUse {
 mod tests {
     use super::*;
 
-    const ALL: [Use; 12] = [
+    const ALL: [Use; 14] = [
         Use::Undefined,
         Use::ShaderRead,
         Use::DepthRead,
@@ -541,6 +605,8 @@ mod tests {
         Use::StorageWrite,
         Use::CopySrc,
         Use::CopyDst,
+        Use::DepthCopySrc,
+        Use::DepthCopyDst,
         Use::ColorAttachment,
         Use::DepthAttachment,
         Use::DepthTest,
@@ -568,6 +634,8 @@ mod tests {
                 Use::StorageWrite,
                 Use::CopySrc,
                 Use::CopyDst,
+                Use::DepthCopySrc,
+                Use::DepthCopyDst,
                 Use::Present,
             ] {
                 assert!(needs_barrier(from, to, true), "{from:?} -> {to:?}");

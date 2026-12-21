@@ -50,6 +50,14 @@ pub enum Load<T> {
     Clear(T),
 }
 
+/// What a color attachment clears to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Color {
+    Value([f32; 4]),
+    /// The engine's fog color, which it gives each frame.
+    EngineFog,
+}
+
 /// An attachment of a render pass, with the load operation of the pass
 /// that begins it and the store operation of the pass that ends it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +71,7 @@ pub struct Attachment<T> {
 /// Consecutive passes drawing into one render pass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
-    pub color: Vec<Attachment<[f32; 4]>>,
+    pub color: Vec<Attachment<Color>>,
     pub depth: Option<Attachment<f32>>,
 }
 
@@ -81,8 +89,13 @@ pub enum Step {
         shader: ShaderId,
         dispatch: Dispatch,
     },
-    /// A blit of one mip into another.
-    Copy { from: Access, to: Access },
+    /// A copy of one mip into another: texel for texel if `exact`, else a
+    /// blit scaled to fit.
+    Copy {
+        from: Access,
+        to: Access,
+        exact: bool,
+    },
     /// The engine's geometry of each class through the class's stages, in
     /// the open render pass.
     Geometry,
@@ -119,7 +132,7 @@ pub struct Plan {
 /// Whether `usage` writes outside a render pass, so nothing but a barrier
 /// orders it after an earlier use the same.
 pub fn unordered_write(usage: Use) -> bool {
-    matches!(usage, Use::StorageWrite | Use::CopyDst)
+    matches!(usage, Use::StorageWrite | Use::CopyDst | Use::DepthCopyDst)
 }
 
 /// The use the RHI knows `usage` as: a depth attachment that is only tested
@@ -190,29 +203,16 @@ pub fn plan(
                 (step, EngineMode::Commands)
             }
             PassKind::Copy { from, to } => {
-                // The executor blits color, filtering linearly. The exact
-                // copies the graph also allows, of depth and of 32-bit float
-                // textures, which Iris packs make, aren't recorded yet.
-                let format =
-                    |a: &Access| pomme_shader::graph::texture(graph.resource(a.resource)).format;
-                if let Some(a) = [from, to]
-                    .into_iter()
-                    .find(|a| format(a).is_depth())
-                    .or(format(from).unfilterable().then_some(from))
-                {
-                    return Err(format!(
-                        "copy `{name}` copies `{}` ({}), which the executor can't copy exactly yet",
-                        graph.resource(a.resource).name,
-                        format(a).name()
-                    ));
-                }
-                (
-                    Step::Copy {
-                        from: *from,
-                        to: *to,
-                    },
-                    EngineMode::Commands,
-                )
+                // The compiler refuses other copies of depth and of 32-bit
+                // float textures, which a blit can't filter.
+                let exact = graph::exact_copy(graph, *from, *to)
+                    .ok_or_else(|| format!("copy `{name}` names an unknown texture"))?;
+                let step = Step::Copy {
+                    from: *from,
+                    to: *to,
+                    exact,
+                };
+                (step, EngineMode::Commands)
             }
             PassKind::Geometry { .. } => (Step::Geometry, EngineMode::Render),
         };
@@ -324,11 +324,12 @@ pub fn plan(
 }
 
 /// A color attachment's clear; a discarded one clears to anything.
-fn color_clear(load: LoadOp) -> Option<Load<[f32; 4]>> {
+fn color_clear(load: LoadOp) -> Option<Load<Color>> {
     match load {
         LoadOp::Keep => Some(Load::Keep),
-        LoadOp::Clear(ClearValue::Color(c)) => Some(Load::Clear(c)),
-        LoadOp::Discard => Some(Load::Clear([0.0; 4])),
+        LoadOp::Clear(ClearValue::Color(c)) => Some(Load::Clear(Color::Value(c))),
+        LoadOp::Clear(ClearValue::EngineFog) => Some(Load::Clear(Color::EngineFog)),
+        LoadOp::Discard => Some(Load::Clear(Color::Value([0.0; 4]))),
         LoadOp::Clear(ClearValue::Depth(_)) => None,
     }
 }
@@ -339,7 +340,7 @@ fn depth_clear(load: LoadOp) -> Option<Load<f32>> {
         LoadOp::Keep => Some(Load::Keep),
         LoadOp::Clear(ClearValue::Depth(d)) => Some(Load::Clear(d)),
         LoadOp::Discard => Some(Load::Clear(1.0)),
-        LoadOp::Clear(ClearValue::Color(_)) => None,
+        LoadOp::Clear(ClearValue::Color(_) | ClearValue::EngineFog) => None,
     }
 }
 
@@ -462,7 +463,7 @@ mod tests {
         let plan = planned(&graph);
         assert_eq!(plan.groups.len(), 1);
         let group = &plan.groups[0];
-        assert_eq!(group.color[0].load, Load::Clear([0.0; 4]));
+        assert_eq!(group.color[0].load, Load::Clear(Color::Value([0.0; 4])));
         assert_eq!(group.color[0].store, StoreOp::Store);
         // Nothing reads the depth after the frame.
         assert_eq!(group.depth.map(|d| d.store), Some(StoreOp::Discard));
@@ -681,7 +682,10 @@ mod tests {
         }));
         // The first write of each texture discards, and the copy's source
         // is stored for it.
-        assert_eq!(plan.groups[0].color[0].load, Load::Clear([0.0; 4]));
+        assert_eq!(
+            plan.groups[0].color[0].load,
+            Load::Clear(Color::Value([0.0; 4]))
+        );
         assert_eq!(plan.groups[0].color[0].store, StoreOp::Store);
         assert_eq!(
             plan.owned_final,
@@ -759,40 +763,84 @@ mod tests {
         assert!(error.contains("cascades"));
     }
 
-    /// The graph allows exact depth copies, which the executor would blit
-    /// as color, so the planner refuses them.
+    /// Depth, and textures of one format and size, copy texel for texel,
+    /// between the depth's own copy uses; a mip into a smaller one is a
+    /// blit.
     #[test]
-    fn a_depth_copy_is_refused() {
-        let depth = |name: &str| Resource {
+    fn copies_of_the_same_format_and_size_are_exact() {
+        let kept = |name: &str, format| Resource {
             name: name.into(),
-            kind: ResourceKind::Texture(TextureDesc::screen(Format::Depth32Float)),
-            lifetime: Lifetime::Transient,
+            kind: ResourceKind::Texture(TextureDesc {
+                mips: Mips::Count(if format == Format::Depth32Float { 1 } else { 2 }),
+                ..TextureDesc::screen(format)
+            }),
+            lifetime: Lifetime::External,
         };
+        let copy = |name: &str, from: Access, to: Access| Pass {
+            kind: PassKind::Copy { from, to },
+            ..Pass::engine(name)
+        };
+        let base = |id| Access::base(ResourceId(id));
         let graph = FrameGraph {
-            resources: vec![depth("depthtex0"), depth("depthtex1")],
+            resources: vec![
+                kept("depthtex0", Format::Depth32Float),
+                kept("depthtex1", Format::Depth32Float),
+                kept("colortex3.alt", Format::Rgba32Float),
+                kept("colortex3", Format::Rgba32Float),
+                kept("colortex4", Format::Rgba16Float),
+            ],
             passes: vec![
-                Pass {
-                    depth: Some(DepthTarget {
-                        target: Access::base(ResourceId(0)),
-                        test: false,
-                        write: true,
-                        load: CLEAR_DEPTH,
-                    }),
-                    ..Pass::engine("opaque")
-                },
-                Pass {
-                    kind: PassKind::Copy {
-                        from: Access::base(ResourceId(0)),
-                        to: Access::base(ResourceId(1)),
+                copy("depth", base(0), base(1)),
+                copy("float", base(2), base(3)),
+                copy(
+                    "shrink",
+                    base(4),
+                    Access {
+                        mip: Some(1),
+                        ..base(4)
                     },
-                    ..Pass::engine("copy depthtex1")
-                },
+                ),
             ],
             ..FrameGraph::default()
         };
-        let compiled = compile(&graph).expect("an exact depth copy compiles");
-        let error = plan(&graph, &compiled, &modes).expect_err("the executor blits");
-        assert!(error.contains("depthtex0"), "{error}");
+        let plan = planned(&graph);
+        let exact: Vec<bool> = plan
+            .passes
+            .iter()
+            .map(|p| matches!(p.step, Step::Copy { exact: true, .. }))
+            .collect();
+        assert_eq!(exact, [true, true, false]);
+        let to: Vec<Use> = plan.passes[..2]
+            .iter()
+            .flat_map(|p| &p.transitions)
+            .map(|t| t.to)
+            .collect();
+        assert_eq!(
+            to,
+            [
+                Use::DepthCopySrc,
+                Use::DepthCopyDst,
+                Use::CopySrc,
+                Use::CopyDst
+            ]
+        );
+    }
+
+    /// A clear to the fog color stays one, for the engine to give each
+    /// frame.
+    #[test]
+    fn a_fog_clear_waits_for_the_frame() {
+        let graph = FrameGraph {
+            resources: images(&[]),
+            passes: vec![drawing(
+                "clear",
+                Some(pomme_shader::ir::Load::Clear(ClearValue::EngineFog)),
+                CLEAR_DEPTH,
+            )],
+            ..FrameGraph::default()
+        };
+        let plan = planned(&graph);
+        assert_eq!(plan.groups[0].color[0].load, Load::Clear(Color::EngineFog));
     }
 
     #[test]

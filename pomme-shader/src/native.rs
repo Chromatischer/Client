@@ -1401,8 +1401,9 @@ impl Lowering<'_> {
                 let (Some(from), Some(to)) = (from, self.resolve(to, decl, true)) else {
                     return;
                 };
-                // The graph also allows exact copies of depth and 32-bit
-                // float textures, for Iris packs, but the executor blits.
+                // A native pack's copies are blits, which scale and filter;
+                // the exact copies of depth and 32-bit float textures the
+                // graph also allows are Iris packs'.
                 let format =
                     |a: &Access| texture(&self.graph.resources[a.resource.0 as usize]).format;
                 let refused = if let Some(depth) =

@@ -16,11 +16,11 @@ use crate::renderer::entity_model::{BakedEntityModel, EntityVertex};
 use crate::renderer::geometry::Source;
 use crate::renderer::pipelines::held_item;
 use crate::renderer::pipelines::lightmap::Lightmap;
-use crate::renderer::pipelines::shaderpack::PackGeometry;
 use crate::renderer::rhi::{self, VertexFormat};
 use crate::renderer::{entity_model, shader, util};
 use crate::resources::managers::ResourceManager;
 use crate::resources::{ResourceContent, ResourceId, resource_id};
+use crate::shaderpack::lower::Draw;
 use crate::world::block::BedDirection;
 
 pub const MAX_OVERLAYS: usize = 5;
@@ -1090,7 +1090,7 @@ pub struct EntityRenderer {
     /// This frame's outline draws, paired with `outline_pipelines`.
     outline_records: [Vec<DrawRecord>; 2],
     /// This frame's [`PackLayer`] draws, kept for their own pack passes.
-    pack_layers: [Vec<DrawRecord>; PackLayer::ALL.len()],
+    pack_layers: [Vec<DrawRecord>; PackLayer::COUNT],
     /// The instances this frame's buffer holds.
     instance_count: usize,
     /// The camera's draws [`EntityRenderer::prepare`] built, until the next
@@ -4536,10 +4536,8 @@ impl EntityRenderer {
             return;
         };
         let pipeline = match layer {
-            PackLayer::TranslucentCulled | PackLayer::Swirl => {
-                pack.variant.unwrap_or(pack.pipeline)
-            }
-            PackLayer::Translucent | PackLayer::Eyes => pack.pipeline,
+            PackLayer::TranslucentCulled => pack.variant.unwrap_or(pack.pipeline),
+            PackLayer::Translucent | PackLayer::Eyes | PackLayer::Swirl => pack.pipeline,
         };
         let buffer = self.instance_buffers[frame].handle();
         let records = std::mem::take(&mut self.pack_layers[layer as usize]);
@@ -4710,8 +4708,8 @@ impl EntityRenderer {
     }
 }
 
-/// The entity layers a shader pack draws after the opaque ones, each in its
-/// own pass through its program (Iris's `IrisPipelines`), in draw order.
+/// The entity layers a shader pack draws after the opaque ones, through
+/// their own programs (Iris's `IrisPipelines`), in draw order.
 #[derive(Clone, Copy)]
 pub enum PackLayer {
     /// `entityTranslucentCull`: an invisible mob the viewer sees.
@@ -4723,18 +4721,15 @@ pub enum PackLayer {
 }
 
 impl PackLayer {
-    pub const ALL: [Self; 4] = [
-        Self::TranslucentCulled,
-        Self::Translucent,
-        Self::Eyes,
-        Self::Swirl,
-    ];
+    const COUNT: usize = 4;
 
-    pub fn geometry(self) -> PackGeometry {
-        match self {
-            Self::TranslucentCulled | Self::Translucent => PackGeometry::EntitiesTranslucent,
-            Self::Eyes => PackGeometry::EntityEyes,
-            Self::Swirl => PackGeometry::Entities,
+    /// The layers the pack's `draw` pass draws, in order.
+    pub fn of(draw: Draw) -> &'static [Self] {
+        match draw {
+            Draw::EntitiesTranslucent => &[Self::TranslucentCulled, Self::Translucent],
+            Draw::EntityEyes => &[Self::Eyes],
+            Draw::EntitiesSwirl => &[Self::Swirl],
+            _ => &[],
         }
     }
 }

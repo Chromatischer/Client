@@ -164,6 +164,16 @@ pub struct Blit {
     pub layers: u32,
 }
 
+/// An exact copy of a whole mip level into another of the same size.
+#[derive(Clone, Copy)]
+pub struct TextureCopy {
+    pub src_level: u32,
+    pub dst_level: u32,
+    pub size: [u32; 2],
+    /// Both textures are depth.
+    pub depth: bool,
+}
+
 /// How a texture is used between commands. Vulkan moves between uses with
 /// barriers; WebGPU tracks them itself and ignores transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

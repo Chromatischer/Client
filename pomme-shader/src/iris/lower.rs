@@ -2,10 +2,9 @@
 //! compiler checks its pass order, resource lifetimes and barriers as it
 //! does the vanilla frame's and native packs'.
 //!
-//! The graph describes what the client's Iris renderer draws today
-//! (`renderer/pipelines/shaderpack.rs`), program by program and in its
-//! order, so that renderer can move onto the graph without changing a
-//! frame:
+//! The client joins the graph to its world frame and its executor runs it.
+//! [`Lowered::passes`] says what each engine pass draws with, for the
+//! engine to build pipelines and bind textures from:
 //!
 //! - Each `colortex` buffer the programs use is two textures, `colortexN` and
 //!   `colortexN.alt`. A full-screen pass reads the copy that is current and
@@ -17,8 +16,8 @@
 //!   before translucent geometry. The shadow pass has `shadowtex0`,
 //!   `shadowtex1` and its `shadowcolor` buffers.
 //! - Buffers are cleared at the start of each frame, both copies, unless the
-//!   pack keeps them. `colortex0` clears to the fog color by default, which the
-//!   engine knows, so that clear is the engine pass `iris:clear_fog`.
+//!   pack keeps them, in passes that draw nothing (`iris:clear`). `colortex0`
+//!   clears to the engine's fog color by default.
 //! - Geometry programs, the full-screen programs and `final` are engine passes
 //!   (`iris:terrain`, `iris:composite1`...) with the accesses their samplers
 //!   and draw buffers make. The engine binds what else they sample (the atlas,
@@ -30,12 +29,15 @@
 //! pack's report says what of it is honored.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
 use super::alpha_test::AlphaTest;
-use super::directives::{BufferSettings, TargetSettings, buffer_index, shadow_buffer_index};
+use super::directives::{
+    BufferSettings, ShadowSettings, TargetSettings, buffer_index, shadow_buffer_index,
+};
 use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
 use super::include::IncludeError;
@@ -63,16 +65,75 @@ pub struct Lowered {
     pub compiled: CompiledGraph,
     /// What the renderer ignores of the pack, and the copies it reads.
     pub warnings: Vec<Diagnostic>,
+    /// The engine passes that draw, in order: every one but `iris:clear`.
+    pub passes: Vec<ProgramPass>,
+    /// The pack's shadow settings, with a shadow pass or not: the sun's path
+    /// tilts by one.
+    pub shadow: ShadowSettings,
 }
+
+/// What one engine pass of the graph draws with.
+#[derive(Clone, Debug)]
+pub struct ProgramPass {
+    /// The engine pass's name, such as `iris:terrain`, which no other pass
+    /// has.
+    pub engine: String,
+    /// The geometry it draws; `None` for one full-screen triangle.
+    pub draw: Option<Draw>,
+    /// One program; the sky has up to two.
+    pub programs: Vec<PassProgram>,
+}
+
+/// A program and what of the graph it touches in one pass.
+#[derive(Clone, Debug)]
+pub struct PassProgram {
+    /// Shared by the passes that draw with the same program.
+    pub compiled: Arc<CompiledProgram>,
+    /// The `gbuffers_*` programs of its pass it stands for: both of the
+    /// sky's if the pack has one program for them.
+    pub fills: Vec<Gbuffers>,
+    /// What its outputs draw into, in output order.
+    pub color: Vec<ResourceId>,
+    pub depth: Option<ResourceId>,
+    /// What each of the interface's samplers reads, in its order; `None` for
+    /// one no stage samples, or that reads something of the engine's.
+    pub samplers: Vec<Option<SampledResource>>,
+}
+
+/// A graph resource as a sampler reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampledResource {
+    pub resource: ResourceId,
+    /// Without filtering.
+    pub nearest: bool,
+}
+
+/// The final pass, whatever its program's path.
+pub const FINAL: &str = "iris:final";
 
 /// Lowers `pack`'s frame in `dimension` (e.g. `minecraft:overworld`), or says
 /// everything wrong with it, warnings included, sorted by place in the pack.
 pub fn lower(pack: &ShaderPack, dimension: &str) -> Result<Lowered, Vec<Diagnostic>> {
-    let mut l = Lowering::new(pack, dimension);
+    lower_for(pack, dimension, u32::MAX, &AtomicBool::new(false))
+}
+
+/// [`lower`] for a device whose textures are at most `max_texture_size`
+/// wide, which shadow maps shrink to. It stops early, with no findings that
+/// mean anything, once `cancel` is set.
+pub fn lower_for(
+    pack: &ShaderPack,
+    dimension: &str,
+    max_texture_size: u32,
+    cancel: &AtomicBool,
+) -> Result<Lowered, Vec<Diagnostic>> {
+    let mut l = Lowering::new(pack, dimension, max_texture_size, cancel);
     let programs = l.programs();
+    if l.cancelled() {
+        return Err(Vec::new());
+    }
     l.warn_ignored(&programs);
     l.resources(&programs);
-    l.passes(&programs);
+    l.frame(&programs);
     let spans = std::mem::take(&mut l.spans);
     let compiled = graph::compile_located(&l.graph, &|i| spans.get(i).cloned().flatten());
     let mut findings = l.diagnostics;
@@ -89,6 +150,8 @@ pub fn lower(pack: &ShaderPack, dimension: &str) -> Result<Lowered, Vec<Diagnost
             graph: l.graph,
             compiled,
             warnings: findings,
+            passes: l.passes,
+            shadow: l.settings.shadow,
         }),
         _ => Err(findings),
     }
@@ -118,7 +181,7 @@ pub fn render(diagnostics: &[Diagnostic], pack: &ShaderPack) -> String {
 
 /// What one engine pass of the world draws, in the renderer's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Draw {
+pub enum Draw {
     /// The `shadow` program over solid and cutout terrain.
     ShadowTerrain,
     /// `shadow_entities`, or `shadow`.
@@ -148,15 +211,26 @@ enum Draw {
 }
 
 impl Draw {
-    const SHADOW: [Self; 4] = [
+    /// Every draw, in the renderer's order.
+    pub const ALL: [Self; 14] = [
         Self::ShadowTerrain,
         Self::ShadowEntities,
         Self::ShadowBlockEntities,
         Self::ShadowWater,
+        Self::Sky,
+        Self::Terrain,
+        Self::Entities,
+        Self::BlockEntities,
+        Self::EntitiesTranslucent,
+        Self::EntityEyes,
+        Self::EntitiesSwirl,
+        Self::Particles,
+        Self::Water,
+        Self::ParticlesTranslucent,
     ];
 
     /// The engine pass's name.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::ShadowTerrain => "iris:shadow_terrain",
             Self::ShadowEntities => "iris:shadow_entities",
@@ -175,12 +249,13 @@ impl Draw {
         }
     }
 
-    fn shadow(self) -> bool {
-        Self::SHADOW.contains(&self)
+    /// Whether it draws into the shadow maps.
+    pub fn shadow(self) -> bool {
+        self != self.cast()
     }
 
     /// What a shadow draw casts: the camera's draw of the same geometry.
-    fn cast(self) -> Self {
+    pub fn cast(self) -> Self {
         match self {
             Self::ShadowTerrain => Self::Terrain,
             Self::ShadowEntities => Self::Entities,
@@ -216,12 +291,12 @@ impl Draw {
     }
 
     /// Whether it writes the depth it tests: the sky and eyes don't.
-    fn writes_depth(self) -> bool {
+    pub fn writes_depth(self) -> bool {
         !matches!(self, Self::Sky | Self::EntityEyes)
     }
 
     /// Whether it blends onto its targets.
-    fn blends(self) -> bool {
+    pub fn blends(self) -> bool {
         matches!(
             self,
             Self::Sky
@@ -238,7 +313,8 @@ impl Draw {
 /// A program compiled as the renderer compiles it, and where its findings
 /// point.
 struct Program {
-    compiled: CompiledProgram,
+    compiled: Arc<CompiledProgram>,
+    fills: Vec<Gbuffers>,
     span: Span,
     /// Its draw buffers, checked: the directive's, else one per
     /// `gl_FragData` output.
@@ -328,11 +404,19 @@ struct Pair {
     alt: ResourceId,
 }
 
+type CompiledKey = (String, Geometry, AlphaTest, Option<Arc<CompiledProgram>>);
+
 struct Lowering<'a> {
     pack: &'a ShaderPack,
     dimension: &'a str,
+    max_texture_size: u32,
+    cancel: &'a AtomicBool,
     diagnostics: Vec<Diagnostic>,
     graph: FrameGraph,
+    passes: Vec<ProgramPass>,
+    /// The programs compiled so far, or failed to, by path, geometry and
+    /// alpha test: one fallback program can fill several slots.
+    compiled: Vec<CompiledKey>,
     /// Where each pass is declared, by index.
     spans: Vec<Option<Span>>,
     settings: TargetSettings,
@@ -353,11 +437,20 @@ struct Lowering<'a> {
 }
 
 impl<'a> Lowering<'a> {
-    fn new(pack: &'a ShaderPack, dimension: &'a str) -> Self {
+    fn new(
+        pack: &'a ShaderPack,
+        dimension: &'a str,
+        max_texture_size: u32,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Self {
             pack,
             dimension,
+            max_texture_size,
+            cancel,
             diagnostics: Vec::new(),
+            passes: Vec::new(),
+            compiled: Vec::new(),
             graph: FrameGraph {
                 label: format!("iris {} {dimension}", pack.name),
                 ..FrameGraph::default()
@@ -376,6 +469,10 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     // --- programs --------------------------------------------------------
 
     /// Reads and compiles every program the renderer draws with, each
@@ -387,25 +484,13 @@ impl<'a> Lowering<'a> {
             pack.property_bool("shadowEntities", true) || pack.property_bool("shadowPlayer", false),
             pack.property_bool("shadowBlockEntities", true),
         );
-        let draws = Draw::SHADOW
-            .into_iter()
-            .filter(|d| match d {
-                Draw::ShadowEntities => casters.0,
-                Draw::ShadowBlockEntities => casters.1,
-                _ => true,
-            })
-            .chain([
-                Draw::Sky,
-                Draw::Terrain,
-                Draw::Entities,
-                Draw::BlockEntities,
-                Draw::EntitiesTranslucent,
-                Draw::EntityEyes,
-                Draw::EntitiesSwirl,
-                Draw::Particles,
-                Draw::Water,
-                Draw::ParticlesTranslucent,
-            ]);
+        let draws = Draw::ALL.into_iter().filter(|d| match d {
+            Draw::ShadowEntities => casters.0,
+            // TODO: `shadowLightBlockEntities`, which keeps the
+            // light-emitting ones with this off.
+            Draw::ShadowBlockEntities => casters.1,
+            _ => true,
+        });
         for draw in draws {
             let mut list = Vec::new();
             for &gbuffers in draw.gbuffers() {
@@ -420,11 +505,20 @@ impl<'a> Lowering<'a> {
                 } else {
                     Targets::Colortex
                 };
-                if let Some(p) =
-                    text.and_then(|t| self.compile(t, geometry, draw.alpha_test(), targets))
-                    && list.iter().all(|q: &Program| q.path() != p.path())
+                let compiled =
+                    text.and_then(|t| self.compile(t, geometry, draw.alpha_test(), targets));
+                let Some(mut p) = compiled else {
+                    continue;
+                };
+                match list
+                    .iter_mut()
+                    .find(|q: &&mut Program| q.path() == p.path())
                 {
-                    list.push(p);
+                    Some(q) => q.fills.push(gbuffers),
+                    None => {
+                        p.fills.push(gbuffers);
+                        list.push(p);
+                    }
                 }
             }
             if !list.is_empty() {
@@ -486,21 +580,45 @@ impl<'a> Lowering<'a> {
         targets: Targets,
     ) -> Option<Program> {
         let span = file_start(&format!("shaders/{}.fsh", text.path));
+        let compiled = self.compiled(&text, geometry, alpha)?;
+        let buffers = self.checked_buffers(&compiled, &span, targets);
+        Some(Program {
+            compiled,
+            fills: Vec::new(),
+            span,
+            buffers,
+        })
+    }
+
+    /// `text` compiled, once however many passes draw with it; `None` if it
+    /// failed, which is a finding, or the lowering is cancelled.
+    fn compiled(
+        &mut self,
+        text: &ProgramText,
+        geometry: Geometry,
+        alpha: AlphaTest,
+    ) -> Option<Arc<CompiledProgram>> {
+        let known = self
+            .compiled
+            .iter()
+            .find(|(path, g, a, _)| *path == text.path && *g == geometry && *a == alpha);
+        if let Some((.., compiled)) = known {
+            return compiled.clone();
+        }
+        if self.cancelled() {
+            return None;
+        }
         self.read.insert(text.path.clone());
-        match super::compile(&text, geometry, alpha) {
-            Ok(compiled) => {
-                let buffers = self.checked_buffers(&compiled, &span, targets);
-                Some(Program {
-                    compiled,
-                    span,
-                    buffers,
-                })
-            }
+        let compiled = match super::compile(text, geometry, alpha) {
+            Ok(compiled) => Some(Arc::new(compiled)),
             Err(e) => {
                 self.pack_error(e);
                 None
             }
-        }
+        };
+        let key = (text.path.clone(), geometry, alpha, compiled.clone());
+        self.compiled.push(key);
+        compiled
     }
 
     /// `compiled`'s draw buffers, E1302 for more than eight, for one named
@@ -808,7 +926,7 @@ impl<'a> Lowering<'a> {
         self.depth = ["depthtex0", "depthtex1"]
             .map(|n| self.texture(n, Format::Depth32Float, Size::screen(), Lifetime::Transient));
         if programs.shadow() {
-            let side = settings.shadow.resolution.max(1);
+            let side = settings.shadow.resolution.clamp(1, self.max_texture_size);
             let size = Size::fixed(side, side);
             self.shadow_depth =
                 Some(["shadowtex0", "shadowtex1"].map(|n| {
@@ -878,7 +996,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// The frame, in the renderer's order.
-    fn passes(&mut self, programs: &Programs) {
+    fn frame(&mut self, programs: &Programs) {
         self.clears();
         let geometry = |draw: Draw| {
             programs
@@ -981,21 +1099,20 @@ impl<'a> Lowering<'a> {
     }
 
     fn clear(&mut self, id: ResourceId, clear: Clear) {
-        let (engine, load) = match clear {
+        let value = match clear {
             Clear::Keep => return,
-            // The engine draws the fog color over the whole target.
-            Clear::Fog => ("iris:clear_fog", None),
-            Clear::Color(c) => ("iris:clear", Some(Load::Clear(ClearValue::Color(c)))),
+            Clear::Fog => ClearValue::EngineFog,
+            Clear::Color(c) => ClearValue::Color(c),
         };
         let name = format!("clear {}", self.graph.resource(id).name);
         self.push(
             Pass {
                 color: vec![ColorTarget {
                     target: Access::base(id),
-                    load,
+                    load: Some(Load::Clear(value)),
                     blends: false,
                 }],
-                ..named(&name, engine)
+                ..named(&name, "iris:clear")
             },
             None,
         );
@@ -1055,26 +1172,38 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// The textures `programs` sample, in binding order.
-    fn reads(&self, programs: &[&Program], full_screen: bool) -> Vec<ResourceId> {
-        let mut out = Vec::new();
-        for p in programs {
-            let samplers = &p.compiled.interface.samplers;
-            let watershadow = samplers.iter().any(|s| s.name == "watershadow");
-            // What a stage only declares, through a shared include, isn't
-            // read.
-            for s in samplers
-                .iter()
-                .filter(|s| p.compiled.sampled.contains(&s.binding))
-            {
-                if let Some(id) = self.sampled(&s.name, full_screen, watershadow)
-                    && !out.contains(&id)
-                {
-                    out.push(id);
+    /// What each of `p`'s samplers reads, in its interface's order.
+    fn samplers(&self, p: &Program, full_screen: bool) -> Vec<Option<SampledResource>> {
+        let samplers = &p.compiled.interface.samplers;
+        let watershadow = samplers.iter().any(|s| s.name == "watershadow");
+        samplers
+            .iter()
+            .map(|s| {
+                // What a stage only declares, through a shared include,
+                // isn't read.
+                if !p.compiled.sampled.contains(&s.binding) {
+                    return None;
                 }
-            }
+                let resource = self.sampled(&s.name, full_screen, watershadow)?;
+                Some(SampledResource {
+                    resource,
+                    nearest: self.nearest(resource),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether Iris samples `id` without filtering: the screen's depth, and
+    /// the shadow maps the pack says so of.
+    fn nearest(&self, id: ResourceId) -> bool {
+        let settings = &self.settings.shadow;
+        let shadow = self.shadow_depth.iter().flatten().position(|d| *d == id);
+        let color = self.shadowcolor.iter().find(|(_, c)| **c == id);
+        match (shadow, color) {
+            (Some(i), _) => settings.depth_nearest[i],
+            (_, Some((i, _))) => settings.color_nearest.get(usize::from(*i)) == Some(&true),
+            _ => self.depth.contains(&id),
         }
-        out
     }
 
     /// A geometry draw: its programs' buffers and depth, and what they
@@ -1089,15 +1218,16 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
+        let target = |l: &Self, b: u8| {
+            if shadow {
+                l.shadowcolor.get(&b).copied()
+            } else {
+                l.current(b)
+            }
+        };
         let color: Vec<ColorTarget> = buffers
             .iter()
-            .filter_map(|&b| {
-                if shadow {
-                    self.shadowcolor.get(&b).copied()
-                } else {
-                    self.current(b)
-                }
-            })
+            .filter_map(|&b| target(self, b))
             .map(|id| ColorTarget {
                 target: Access::base(id),
                 load: None,
@@ -1126,18 +1256,30 @@ impl<'a> Lowering<'a> {
         // Each program's samples of what the pass draws into, the sky's
         // other program's targets included, read one copy taken before it.
         let mut reads = Vec::new();
+        let mut drawn = Vec::new();
         for p in programs {
-            for id in self.reads(&[p], false) {
-                let id = if written.contains(&id) {
-                    self.snapshot(id, p, &reads)
-                } else {
-                    id
-                };
-                if !reads.contains(&id) {
-                    reads.push(id);
+            let mut samplers = self.samplers(p, false);
+            for s in samplers.iter_mut().flatten() {
+                if written.contains(&s.resource) {
+                    s.resource = self.snapshot(s.resource, p, &reads);
+                }
+                if !reads.contains(&s.resource) {
+                    reads.push(s.resource);
                 }
             }
+            drawn.push(PassProgram {
+                compiled: Arc::clone(&p.compiled),
+                fills: p.fills.clone(),
+                color: p.buffers.iter().filter_map(|&b| target(self, b)).collect(),
+                depth: depth.as_ref().map(|d| d.target.resource),
+                samplers,
+            });
         }
+        self.passes.push(ProgramPass {
+            engine: draw.name().to_owned(),
+            draw: Some(draw),
+            programs: drawn,
+        });
         self.push(
             Pass {
                 reads: reads.into_iter().map(Access::whole).collect(),
@@ -1204,7 +1346,13 @@ impl<'a> Lowering<'a> {
     /// A full-screen program: it reads the current copies and writes the
     /// others, which then flip; `final` draws into the swapchain image.
     fn full_screen_pass(&mut self, p: &Program, last: bool) {
-        let reads = self.reads(&[p], true);
+        let samplers = self.samplers(p, true);
+        let mut reads: Vec<ResourceId> = Vec::new();
+        for s in samplers.iter().flatten() {
+            if !reads.contains(&s.resource) {
+                reads.push(s.resource);
+            }
+        }
         let buffers = p.buffers.clone();
         let color = if last {
             vec![ColorTarget {
@@ -1230,11 +1378,27 @@ impl<'a> Lowering<'a> {
                 })
                 .collect()
         };
+        let engine = if last {
+            FINAL.to_owned()
+        } else {
+            format!("iris:{}", p.path())
+        };
+        self.passes.push(ProgramPass {
+            engine: engine.clone(),
+            draw: None,
+            programs: vec![PassProgram {
+                compiled: Arc::clone(&p.compiled),
+                fills: Vec::new(),
+                color: color.iter().map(|c| c.target.resource).collect(),
+                depth: None,
+                samplers,
+            }],
+        });
         self.push(
             Pass {
                 reads: reads.into_iter().map(Access::whole).collect(),
                 color,
-                ..named(p.path(), &format!("iris:{}", p.path()))
+                ..named(p.path(), &engine)
             },
             Some(p.span.clone()),
         );

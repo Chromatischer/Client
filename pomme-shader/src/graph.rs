@@ -26,6 +26,10 @@ pub enum Use {
     CopySrc,
     /// A copy's destination.
     CopyDst,
+    /// A depth texture as a copy's source.
+    DepthCopySrc,
+    /// A depth texture as a copy's destination.
+    DepthCopyDst,
     ColorAttachment,
     DepthAttachment,
     /// A depth attachment the pass only tests.
@@ -39,7 +43,11 @@ impl Use {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::ColorAttachment | Self::DepthAttachment | Self::StorageWrite | Self::CopyDst
+            Self::ColorAttachment
+                | Self::DepthAttachment
+                | Self::StorageWrite
+                | Self::CopyDst
+                | Self::DepthCopyDst
         )
     }
 }
@@ -113,6 +121,10 @@ const PROBES: [([u32; 2], [u32; 2]); 4] = [
     ([1366, 768], [1366, 768]),
 ];
 
+/// A frame size whose halves tell a mip, which rounds down, from a texture
+/// sized by the frame, which rounds up: only a blit copies between those.
+const ODD_PROBE: ([u32; 2], [u32; 2]) = ([1367, 769], [1921, 1081]);
+
 /// The description of a resource.
 pub fn texture(r: &Resource) -> &TextureDesc {
     match &r.kind {
@@ -122,6 +134,23 @@ pub fn texture(r: &Resource) -> &TextureDesc {
 
 fn is_depth(r: &Resource) -> bool {
     texture(r).format.is_depth()
+}
+
+/// Whether copying mip `from` into mip `to` is exact: one mip into another
+/// of the same format and size, texel for texel, with no filtering. `None`
+/// if `graph` lacks either.
+pub fn exact_copy(graph: &FrameGraph, from: Access, to: Access) -> Option<bool> {
+    let get = |a: Access| graph.resources.get(a.resource.0 as usize).map(texture);
+    let (a, b) = (get(from)?, get(to)?);
+    let extent = |d: &TextureDesc, mip: Option<u32>| -> Vec<[u32; 2]> {
+        let shrink = |v: u32| v.checked_shr(mip.unwrap_or(0)).unwrap_or(0).max(1);
+        PROBES
+            .iter()
+            .chain([&ODD_PROBE])
+            .map(|(screen, output)| d.size.resolve(*screen, *output).map(shrink))
+            .collect()
+    };
+    Some(a.format == b.format && extent(a, from.mip) == extent(b, to.mip))
 }
 
 /// The mips the compiler tracks for `d`, at least one.
@@ -260,16 +289,17 @@ impl Compiler<'_> {
     fn touches(&self, index: usize) -> Vec<Touch> {
         let pass = &self.graph.passes[index];
         let compute = matches!(pass.kind, PassKind::Compute { .. });
-        let mut out = Vec::new();
-        for a in &pass.reads {
-            let depth = self
-                .graph
+        let depth = |a: &Access| {
+            self.graph
                 .resources
                 .get(a.resource.0 as usize)
-                .is_some_and(is_depth);
+                .is_some_and(is_depth)
+        };
+        let mut out = Vec::new();
+        for a in &pass.reads {
             out.push(Touch {
                 access: *a,
-                usage: match (compute, depth) {
+                usage: match (compute, depth(a)) {
                     (false, false) => Use::ShaderRead,
                     (false, true) => Use::DepthRead,
                     (true, false) => Use::ComputeRead,
@@ -284,7 +314,11 @@ impl Compiler<'_> {
         if let PassKind::Copy { from, to } = pass.kind {
             out.push(Touch {
                 access: from,
-                usage: Use::CopySrc,
+                usage: if depth(&from) {
+                    Use::DepthCopySrc
+                } else {
+                    Use::CopySrc
+                },
                 read: true,
                 write: false,
                 slot: Slot::CopyFrom,
@@ -293,7 +327,11 @@ impl Compiler<'_> {
             // A copy covers its destination mip whole.
             out.push(Touch {
                 access: to,
-                usage: Use::CopyDst,
+                usage: if depth(&to) {
+                    Use::DepthCopyDst
+                } else {
+                    Use::CopyDst
+                },
                 read: false,
                 write: true,
                 slot: Slot::CopyTo,
@@ -476,24 +514,15 @@ impl Compiler<'_> {
     }
 
     /// A copy pass's source and destination formats, and whether it copies
-    /// one mip into another of the same format and size, texel for texel,
-    /// with no filtering; `None` for any other pass, or a copy naming a
-    /// resource the graph lacks (E0107).
+    /// exactly ([`exact_copy`]); `None` for any other pass, or a copy naming
+    /// a resource the graph lacks (E0107).
     fn copy_kind(&self, kind: &PassKind) -> Option<(Format, Format, bool)> {
         let PassKind::Copy { from, to } = kind else {
             return None;
         };
-        let get = |a: &Access| self.graph.resources.get(a.resource.0 as usize).map(texture);
-        let (a, b) = (get(from)?, get(to)?);
-        let extent = |d: &TextureDesc, mip: Option<u32>| -> Vec<[u32; 2]> {
-            let shrink = |v: u32| v.checked_shr(mip.unwrap_or(0)).unwrap_or(0).max(1);
-            PROBES
-                .iter()
-                .map(|(screen, output)| d.size.resolve(*screen, *output).map(shrink))
-                .collect()
-        };
-        let exact = a.format == b.format && extent(a, from.mip) == extent(b, to.mip);
-        Some((a.format, b.format, exact))
+        let exact = exact_copy(self.graph, *from, *to)?;
+        let format = |a: &Access| texture(self.resource(a.resource)).format;
+        Some((format(from), format(to), exact))
     }
 
     /// E0211: a pass reads and writes overlapping subresources. E0217: a

@@ -1,4 +1,4 @@
-use pomme_shader::graph::{Barrier, LoadOp, StoreOp, Use, compile};
+use pomme_shader::graph::{Barrier, LoadOp, StoreOp, Use, compile, exact_copy};
 use pomme_shader::ir::*;
 
 fn image(name: &str, format: Format, lifetime: Lifetime) -> Resource {
@@ -415,12 +415,12 @@ fn depth_copies_are_exact() {
             Barrier {
                 subresource: Access::whole(ResourceId(1)),
                 from: Use::DepthAttachment,
-                to: Use::CopySrc,
+                to: Use::DepthCopySrc,
             },
             Barrier {
                 subresource: Access::whole(ResourceId(2)),
                 from: Use::Undefined,
-                to: Use::CopyDst,
+                to: Use::DepthCopyDst,
             },
         ]
     );
@@ -469,4 +469,41 @@ fn unfilterable_copies_are_exact() {
     // A copy naming a resource the graph lacks is E0107, not a panic.
     graph.passes[1] = copy(9);
     assert_eq!(codes(&graph), ["E0107"]);
+}
+
+/// A mip rounds an odd size down where a texture sized by the frame rounds
+/// it up, so a copy between them isn't exact, whatever even frames say.
+#[test]
+fn a_mip_and_a_half_size_texture_differ() {
+    let half = |e: SizeExpr| SizeExpr::Mul(Box::new(e), Box::new(SizeExpr::Const(0.5)));
+    let graph = FrameGraph {
+        resources: vec![
+            texture(
+                "scene",
+                TextureDesc {
+                    mips: Mips::Count(2),
+                    ..TextureDesc::screen(Format::Rgba16Float)
+                },
+            ),
+            texture(
+                "half",
+                TextureDesc {
+                    size: Size {
+                        width: half(SizeExpr::ScreenWidth),
+                        height: half(SizeExpr::ScreenHeight),
+                    },
+                    ..TextureDesc::screen(Format::Rgba16Float)
+                },
+            ),
+        ],
+        ..FrameGraph::default()
+    };
+    let mip = |mip| Access {
+        mip: Some(mip),
+        ..Access::base(ResourceId(0))
+    };
+    let half = Access::base(ResourceId(1));
+    assert_eq!(exact_copy(&graph, mip(1), half), Some(false));
+    assert_eq!(exact_copy(&graph, mip(0), mip(0)), Some(true));
+    assert_eq!(exact_copy(&graph, half, Access::base(ResourceId(9))), None);
 }
