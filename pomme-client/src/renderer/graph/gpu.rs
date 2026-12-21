@@ -368,15 +368,7 @@ impl Gpu {
             let (size, mips) = sized(device, &resource.name, desc, frame.screen, frame.output)?;
             let format = texture_format(desc.format);
             let usage = usages(graph, ResourceId(index as u32));
-            // Copies are linear blits.
-            let filter = usage.contains(rhi::TextureUsages::COPY_SRC);
-            if !device.supports(format, usage, filter) {
-                return Err(format!(
-                    "this GPU can't use `{}` ({}) as the pack does",
-                    resource.name,
-                    desc.format.name()
-                ));
-            }
+            supported(device, graph, index)?;
             let texture = backend::Texture::try_new(
                 device,
                 &rhi::TextureDesc {
@@ -515,6 +507,33 @@ fn sized(
         ));
     }
     Ok((size, mips))
+}
+
+/// Whether the device can use graph-owned texture `index` as `graph`
+/// does; an error names it otherwise.
+fn supported(device: &backend::Device, graph: &FrameGraph, index: usize) -> Result<(), String> {
+    let resource = &graph.resources[index];
+    let ResourceKind::Texture(desc) = &resource.kind else {
+        return Ok(());
+    };
+    let usage = usages(graph, ResourceId(index as u32));
+    // Copies are linear blits.
+    let filter = usage.contains(rhi::TextureUsages::COPY_SRC);
+    if device.supports(texture_format(desc.format), usage, filter) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this GPU can't use `{}` ({}) as the pack does",
+            resource.name,
+            desc.format.name()
+        ))
+    }
+}
+
+/// Whether the device can use every texture `graph` owns as it does, so
+/// render passes and pipelines for them can be made.
+pub fn check_formats(device: &backend::Device, graph: &FrameGraph) -> Result<(), String> {
+    (0..graph.resources.len()).try_for_each(|index| supported(device, graph, index))
 }
 
 /// Whether every texture `graph` sizes by the frame can be made at render

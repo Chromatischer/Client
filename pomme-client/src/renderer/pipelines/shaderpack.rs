@@ -637,17 +637,20 @@ impl PackPrograms {
         .collect::<Result<_, _>>()?;
         let mut full_screen: [Vec<CompiledProgram>; Stage::ALL.len()] = Default::default();
         for stage in Stage::ALL {
-            if let Some(e) = cancelled() {
-                return Err(e);
-            }
             full_screen[stage as usize] = stage
                 .names()
                 .filter_map(|name| pack.program(dimension, &name).transpose())
                 .map(|t| {
+                    if let Some(e) = cancelled() {
+                        return Err(e);
+                    }
                     t.and_then(|t| shaderpack::compile(&t, Geometry::FullScreen, AlphaTest::OFF))
+                        .map_err(|e| e.to_string())
                 })
-                .collect::<Result<_, _>>()
-                .map_err(|e| e.to_string())?;
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(e) = cancelled() {
+            return Err(e);
         }
         let final_pass = pack
             .program(dimension, "final")
@@ -805,6 +808,7 @@ impl PackPrograms {
                 self.full_screen[stage].push(program);
             }
         }
+        cancelled()?;
         let layouts = self.layouts;
         self.final_pass = Some(build(
             device,
@@ -869,6 +873,11 @@ impl PackPrograms {
             geometry,
             buffers,
         )
+    }
+
+    /// The swapchain the final pass was made to draw into.
+    pub fn swapchain_targets(&self) -> rhi::backend::PipelineTargets {
+        self.swapchain_targets
     }
 
     /// Frees what the build made, which no frame drew with.

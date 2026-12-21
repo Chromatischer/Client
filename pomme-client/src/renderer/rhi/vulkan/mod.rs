@@ -114,31 +114,35 @@ pub struct PipelineCache {
 impl PipelineCache {
     /// A cache starting from `data`, which a cache of this device and driver
     /// saved; anything else starts it empty, as a driver may crash on
-    /// foreign or damaged data rather than refuse it.
-    pub fn new(device: &Device, data: &[u8]) -> Result<Self, String> {
-        let data = if pipeline_cache_fits(data, &device.identity) {
-            data
-        } else {
-            if !data.is_empty() {
-                tracing::info!("Discarding a pipeline cache another GPU or driver made");
-            }
-            &[]
-        };
+    /// foreign or damaged data rather than refuse it. Also says whether it
+    /// started from `data`.
+    pub fn new(device: &Device, data: &[u8]) -> Result<(Self, bool), String> {
+        let fits = pipeline_cache_fits(data, &device.identity);
+        if !fits && !data.is_empty() {
+            tracing::info!("Discarding a pipeline cache another GPU or driver made");
+        }
         let create = |data: &[u8]| {
             device.raw.create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo {
                     initial_data_size: data.len(),
-                    initial_data: data.as_ptr().cast(),
+                    initial_data: if data.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        data.as_ptr().cast()
+                    },
                     ..Default::default()
                 },
                 None,
             )
         };
         // A driver may still refuse data it wrote, as after an update.
-        let raw = create(data)
-            .or_else(|_| create(&[]))
-            .map_err(|e| format!("cannot make a pipeline cache: {e:?}"))?;
-        Ok(Self { raw })
+        let started = fits.then(|| create(data).ok()).flatten();
+        let used = started.is_some();
+        let raw = match started {
+            Some(raw) => raw,
+            None => create(&[]).map_err(|e| format!("cannot make a pipeline cache: {e:?}"))?,
+        };
+        Ok((Self { raw }, used && !data.is_empty()))
     }
 
     /// What the cache holds, to start a later one from.

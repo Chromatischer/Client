@@ -311,7 +311,27 @@ struct DistantAt {
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShaderPackExpect {
-    shader_pack: String,
+    shader_pack: PackState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PackState {
+    Off,
+    Building,
+    Drawing,
+    Failed,
+}
+
+impl PackState {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Building => "building",
+            Self::Drawing => "drawing",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// The grayscale glyph atlas holds at least `at_least` pages (Pomme-only).
@@ -1131,7 +1151,7 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
         }),
         Expect::ShaderPack(ShaderPackExpect { shader_pack }) => {
             let state = gfx.renderer.shader_pack_state();
-            ensure(state == shader_pack, || {
+            ensure(state == shader_pack.name(), || {
                 format!("the shader pack is {state}")
             })
         }

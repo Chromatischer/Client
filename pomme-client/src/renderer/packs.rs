@@ -118,6 +118,8 @@ struct Job {
     frames: u32,
     /// The dimension an Iris build is for.
     dimension: Option<String>,
+    /// The swapchain an Iris build's final pass draws into.
+    targets: Option<backend::PipelineTargets>,
 }
 
 impl Job {
@@ -125,6 +127,7 @@ impl Job {
     /// it is given.
     fn spawn(
         dimension: Option<String>,
+        targets: Option<backend::PipelineTargets>,
         work: impl FnOnce(&AtomicBool) -> Finished + Send + 'static,
     ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel();
@@ -148,6 +151,7 @@ impl Job {
             started: Instant::now(),
             frames: 0,
             dimension,
+            targets,
         })
     }
 
@@ -230,6 +234,7 @@ pub(super) struct IrisInputs {
 /// What activating an Iris build needs from the renderer.
 pub(super) struct IrisResources<'a> {
     pub extent: super::rhi::Extent,
+    pub swapchain_targets: backend::PipelineTargets,
     pub atlas: &'a super::chunk::atlas::TextureAtlas,
     pub lightmap: &'a super::pipelines::lightmap::Lightmap,
     pub block_ids: Option<&'a Arc<PackBlockIds>>,
@@ -300,7 +305,12 @@ impl Packs {
             native,
             state: State::Idle,
         };
-        if native {
+        let drawn = self.active.as_ref().is_some_and(|d| d.path == path);
+        if native && drawn {
+            // Selected again while it still draws, as after another pack
+            // was selected and dropped before it was built.
+            selected.state = State::Done;
+        } else if native {
             selected.state = self.spawn_native(device, path, swapchain);
         }
         self.selected = Some(selected);
@@ -315,12 +325,12 @@ impl Packs {
         let device = Arc::clone(device);
         let worker_path = path.to_path_buf();
         let cache_dir = self.cache_dir.clone();
-        let job = Job::spawn(None, move |cancel| {
+        let job = Job::spawn(None, None, move |cancel| {
             let path = worker_path;
             let started = Instant::now();
             let (built, mut stats) = match NativePack::load(&path) {
                 Ok(mut pack) => {
-                    let file = cache_file(cache_dir.as_deref(), &path, None, &device);
+                    let file = cache_file(cache_dir.as_deref(), &path, None, &device, cancel);
                     with_cache(&device, file, |cache| {
                         match pack.make_pipelines(&device, cache, swapchain, cancel) {
                             Ok(()) => Ok(pack),
@@ -348,15 +358,17 @@ impl Packs {
         }
     }
 
-    /// Starts building the selected Iris pack for `dimension` if nothing
-    /// draws or builds it for that dimension yet.
+    /// Starts building the selected Iris pack for `dimension` and the
+    /// swapchain `inputs` names, unless it draws there or a build for both
+    /// runs or waits. A build for another dimension or swapchain is dropped,
+    /// and so is any build once the pack draws for this dimension again.
     pub fn request_iris(
         &mut self,
         device: &Arc<backend::Device>,
         dimension: &str,
-        inputs: impl FnOnce() -> IrisInputs,
+        inputs: IrisInputs,
     ) {
-        let Some(selected) = &self.selected else {
+        let Some(selected) = &mut self.selected else {
             return;
         };
         if selected.native {
@@ -365,55 +377,84 @@ impl Packs {
         let drawn = self.active.as_ref().is_some_and(|drawing| {
             drawing.path == selected.path && drawing.dimension.as_deref() == Some(dimension)
         });
-        if drawn || !selected.state.wants(dimension) {
+        if drawn {
+            let state = std::mem::replace(&mut selected.state, State::Done);
+            self.drop_build(device, state);
+            return;
+        }
+        let IrisInputs {
+            swapchain_targets,
+            records_layout,
+        } = inputs;
+        let stale = match &selected.state {
+            State::Building(job) => job.targets != Some(swapchain_targets),
+            State::Ready { built, .. } => match &**built {
+                Built::Iris { programs, .. } => programs.swapchain_targets() != swapchain_targets,
+                Built::Native(_) => false,
+            },
+            _ => false,
+        };
+        if !stale && !selected.state.wants(dimension) {
             return;
         }
         let selected = self.selected.take().expect("checked above");
         self.drop_build(device, selected.state);
-        let IrisInputs {
-            swapchain_targets,
-            records_layout,
-        } = inputs();
         let path = selected.path.clone();
         let cache_dir = self.cache_dir.clone();
         let worker_device = Arc::clone(device);
         let worker_dimension = dimension.to_owned();
-        let job = Job::spawn(Some(dimension.to_owned()), move |cancel| {
-            let device = worker_device;
-            let dimension = worker_dimension;
-            let started = Instant::now();
-            let compiled = ShaderPack::open(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|files| {
-                    PackPrograms::compile(&files, &dimension, device.max_texture_size, cancel)
-                        .map(|compiled| (files, compiled))
-                });
-            let (built, mut stats) = match compiled {
-                Ok((files, compiled)) => {
-                    let file = cache_file(cache_dir.as_deref(), &path, Some(&dimension), &device);
-                    let (programs, stats) = with_cache(&device, file, |cache| {
-                        PackPrograms::build(
+        let job = Job::spawn(
+            Some(dimension.to_owned()),
+            Some(swapchain_targets),
+            move |cancel| {
+                let device = worker_device;
+                let dimension = worker_dimension;
+                let started = Instant::now();
+                let compiled =
+                    ShaderPack::open(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|files| {
+                            PackPrograms::compile(
+                                &files,
+                                &dimension,
+                                device.max_texture_size,
+                                cancel,
+                            )
+                            .map(|compiled| (files, compiled))
+                        });
+                let (built, mut stats) = match compiled {
+                    Ok((files, compiled)) => {
+                        let file = cache_file(
+                            cache_dir.as_deref(),
+                            &path,
+                            Some(&dimension),
                             &device,
-                            cache,
-                            compiled,
-                            swapchain_targets,
-                            records_layout,
                             cancel,
+                        );
+                        let (programs, stats) = with_cache(&device, file, |cache| {
+                            PackPrograms::build(
+                                &device,
+                                cache,
+                                compiled,
+                                swapchain_targets,
+                                records_layout,
+                                cancel,
+                            )
+                        });
+                        (
+                            programs.map(|programs| Built::Iris {
+                                files: Box::new(files),
+                                programs: Box::new(programs),
+                            }),
+                            stats,
                         )
-                    });
-                    (
-                        programs.map(|programs| Built::Iris {
-                            files: Box::new(files),
-                            programs: Box::new(programs),
-                        }),
-                        stats,
-                    )
-                }
-                Err(e) => (Err(e), BuildStats::default()),
-            };
-            stats.build = started.elapsed();
-            Finished { built, stats }
-        });
+                    }
+                    Err(e) => (Err(e), BuildStats::default()),
+                };
+                stats.build = started.elapsed();
+                Finished { built, stats }
+            },
+        );
         let state = match job {
             Ok(job) => State::Building(job),
             Err(error) => {
@@ -436,7 +477,8 @@ impl Packs {
             return;
         };
         if let State::Building(job) = &mut selected.state {
-            if job.started.elapsed() > BUILD_TIMEOUT {
+            let finished = job.poll();
+            if finished.is_none() && job.started.elapsed() > BUILD_TIMEOUT {
                 tracing::error!(
                     "Shader pack {} failed: it didn't build in {} s",
                     selected.name,
@@ -453,7 +495,7 @@ impl Packs {
                 self.deactivate(device);
                 return;
             }
-            let Some(finished) = job.poll() else {
+            let Some(finished) = finished else {
                 job.frames += 1;
                 return;
             };
@@ -479,6 +521,17 @@ impl Packs {
                     return;
                 }
             }
+        }
+        let State::Ready { built, .. } = &selected.state else {
+            return;
+        };
+        if matches!(&**built, Built::Iris { programs, .. }
+            if programs.swapchain_targets() != iris.swapchain_targets)
+        {
+            // Built for a swapchain since replaced: build again.
+            let state = std::mem::take(&mut selected.state);
+            self.drop_build(device, state);
+            return;
         }
         let State::Ready { built, .. } = &selected.state else {
             return;
@@ -584,6 +637,21 @@ impl Packs {
         self.deactivate(device);
     }
 
+    /// The swapchain's format changed: an Iris pack's final pass draws into
+    /// it, so the one drawing stops and one building is dropped, to be built
+    /// again. A native pack makes such pipelines again as it draws.
+    pub fn swapchain_changed(&mut self, device: &backend::Device) {
+        if let Some(Active::Iris(_)) = self.active() {
+            self.deactivate(device);
+        }
+        if let Some(selected) = &mut self.selected
+            && !selected.native
+        {
+            let state = std::mem::take(&mut selected.state);
+            self.drop_build(device, state);
+        }
+    }
+
     /// Stops the pack drawing after its frame failed to record; it builds
     /// again only once selected anew.
     pub fn fail_active(&mut self, device: &backend::Device, error: &str) {
@@ -645,10 +713,10 @@ impl Packs {
         }
     }
 
-    /// Stops every worker and frees everything, before the device goes. A
-    /// worker that doesn't stop in time keeps the device alive (see
-    /// `Context`'s drop), and what it built is left to the driver.
-    pub fn shut_down(&mut self, device: &backend::Device) {
+    /// Stops every worker and frees everything, before the device goes.
+    /// Returns whether every worker stopped: if one didn't, it may still use
+    /// the device and what it was given, so the caller must free neither.
+    pub fn shut_down(&mut self, device: &backend::Device) -> bool {
         if let Some(selected) = self.selected.take() {
             self.drop_build(device, selected.state);
         }
@@ -658,10 +726,8 @@ impl Packs {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.reap(device);
-        if !self.retired.is_empty() {
-            tracing::error!("A shader pack worker didn't stop; leaving it");
-        }
         self.deactivate(device);
+        self.retired.is_empty()
     }
 }
 
@@ -672,8 +738,9 @@ fn cache_file(
     pack: &Path,
     dimension: Option<&str>,
     device: &backend::Device,
+    cancel: &AtomicBool,
 ) -> Option<CacheFile> {
-    CacheFile::new(dir?, pack, dimension, &device.identity)
+    CacheFile::new(dir?, pack, dimension, &device.identity, cancel)
         .inspect_err(|e| tracing::warn!("No pipeline cache for {}: {e}", pack.display()))
         .ok()
 }
@@ -682,7 +749,8 @@ fn cache_file(
 const VULKAN_HEADER: usize = 32;
 
 /// Runs `build` with a pipeline cache started from `file`, then saves the
-/// cache to `file` if the build added to it.
+/// cache to `file` if the build succeeded and added to it, or the driver
+/// refused what the file held.
 fn with_cache<T>(
     device: &backend::Device,
     file: Option<CacheFile>,
@@ -697,12 +765,11 @@ fn with_cache<T>(
             .ok()
     });
     let started = Instant::now();
-    let built = build(cache.as_ref());
+    let built = build(cache.as_ref().map(|(cache, _)| cache));
     stats.pipelines = started.elapsed();
-    if let (Some(cache), Some(file)) = (cache, file) {
+    if let (Some((cache, used)), Some(file)) = (cache, file) {
         match cache.data(device) {
-            // Grown: the build compiled pipelines the cache didn't have.
-            Ok(data) if data.len() > loaded.len().max(VULKAN_HEADER) => {
+            Ok(data) if built.is_ok() && needs_saving(data.len(), loaded.len(), used) => {
                 stats.cache_saved = data.len();
                 if let Err(e) = file.save(&data) {
                     tracing::warn!("Cannot save {}: {e}", file.path().display());
@@ -716,12 +783,18 @@ fn with_cache<T>(
     (built, stats)
 }
 
+/// Whether a cache of `size` bytes, started from `loaded` bytes the driver
+/// `used` or refused, holds pipelines the file doesn't.
+fn needs_saving(size: usize, loaded: usize, used: bool) -> bool {
+    size > VULKAN_HEADER && (!used || size > loaded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn job(dimension: &str) -> Job {
-        Job::spawn(Some(dimension.to_owned()), |_| Finished {
+        Job::spawn(Some(dimension.to_owned()), None, |_| Finished {
             built: Err("no GPU here".to_owned()),
             stats: BuildStats::default(),
         })
@@ -745,6 +818,15 @@ mod tests {
             "a failure isn't retried every frame"
         );
         assert!(failed.wants(nether));
+    }
+
+    #[test]
+    fn a_cache_is_saved_when_it_grew_or_the_driver_refused_the_file() {
+        assert!(needs_saving(4096, 0, false), "a first build");
+        assert!(!needs_saving(VULKAN_HEADER, 0, false), "nothing compiled");
+        assert!(!needs_saving(4096, 4096, true), "all from the file");
+        assert!(needs_saving(5000, 4096, true), "more pipelines");
+        assert!(needs_saving(4000, 4096, false), "the driver refused it");
     }
 
     #[test]

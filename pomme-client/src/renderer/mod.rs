@@ -944,15 +944,19 @@ impl Renderer {
         };
         let device = &self.ctx.device;
         let (swapchain, chunks) = (&self.swapchain, &self.chunk_buffers);
-        self.packs
-            .request_iris(device, dimension, || packs::IrisInputs {
+        self.packs.request_iris(
+            device,
+            dimension,
+            packs::IrisInputs {
                 swapchain_targets: swapchain.targets(),
                 records_layout: chunks.records_layout(),
-            });
+            },
+        );
         self.packs.update(
             device,
             packs::IrisResources {
                 extent: self.swapchain.extent,
+                swapchain_targets: self.swapchain.targets(),
                 atlas: &self.atlas,
                 lightmap: &self.lightmap,
                 block_ids: self.pack_block_ids.as_ref(),
@@ -1260,23 +1264,22 @@ impl Renderer {
             .resize(&self.ctx.device, self.swapchain.extent);
         self.post_effects
             .resize(&self.ctx.device, self.swapchain.extent);
+        // An Iris pack's final pass draws into the swapchain's format: one
+        // drawing or building for the old one is built again.
+        if targets != old_targets {
+            self.packs.swapchain_changed(&self.ctx.device);
+        }
         // A native pack's bind groups name the old depth's view, and its
-        // textures the old size; one still building has made neither. An
-        // Iris pack's final pass draws into the swapchain's format.
-        let mut stale = false;
+        // textures the old size; one still building has made neither.
         match self.packs.active_mut() {
             Some(packs::Active::Native(pack)) => {
                 pack.swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
             }
-            Some(packs::Active::Iris(iris)) if targets == old_targets => {
+            Some(packs::Active::Iris(iris)) => {
                 iris.renderer
                     .resize(&self.ctx.device, self.swapchain.extent);
             }
-            Some(packs::Active::Iris(_)) => stale = true,
             None => {}
-        }
-        if stale {
-            self.packs.invalidate(&self.ctx.device);
         }
         self.menu_pipeline.set_blur_texture(
             &self.ctx.device,
@@ -3056,7 +3059,15 @@ impl Drop for Renderer {
         self.screenshot.destroy(&self.ctx.device);
         // Before anything a pack worker reads, such as the chunk store's
         // layout, goes.
-        self.packs.shut_down(&self.ctx.device);
+        if !self.packs.shut_down(&self.ctx.device) {
+            // A worker stuck in a translator or the driver may still use the
+            // device and the chunk store's layout: leave both, and all the
+            // rest, to the process's end. The extra reference keeps
+            // `Context`'s drop from destroying the device under it.
+            tracing::error!("A shader pack worker didn't stop; leaving the GPU device as it is");
+            std::mem::forget(Arc::clone(&self.ctx.device));
+            return;
+        }
         // Its record groups have the chunk store's layout.
         self.moving_block_buffers.destroy(&self.ctx.device);
         self.chunk_buffers.destroy(&self.ctx.device);

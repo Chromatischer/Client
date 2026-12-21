@@ -156,6 +156,9 @@ impl Executor {
             return Ok(());
         };
         let graph = &self.graph;
+        // Before a render pass is made for a format the device can't draw
+        // into, which would fail outright.
+        gpu::check_formats(device, graph)?;
         let format = |id: ResourceId| match &graph.resources.get(id.0 as usize)?.kind {
             ResourceKind::Engine { name, .. } => engine(name),
             ResourceKind::Texture(_) => None,

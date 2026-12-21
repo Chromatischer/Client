@@ -3,17 +3,26 @@
 //! restart, makes its pipelines from the cache rather than compiling them.
 //!
 //! Each pack has one file, and an Iris pack one per dimension, so the files
-//! stay as many as the packs used. A file holds the key it was saved under:
-//! this client build, the GPU and driver, the pack's files and options and
-//! the dimension. A file whose key differs is ignored and overwritten by
-//! the next save, so stale pipelines don't pile up. Vulkan keys each cached
-//! pipeline by everything that made it, so the key keeps the files small
-//! and fresh; what keeps a foreign cache from the driver is the device
-//! check, here and in [`backend::PipelineCache::new`].
+//! stay as many as the packs used; the folder is pruned to [`MAX_DIR_BYTES`].
+//! A file holds the key it was saved under: this client build, the GPU and
+//! driver, the pack's files and options and the dimension. A file whose key
+//! differs is ignored and overwritten by the next save, so stale pipelines
+//! don't pile up. Vulkan keys each cached pipeline by everything that made
+//! it, so the key keeps the files small and fresh; what keeps a foreign
+//! cache from the driver is the device check, here and in
+//! [`backend::PipelineCache::new`].
+//!
+//! Packs are untrusted: reading one for its key follows no links, skips
+//! hidden entries and anything but regular files, and stops at
+//! [`MAX_FILES`] files or [`MAX_PACK_BYTES`] bytes. A pack past a bound is
+//! built without a cache, not refused.
 
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::{fs, io};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -24,6 +33,17 @@ const MAGIC: &[u8; 8] = b"POMMEPC1";
 const HEADER: usize = 8 + 32 + 8 + 32;
 /// How deep a pack folder is read for its key.
 const MAX_DEPTH: u32 = 16;
+/// How many files of a pack, and how many bytes of them and its options
+/// file, are read for its key.
+const MAX_FILES: usize = 10_000;
+const MAX_PACK_BYTES: u64 = 256 << 20;
+/// The largest cache file loaded.
+const MAX_FILE_BYTES: u64 = 128 << 20;
+/// What the cache folder is pruned to, oldest files first.
+const MAX_DIR_BYTES: u64 = 512 << 20;
+const EXTENSION: &str = "vkcache";
+/// How much of a pack's name its file name keeps.
+const NAME_PREFIX: usize = 48;
 
 /// One pack's cache file and the key what it holds must have been saved
 /// under.
@@ -34,39 +54,59 @@ pub struct CacheFile {
 }
 
 impl CacheFile {
-    /// The file in `dir` for the pack at `pack` (a folder or a zip) built
-    /// for `dimension`. Reads the pack's files, and an Iris pack's options
-    /// file beside it, for the key.
+    /// The file in `dir` for the pack at `pack` (a folder or a zip): an Iris
+    /// pack built for `dimension`, or a native pack with none. Reads the
+    /// pack's files, and an Iris pack's options file beside it, for the
+    /// key, until `cancel` is set. A pack past a bound gives an error: it
+    /// builds without a cache.
     pub fn new(
         dir: &Path,
         pack: &Path,
         dimension: Option<&str>,
         device: &backend::DeviceIdentity,
+        cancel: &AtomicBool,
     ) -> io::Result<Self> {
-        let name = pack
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = pack.file_name().unwrap_or_default();
         let mut key = Sha256::new();
-        key.update(client_build().as_bytes());
+        field(&mut key, client_build().as_bytes());
         key.update(device.vendor_id.to_le_bytes());
         key.update(device.device_id.to_le_bytes());
         key.update(device.driver_version.to_le_bytes());
         key.update(device.pipeline_cache_uuid);
-        field(&mut key, dimension.unwrap_or_default().as_bytes());
-        hash_tree(&mut key, pack, "", 0)?;
-        // An Iris pack's option values, saved as OptiFine does.
-        match fs::read(pack.with_file_name(format!("{name}.txt"))) {
-            Ok(options) => field(&mut key, &options),
+        let slot = slot(name, dimension);
+        key.update(slot);
+        let mut budget = Budget {
+            files: 0,
+            bytes: 0,
+            cancel,
+        };
+        // The pack itself, which may be a link the player made; nothing
+        // inside it is followed.
+        if fs::metadata(pack)?.is_dir() {
+            hash_folder(&mut key, &mut budget, pack, Path::new(""), 0)?;
+        } else {
+            hash_file(&mut key, &mut budget, pack)?;
+        }
+        // An Iris pack's option values, saved beside it as OptiFine does.
+        let mut options = pack.as_os_str().to_owned();
+        options.push(".txt");
+        let options = PathBuf::from(options);
+        match fs::symlink_metadata(&options) {
+            Ok(meta) if meta.is_file() => hash_file(&mut key, &mut budget, &options)?,
+            Ok(_) => field(&mut key, b"not a file"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => field(&mut key, b""),
             Err(e) => return Err(e),
         }
-        let file = match dimension {
-            Some(dimension) => format!("{name}.{}.vkcache", file_safe(dimension)),
-            None => format!("{name}.vkcache"),
-        };
+        let prefix: String = name
+            .to_string_lossy()
+            .trim_start_matches('.')
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(NAME_PREFIX)
+            .collect();
+        let id = u64::from_le_bytes(slot[..8].try_into().expect("8 bytes"));
         Ok(Self {
-            path: dir.join(file_safe(&file)),
+            path: dir.join(format!("{prefix}-{id:016x}.{EXTENSION}")),
             key: key.finalize().into(),
         })
     }
@@ -78,44 +118,99 @@ impl CacheFile {
     /// What the file holds if it was saved under this key and is whole;
     /// nothing otherwise.
     pub fn load(&self) -> Vec<u8> {
-        let Ok(data) = fs::read(&self.path) else {
-            return Vec::new();
-        };
-        match self.payload(&data) {
-            Some(payload) => payload.to_vec(),
-            None => {
+        match self.read() {
+            Ok(Some(payload)) => payload,
+            Ok(None) => {
                 tracing::debug!("Ignoring {}: saved for another key", self.path.display());
+                Vec::new()
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                tracing::warn!("Cannot read {}: {e}", self.path.display());
                 Vec::new()
             }
         }
     }
 
-    fn payload<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
-        let (header, payload) = data.split_at_checked(HEADER)?;
-        let length = u64::from_le_bytes(header[40..48].try_into().ok()?);
-        (header[..8] == *MAGIC
-            && header[8..40] == self.key
-            && length == payload.len() as u64
-            && header[48..] == *Sha256::digest(payload))
-        .then_some(payload)
+    /// The payload, read only once the header says it is this key's and
+    /// the file is no bigger than a cache file can be.
+    fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        let mut file = File::open(&self.path)?;
+        let size = file.metadata()?.len();
+        if !(HEADER as u64..=MAX_FILE_BYTES).contains(&size) {
+            return Ok(None);
+        }
+        let mut header = [0; HEADER];
+        file.read_exact(&mut header)?;
+        let length = u64::from_le_bytes(header[40..48].try_into().expect("8 bytes"));
+        if header[..8] != *MAGIC || header[8..40] != self.key || length != size - HEADER as u64 {
+            return Ok(None);
+        }
+        let mut payload = Vec::with_capacity(length as usize);
+        file.take(length).read_to_end(&mut payload)?;
+        Ok(
+            (payload.len() as u64 == length && header[48..] == *Sha256::digest(&payload))
+                .then_some(payload),
+        )
     }
 
-    /// Writes `payload` under this key, by way of a temporary file so a
-    /// crash leaves the old file or the new one, never half of one.
+    /// Writes `payload` under this key through a temporary file of its own,
+    /// so a crash or another client saving the same pack leaves one whole
+    /// file, then prunes the folder.
     pub fn save(&self, payload: &[u8]) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut data = Vec::with_capacity(HEADER + payload.len());
-        data.extend_from_slice(MAGIC);
-        data.extend_from_slice(&self.key);
-        data.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        data.extend_from_slice(&Sha256::digest(payload));
-        data.extend_from_slice(payload);
-        let partial = self.path.with_extension("partial");
-        fs::write(&partial, &data)?;
-        fs::rename(&partial, &self.path)
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(MAGIC)?;
+        file.write_all(&self.key)?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(&Sha256::digest(payload))?;
+        file.write_all(payload)?;
+        file.persist(&self.path).map_err(|e| e.error)?;
+        prune(dir, &self.path, MAX_DIR_BYTES)
     }
+}
+
+/// Deletes the oldest cache files in `dir` but `keep` until they all take
+/// at most `limit` bytes.
+fn prune(dir: &Path, keep: &Path, limit: u64) -> io::Result<()> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_file() && path.extension() == Some(OsStr::new(EXTENSION)) {
+            files.push((meta.modified()?, meta.len(), path));
+        }
+    }
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    files.sort();
+    for (_, len, path) in files {
+        if total <= limit {
+            break;
+        }
+        if path != keep {
+            fs::remove_file(&path)?;
+            total -= len;
+        }
+    }
+    Ok(())
+}
+
+/// Which cache a pack's name and dimension (none for a native pack) have:
+/// different names and kinds get different files, whatever their
+/// characters.
+fn slot(name: &OsStr, dimension: Option<&str>) -> [u8; 32] {
+    let mut slot = Sha256::new();
+    field(&mut slot, name.as_encoded_bytes());
+    match dimension {
+        Some(dimension) => {
+            slot.update([1]);
+            field(&mut slot, dimension.as_bytes());
+        }
+        None => slot.update([0]),
+    }
+    slot.finalize().into()
 }
 
 /// Adds `bytes` to `key` with their length first, so fields can't run into
@@ -125,29 +220,78 @@ fn field(key: &mut Sha256, bytes: &[u8]) {
     key.update(bytes);
 }
 
-/// Adds the file at `path`, or every file below the folder at `path` in
-/// name order, with its path relative to the pack.
-fn hash_tree(key: &mut Sha256, path: &Path, relative: &str, depth: u32) -> io::Result<()> {
-    if !fs::metadata(path)?.is_dir() {
-        field(key, relative.as_bytes());
-        field(key, &fs::read(path)?);
-        return Ok(());
-    }
+/// What reading a pack for its key may still take.
+struct Budget<'a> {
+    files: usize,
+    bytes: u64,
+    cancel: &'a AtomicBool,
+}
+
+fn too_big(what: &str) -> io::Error {
+    io::Error::other(format!("the pack has too many {what} to key a cache by"))
+}
+
+/// Adds the regular files below the folder at `path`, in name order, each
+/// with its path below the pack; links, hidden entries and anything else
+/// are left out.
+fn hash_folder(
+    key: &mut Sha256,
+    budget: &mut Budget<'_>,
+    path: &Path,
+    relative: &Path,
+    depth: u32,
+) -> io::Result<()> {
     if depth >= MAX_DEPTH {
-        return Ok(());
+        return Err(too_big("folder levels"));
     }
-    let mut entries: Vec<_> = fs::read_dir(path)?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        if !name.as_encoded_bytes().starts_with(b".") {
+            entries.push(name);
+        }
+    }
     entries.sort();
     for name in entries {
-        let name = name.to_string_lossy();
-        hash_tree(
-            key,
-            &path.join(&*name),
-            &format!("{relative}/{name}"),
-            depth + 1,
-        )?;
+        let path = path.join(&name);
+        let relative = relative.join(&name);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            hash_folder(key, budget, &path, &relative, depth + 1)?;
+        } else if meta.is_file() {
+            field(key, relative.as_os_str().as_encoded_bytes());
+            hash_file(key, budget, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds the regular file at `path`, read in chunks within `budget`.
+fn hash_file(key: &mut Sha256, budget: &mut Budget<'_>, path: &Path) -> io::Result<()> {
+    if budget.cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::other("cancelled"));
+    }
+    budget.files += 1;
+    if budget.files > MAX_FILES {
+        return Err(too_big("files"));
+    }
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    budget.bytes += size;
+    if budget.bytes > MAX_PACK_BYTES {
+        return Err(too_big("bytes"));
+    }
+    key.update(size.to_le_bytes());
+    let mut buffer = [0; 64 << 10];
+    let mut left = size;
+    while left > 0 {
+        let chunk = left.min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..chunk])?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        key.update(&buffer[..read]);
+        left -= read as u64;
     }
     Ok(())
 }
@@ -173,19 +317,6 @@ fn client_build() -> &'static str {
     })
 }
 
-/// `name` with what a file name can't hold replaced.
-fn file_safe(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +327,7 @@ mod tests {
         driver_version: 7,
         pipeline_cache_uuid: [3; 16],
     };
+    static GO: AtomicBool = AtomicBool::new(false);
 
     fn pack(dir: &Path) -> PathBuf {
         let pack = dir.join("packs").join("my pack");
@@ -206,7 +338,7 @@ mod tests {
     }
 
     fn file(dir: &Path, pack: &Path, dimension: Option<&str>) -> CacheFile {
-        CacheFile::new(&dir.join("cache"), pack, dimension, &DEVICE).unwrap()
+        CacheFile::new(&dir.join("cache"), pack, dimension, &DEVICE, &GO).unwrap()
     }
 
     #[test]
@@ -214,7 +346,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pack = pack(dir.path());
         let cache = file(dir.path(), &pack, None);
-        assert!(cache.path().ends_with("cache/my_pack.vkcache"));
+        let name = cache.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("my_pack-") && name.ends_with(".vkcache"));
         assert!(cache.load().is_empty());
         cache.save(b"pipelines").unwrap();
         assert_eq!(file(dir.path(), &pack, None).load(), b"pipelines");
@@ -223,21 +356,31 @@ mod tests {
             driver_version: 8,
             ..DEVICE
         };
-        let moved = CacheFile::new(&dir.path().join("cache"), &pack, None, &other_device).unwrap();
+        let moved =
+            CacheFile::new(&dir.path().join("cache"), &pack, None, &other_device, &GO).unwrap();
         assert_eq!(moved.path(), cache.path());
         assert!(moved.load().is_empty(), "a driver update discards it");
 
         fs::write(pack.join("src/main.wgsl"), "fn main() { }").unwrap();
         assert!(file(dir.path(), &pack, None).load().is_empty(), "an edit");
+        // Hidden files and links aren't part of the pack.
+        let edited = file(dir.path(), &pack, None);
+        edited.save(b"again").unwrap();
+        fs::write(pack.join(".notes"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/dev/zero", pack.join("src/zero")).unwrap();
+        assert_eq!(file(dir.path(), &pack, None).load(), b"again");
     }
 
     #[test]
-    fn options_and_dimensions_key_their_own_caches() {
+    fn options_dimensions_and_kinds_key_their_own_caches() {
         let dir = tempfile::tempdir().unwrap();
         let pack = pack(dir.path());
         let overworld = file(dir.path(), &pack, Some("minecraft:overworld"));
         let nether = file(dir.path(), &pack, Some("minecraft:the_nether"));
+        let native = file(dir.path(), &pack, None);
         assert_ne!(overworld.path(), nether.path());
+        assert_ne!(overworld.path(), native.path());
         overworld.save(b"overworld").unwrap();
         nether.save(b"nether").unwrap();
         assert_eq!(overworld.load(), b"overworld");
@@ -248,7 +391,28 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_file_loads_nothing() {
+    fn names_that_read_alike_get_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["光影A", "测试A", "Pack (Low)", "Pack [Low]", "CON"]
+            .iter()
+            .map(|name| {
+                let pack = dir.path().join(name);
+                fs::write(&pack, name).unwrap();
+                file(dir.path(), &pack, None).path().to_path_buf()
+            })
+            .collect();
+        for (i, a) in paths.iter().enumerate() {
+            assert!(paths[i + 1..].iter().all(|b| a != b), "{a:?} is shared");
+        }
+        let long = dir.path().join("x".repeat(250));
+        fs::write(&long, "x").unwrap();
+        let cache = file(dir.path(), &long, Some("minecraft:overworld"));
+        assert!(cache.path().file_name().unwrap().len() < 80);
+        cache.save(b"long").unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_file_loads_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let pack = pack(dir.path());
         let cache = file(dir.path(), &pack, None);
@@ -264,16 +428,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_past_a_bound_or_a_cancelled_read_keys_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = pack(dir.path());
+        let mut deep = pack.clone();
+        for _ in 0..MAX_DEPTH {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let cache = dir.path().join("cache");
+        assert!(CacheFile::new(&cache, &pack, None, &DEVICE, &GO).is_err());
+        let cancelled = AtomicBool::new(true);
+        let zip = dir.path().join("p.zip");
+        fs::write(&zip, "PK").unwrap();
+        assert!(CacheFile::new(&cache, &zip, None, &DEVICE, &cancelled).is_err());
+    }
+
+    #[test]
+    fn the_folder_is_pruned_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            fs::write(dir.path().join(format!("{name}.vkcache")), [0; 100]).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(i as u64 + 1);
+            File::options()
+                .write(true)
+                .open(dir.path().join(format!("{name}.vkcache")))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        prune(dir.path(), &dir.path().join("a.vkcache"), 200).unwrap();
+        let left = |n: &str| dir.path().join(format!("{n}.vkcache")).exists();
+        assert!(left("a") && !left("b") && left("c"));
+    }
+
+    #[test]
     fn a_zipped_pack_keys_by_its_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("Pack v1.zip");
         fs::write(&zip, b"PK one").unwrap();
         let cache = file(dir.path(), &zip, Some("minecraft:the_end"));
-        assert!(
-            cache
-                .path()
-                .ends_with("cache/Pack_v1.zip.minecraft_the_end.vkcache")
-        );
         cache.save(b"x").unwrap();
         fs::write(&zip, b"PK two").unwrap();
         assert!(
