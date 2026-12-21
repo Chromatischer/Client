@@ -115,13 +115,16 @@ impl PackSource {
                 let mut dirs = vec![root.clone()];
                 // Each folder once, however symlinks lead back to it.
                 let mut seen = HashSet::new();
-                while let Some(dir) = dirs.pop() {
+                'walk: while let Some(dir) = dirs.pop() {
+                    if seen.len() >= MAX_FILES {
+                        break;
+                    }
                     if !std::fs::canonicalize(&dir).is_ok_and(|real| seen.insert(real)) {
                         continue;
                     }
                     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                         if files.len() >= MAX_FILES {
-                            break;
+                            break 'walk;
                         }
                         let path = entry.path();
                         if path.is_dir() {

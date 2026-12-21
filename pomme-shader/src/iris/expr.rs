@@ -115,9 +115,6 @@ impl Expr {
     /// Parses `text`, numbering its `smooth` calls from `smooth_slots`.
     pub fn parse(text: &str, smooth_slots: &mut usize) -> Result<Self, ExprError> {
         let tokens = lex(text)?;
-        if tokens.len() > MAX_TOKENS {
-            return Err(ExprError(format!("more than {MAX_TOKENS} tokens")));
-        }
         let mut parser = Parser {
             tokens,
             at: 0,
@@ -342,6 +339,9 @@ fn lex(text: &str) -> Result<Vec<Token>, ExprError> {
     let mut tokens = Vec::new();
     let mut rest = text.trim();
     while !rest.is_empty() {
+        if tokens.len() >= MAX_TOKENS {
+            return Err(ExprError(format!("more than {MAX_TOKENS} tokens")));
+        }
         let c = rest.chars().next().expect("not empty");
         let len = if c.is_ascii_digit()
             || (c == '.' && rest[1..].starts_with(|d: char| d.is_ascii_digit()))
@@ -696,5 +696,13 @@ mod tests {
         assert!(Expr::parse(&vec!["1"; 5000].join("+"), &mut slots).is_err());
         let fine = format!("{}1{}", "(".repeat(20), ")".repeat(20));
         assert!(Expr::parse(&fine, &mut slots).is_ok());
+    }
+
+    #[test]
+    fn lexing_stops_at_the_token_cap() {
+        // A million tokens would be refused only after all were made.
+        let long = "1+".repeat(500_000) + "1";
+        let error = Expr::parse(&long, &mut 0).unwrap_err();
+        assert!(error.0.contains("tokens"));
     }
 }
