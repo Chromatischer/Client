@@ -27,7 +27,7 @@ catalog = "1.0"              # the `pomme::*` modules the pack is written agains
 kind = "texture"
 format = "rgba16float"       # see the list below
 size = "screen / 2"          # "screen", "output", an expression, or [width, height]
-mips = 1                     # 1 to 16, or "full"; optional
+mips = 1                     # 1 to 16, or "full" for a fixed size; optional
 
 [[pass]]
 name = "bright"
@@ -68,6 +68,16 @@ Every resource is transient: undefined when the frame starts, kept while a
 later pass reads it. A target's first write in the frame discards what was
 there; a later one keeps it.
 
+`mips = "full"` needs a fixed size: on a texture sized by the frame, the
+chain's length changes with the window, and filling it needs `mips` passes,
+which arrive later. A window too small for a texture's mips, or a texture
+larger than the GPU makes, draws vanilla until the window changes again.
+
+Limits: 128 resources and 128 passes, 16 reads and 4 writes a pass, sizes
+nesting at most 32 parentheses, mips 0 to 15, and at most 65,535 workgroups
+per axis a dispatch. A pass can't be named `present`, which names the
+present pass.
+
 Two engine images can be read, not written:
 
 | Name | What it is |
@@ -90,7 +100,7 @@ A module imports what it uses with `#import`:
 `writes` (`texture_storage_2d<format, write>`), named after the resource;
 `pomme:scene` and `pomme:depth` are `scene` and `depth`. Pack modules are
 `pack::*` from `src/` (`src/lib/noise.wgsl` is `pack::lib::noise`). Pack
-shaders never declare `@group` or `@binding`.
+shaders never declare `@group`, `@binding` or `var<immediate>`.
 
 The catalog:
 
@@ -130,10 +140,10 @@ The catalog:
 | E0310 | a directive other than `#import` |
 | E0311 | modules import each other in a cycle |
 | E0402 | a shader uses a resource its pass doesn't read or write |
-| E0405 | a pack shader declares `@group` or `@binding` |
+| E0405 | a pack shader declares `@group`, `@binding` or `var<immediate>` |
 | E0407 | an entry point is missing, of another stage, or takes inputs the full-screen stage doesn't give |
 | E0408 | a full-screen shader's outputs don't match its color targets |
-| E0703 | the pack exceeds a loading limit |
+| E0703 | the pack exceeds a loading limit, or a symbolic link loops |
 
 `pomme-shader/tests/fixtures/native_broken` holds a pack per code with the
 finding it prints.

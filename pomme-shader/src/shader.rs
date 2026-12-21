@@ -2,7 +2,7 @@
 //! pack locations, checking entry points against their passes, and emitting
 //! SPIR-V with bounds checks.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::error::Error as _;
 
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
@@ -21,7 +21,8 @@ pub struct Validated {
 /// it could declare, for E0402.
 pub struct Context<'a> {
     pub pass: &'a str,
-    pub resources: &'a BTreeSet<String>,
+    /// `pack::pass` item names, with the name the manifest gives each.
+    pub resources: &'a BTreeMap<String, String>,
 }
 
 /// Parses and validates `composed`.
@@ -100,7 +101,7 @@ fn parse_error(
         && let Some((range, _)) = labels.first()
     {
         let name = composed.unmangle(&composed.text[range.clone()]);
-        if context.resources.contains(&name) {
+        if let Some(declared) = context.resources.get(&name) {
             let pass = context.pass;
             return Diagnostic::new(
                 "E0402",
@@ -108,7 +109,7 @@ fn parse_error(
             )
             .at(primary)
             .help(format!(
-                "add `\"{name}\"` to `reads` of pass `{pass}` and `#import pack::pass::{name}`"
+                "add `\"{declared}\"` to `reads` of pass `{pass}` and `#import pack::pass::{name}`"
             ));
         }
         return Diagnostic::new("E0301", format!("`{name}` is not defined"))

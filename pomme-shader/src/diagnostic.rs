@@ -31,7 +31,7 @@
 //! | E0310 | a preprocessor directive other than `#import` |
 //! | E0311 | modules import each other in a cycle |
 //! | E0402 | a shader uses a resource its pass doesn't declare |
-//! | E0405 | a pack shader declares `@group` or `@binding` |
+//! | E0405 | a pack shader declares `@group`, `@binding` or `var<immediate>` |
 //! | E0407 | an entry point is missing or has the wrong signature |
 //! | E0408 | a full-screen shader's outputs don't match its targets |
 //! | E0703 | a pack exceeds a loading limit |
@@ -211,7 +211,7 @@ fn excerpt(out: &mut String, span: &Span, files: &BTreeMap<String, String>) {
     let _ = writeln!(out, "{pad}--> {span}");
     let Some(line) = files
         .get(&span.file)
-        .and_then(|text| text.lines().nth(span.line as usize - 1))
+        .and_then(|text| text.lines().nth((span.line as usize).saturating_sub(1)))
     else {
         return;
     };
@@ -229,7 +229,7 @@ fn excerpt(out: &mut String, span: &Span, files: &BTreeMap<String, String>) {
     let _ = writeln!(
         out,
         "{pad} | {}{}",
-        " ".repeat(start as usize - 1),
+        " ".repeat((start as usize).saturating_sub(1)),
         "^".repeat(carets)
     );
 }

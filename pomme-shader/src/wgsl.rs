@@ -264,7 +264,8 @@ pub struct Library<'a> {
     /// The pass being compiled, for E0402.
     pub pass: &'a str,
     /// Every resource the manifest declares, for E0402.
-    pub resources: &'a BTreeSet<String>,
+    /// `pack::pass` item names with the name the manifest gives each.
+    pub resources: &'a BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -615,6 +616,20 @@ impl<'a> Composer<'a> {
             .at(Self::file_span(&text, pair[0].start..pair[1].end, &origin))
             .help("import engine inputs from `pomme::*` and pass resources from `pack::pass`"));
         }
+        // Push constants are the engine's: `pomme::pass` declares them.
+        if pack_file
+            && let Some(pair) = tokens.windows(3).find(|w| {
+                &source[w[0].start..w[0].end] == "var"
+                    && &source[w[1].start..w[1].end] == "<"
+                    && matches!(&source[w[2].start..w[2].end], "immediate" | "push_constant")
+            })
+        {
+            return Err(
+                Diagnostic::new("E0405", "pack shaders must not declare `var<immediate>`")
+                    .at(Self::file_span(&text, pair[0].start..pair[2].end, &origin))
+                    .help("import the pass's values from `pomme::pass`"),
+            );
+        }
         let mut names = exports.clone();
         names.extend(imports);
         self.modules.push(Module {
@@ -629,11 +644,11 @@ impl<'a> Composer<'a> {
     fn missing_item(&self, module: &str, item: &str, index: usize, at: Option<Span>) -> Diagnostic {
         if module == "pack::pass" {
             let pass = self.lib.pass;
-            return if self.lib.resources.contains(item) {
+            return if let Some(declared) = self.lib.resources.get(item) {
                 Diagnostic::new("E0402", format!("pass `{pass}` does not declare `{item}`"))
                     .at(at)
                     .help(format!(
-                        "add `\"{item}\"` to `reads` (or `writes`) of pass `{pass}`"
+                        "add `\"{declared}\"` to `reads` (or `writes`) of pass `{pass}`"
                     ))
             } else {
                 Diagnostic::new("E0303", format!("`pack::pass` of pass `{pass}` has no `{item}`, and the pack declares no resource `{item}`"))

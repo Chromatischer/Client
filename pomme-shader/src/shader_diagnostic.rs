@@ -274,6 +274,7 @@ pub(crate) fn sampling_uniformity(
                 composed,
                 module,
                 info,
+                followed: Default::default(),
             };
             if let Err(diagnostic) = check.block(
                 &point.function,
@@ -294,7 +295,15 @@ struct UniformSampling<'a> {
     composed: &'a Composed,
     module: &'a Module,
     info: &'a naga::valid::ModuleInfo,
+    /// Calls already followed: the callee, whether control flow had
+    /// diverged, and which arguments were uniform. A call graph that
+    /// reaches a function many ways is walked once per way it can differ.
+    followed: std::cell::RefCell<std::collections::HashSet<Followed>>,
 }
+
+/// A call [`UniformSampling`] followed: the callee, whether control flow had
+/// diverged, and which arguments were uniform.
+type Followed = (Handle<Function>, bool, Vec<bool>);
 
 impl UniformSampling<'_> {
     /// Respect explicit WGSL diagnostic filters for derivative uniformity.
@@ -408,6 +417,10 @@ impl UniformSampling<'_> {
                         .iter()
                         .map(|h| !varying(function, info, *h, uniform_arguments))
                         .collect();
+                    let key = (*callee, divergent.is_some(), arguments.clone());
+                    if !self.followed.borrow_mut().insert(key) {
+                        continue;
+                    }
                     self.block(
                         &self.module.functions[*callee],
                         &self.info[*callee],
@@ -433,8 +446,12 @@ pub(crate) fn assignment_types(
     destination: std::ops::Range<usize>,
     value: std::ops::Range<usize>,
 ) -> Option<(String, String)> {
+    if destination.start > value.end {
+        return None;
+    }
     let name = composed.text.get(destination.clone())?;
     let rhs = composed.text.get(value.clone())?;
+    // Both ends are char boundaries: `get` checked them.
     let prefix = format!("let pomme_diagnostic_value = {rhs}; ");
     let replacement = format!("{prefix}{name} = {name}");
     let expected_start = destination.start + prefix.len();
@@ -500,8 +517,24 @@ fn varying(
     expression: Handle<Expression>,
     uniform_arguments: &[bool],
 ) -> bool {
-    let varies = |h| varying(function, info, h, uniform_arguments);
-    match &function.expressions[expression] {
+    let mut memo = vec![None; function.expressions.len()];
+    varying_memo(function, info, expression, uniform_arguments, &mut memo)
+}
+
+/// [`varying`], each expression decided once: expressions form a DAG, and
+/// `let x1 = x0 + x0;` chains would otherwise take exponential time.
+fn varying_memo(
+    function: &Function,
+    info: &naga::valid::FunctionInfo,
+    expression: Handle<Expression>,
+    uniform_arguments: &[bool],
+    memo: &mut Vec<Option<bool>>,
+) -> bool {
+    if let Some(known) = memo[expression.index()] {
+        return known;
+    }
+    let mut varies = |h| varying_memo(function, info, h, uniform_arguments, memo);
+    let result = match &function.expressions[expression] {
         Expression::FunctionArgument(index) => !uniform_arguments
             .get(*index as usize)
             .copied()
@@ -530,5 +563,7 @@ fn varying(
             .flatten()
             .any(varies),
         _ => info[expression].uniformity.non_uniform_result.is_some(),
-    }
+    };
+    memo[expression.index()] = Some(result);
+    result
 }

@@ -3,4 +3,4 @@ error[E0402]: pass `draw` uses resource `scene` without declaring and importing 
   |
 4 |     return textureLoad(scene, vec2i(input.frag.xy), 0);
   |                        ^^^^^
-help: add `"scene"` to `reads` of pass `draw` and `#import pack::pass::scene`
+help: add `"pomme:scene"` to `reads` of pass `draw` and `#import pack::pass::scene`

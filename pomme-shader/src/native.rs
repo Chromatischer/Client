@@ -42,6 +42,15 @@ pub const ENGINE_DEPTH: &str = "depth";
 
 /// The most color targets a full-screen pass may have.
 const MAX_COLOR: usize = 8;
+/// The most passes and resources a pack may declare.
+const MAX_PASSES: usize = 128;
+const MAX_RESOURCES: usize = 128;
+/// The most textures a pass may sample and write: the sampled images and
+/// storage images every Vulkan device binds per stage.
+const MAX_READS: usize = 16;
+const MAX_WRITES: usize = 4;
+/// The deepest parentheses a size may nest.
+const MAX_NESTING: usize = 32;
 
 /// A pack read and compiled into its graph.
 #[derive(Clone, Debug)]
@@ -389,6 +398,20 @@ impl Manifest {
             None => Vec::new(),
         };
         r.unique(passes.iter().filter_map(|p| p.name.as_ref()), "passes");
+        for (count, most, what) in [
+            (resources.len(), MAX_RESOURCES, "resources"),
+            (passes.len(), MAX_PASSES, "passes"),
+        ] {
+            if count > most {
+                r.push(
+                    Diagnostic::new(
+                        "E0703",
+                        format!("the pack declares {count} {what}; at most {most} are allowed"),
+                    )
+                    .at(r.span(0..0)),
+                );
+            }
+        }
         Some(Self {
             id: id?,
             name: name?,
@@ -483,7 +506,17 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
             .and_then(|n| read_size(r, n, &t.span));
         let mips = match t.get("mips") {
             None => Some(Mips::Count(1)),
-            Some(n) if n.as_str() == Some("full") => Some(Mips::Full),
+            Some(n) if n.as_str() == Some("full") => match &size {
+                Some(size) if size.value.is_dynamic() => {
+                    let at = r.range(n, &t.span);
+                    r.invalid(
+                        &at,
+                        "`mips = \"full\"` on a texture sized by the frame needs `mips` passes, which this engine doesn't run yet; give a count",
+                    );
+                    None
+                }
+                _ => Some(Mips::Full),
+            },
             Some(n) => r.integer(n, &t.span, "mips").and_then(|m| {
                 if (1..=16).contains(&m.value) {
                     Some(Mips::Count(m.value as u32))
@@ -560,6 +593,8 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
         tokens: Vec<&'a str>,
         at: usize,
         axis: usize,
+        /// Open parentheses, capped so a pack can't overflow the stack.
+        depth: usize,
     }
     impl Parser<'_> {
         fn product(&mut self) -> Result<SizeExpr, String> {
@@ -589,8 +624,15 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
                 .ok_or("the size ends early")?;
             self.at += 1;
             Ok(match token {
+                "(" if self.depth >= MAX_NESTING => {
+                    return Err(format!(
+                        "the size nests more than {MAX_NESTING} parentheses"
+                    ));
+                }
                 "(" => {
+                    self.depth += 1;
                     let inner = self.product()?;
+                    self.depth -= 1;
                     if self.tokens.get(self.at) != Some(&")") {
                         return Err("`(` without `)`".to_owned());
                     }
@@ -628,6 +670,7 @@ fn size_expr(text: &str, axis: usize) -> Result<SizeExpr, String> {
         tokens,
         at: 0,
         axis,
+        depth: 0,
     };
     let expr = parser.product()?;
     match parser.tokens.get(parser.at) {
@@ -658,9 +701,18 @@ fn read_access(
         .and_then(|n| r.string(n, &span, "resource"))?;
     let mip = t.get("mip").and_then(|n| r.integer(n, &span, "mip"));
     if let Some(mip) = &mip
-        && mip.value < 0
+        && !(0..16).contains(&mip.value)
     {
-        r.invalid(&mip.span, "`mip` can't be negative");
+        r.push(
+            Diagnostic::new(
+                "E0214",
+                format!(
+                    "mip {} is out of range: a texture has at most 16",
+                    mip.value
+                ),
+            )
+            .at(r.span(mip.span.clone())),
+        );
         return None;
     }
     Some(AccessDecl {
@@ -721,10 +773,10 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
         let name = r
             .required(t, "name")
             .and_then(|n| r.string(n, &t.span, "name"))?;
-        if name.value.is_empty() || name.value.starts_with("pomme") {
+        if name.value.is_empty() || name.value.starts_with("pomme") || name.value == "present" {
             r.invalid(
                 &name.span,
-                "a pass name can't be empty or start with `pomme`",
+                "a pass name can't be empty, `present` or start with `pomme`",
             );
         }
         Some(name)
@@ -742,12 +794,18 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
     let reads = read_accesses(r, t, "reads");
     let writes = read_accesses(r, t, "writes");
     let color = read_accesses(r, t, "color");
+    // Entries, valid or not, so an invalid one isn't also reported missing.
+    let declared = |key: &str| {
+        t.get(key)
+            .and_then(|n| n.as_array())
+            .map_or(0, |items| items.len())
+    };
     let label = name
         .as_ref()
         .map_or("present", |n| n.value.as_str())
         .to_owned();
     match kind.value {
-        PassKindDecl::Fullscreen if color.is_empty() || color.len() > MAX_COLOR => {
+        PassKindDecl::Fullscreen if declared("color") == 0 || declared("color") > MAX_COLOR => {
             r.push(
                 Diagnostic::new(
                     "E0103",
@@ -756,10 +814,19 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
                 .at(r.span(t.span.clone())),
             );
         }
-        PassKindDecl::Compute if writes.is_empty() => {
+        PassKindDecl::Compute if declared("writes") == 0 => {
             r.push(
                 Diagnostic::new("E0103", format!("compute pass `{label}` needs `writes`"))
                     .at(r.span(t.span.clone())),
+            );
+        }
+        _ if reads.len() > MAX_READS || writes.len() > MAX_WRITES => {
+            r.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!("pass `{label}` reads {} and writes {} textures; at most {MAX_READS} and {MAX_WRITES} are allowed", reads.len(), writes.len()),
+                )
+                .at(r.span(t.span.clone())),
             );
         }
         _ => {}
@@ -1267,13 +1334,18 @@ impl Lowering<'_> {
         ok.then_some((text, bindings))
     }
 
-    /// Every name a pack shader could take from `pack::pass`, for E0402.
-    fn resource_names(&self) -> BTreeSet<String> {
-        self.manifest
-            .resources
-            .iter()
-            .map(|r| r.name.value.clone())
-            .chain(["scene".to_owned(), "depth".to_owned()])
+    /// Every name a pack shader could take from `pack::pass`, with the
+    /// name the manifest gives it, for E0402.
+    fn resource_names(&self) -> BTreeMap<String, String> {
+        [("scene", SCENE), ("depth", DEPTH)]
+            .into_iter()
+            .map(|(item, name)| (item.to_owned(), name.to_owned()))
+            .chain(
+                self.manifest
+                    .resources
+                    .iter()
+                    .map(|r| (r.name.value.clone(), r.name.value.clone())),
+            )
             .collect()
     }
 
@@ -1422,13 +1494,19 @@ impl Lowering<'_> {
             Encoding::Srgb => "color.rgb",
             Encoding::Linear => "linear_to_srgb(color.rgb)",
         };
+        // 32-bit float textures aren't filterable on every device.
+        let format = texture(&self.graph.resources[source.resource.0 as usize]).format;
+        let sampler = match format {
+            Format::R32Float | Format::Rg32Float | Format::Rgba32Float => "nearest_clamp",
+            _ => "linear_clamp",
+        };
         let text = format!(
             "#import pomme::fullscreen::Input\n\
              #import pomme::color::linear_to_srgb\n\
-             #import pomme::samplers::linear_clamp\n\
+             #import pomme::samplers::{sampler}\n\
              @group(1) @binding(0) var source: texture_2d<f32>;\n\
              @fragment fn present(input: Input) -> @location(0) vec4f {{\n\
-             \x20   let color = textureSampleLevel(source, linear_clamp, input.uv, 0.0);\n\
+             \x20   let color = textureSampleLevel(source, {sampler}, input.uv, 0.0);\n\
              \x20   return vec4f({encode}, 1.0);\n\
              }}\n"
         );
@@ -1459,7 +1537,7 @@ fn engine_shader(
 ) -> ShaderModule {
     let source = crate::source::MemorySource::new(BTreeMap::new()).expect("no files");
     let generated = BTreeMap::new();
-    let resources = BTreeSet::new();
+    let resources = BTreeMap::new();
     let library = Library {
         source: &source,
         generated: &generated,
@@ -1531,6 +1609,16 @@ mod tests {
         assert!(size_expr("screen +", 0).is_err());
         assert!(size_expr("screen screen", 0).is_err());
         assert!(size_expr("-1", 0).is_err());
+    }
+
+    /// Deep parentheses are refused before they can overflow the stack.
+    #[test]
+    fn size_nesting_is_capped() {
+        let deep = format!("{}screen{}", "(".repeat(10_000), ")".repeat(10_000));
+        let error = size_expr(&deep, 0).expect_err("too deep");
+        assert!(error.contains("parentheses"), "{error}");
+        let fine = format!("{}screen{}", "(".repeat(8), ")".repeat(8));
+        assert!(size_expr(&fine, 0).is_ok());
     }
 
     #[test]

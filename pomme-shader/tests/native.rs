@@ -278,3 +278,100 @@ fn diagnostics_render_like_rustc() {
             .all(|d| d.render(&files).starts_with("error[E01"))
     );
 }
+
+/// The codes a pack with `manifest` (after the header) and `src/main.wgsl`
+/// reports, or none if it builds.
+fn codes(manifest: &str, wgsl: &str) -> Vec<&'static str> {
+    let source = memory(&[
+        ("pomme-shader.toml", &format!("{HEADER}{manifest}")),
+        ("src/main.wgsl", wgsl),
+    ]);
+    match native::build(&source) {
+        Ok(_) => Vec::new(),
+        Err(d) => {
+            eprintln!("{}", native::render(&d, &source));
+            d.iter().map(|d| d.code).collect()
+        }
+    }
+}
+
+/// One full-screen pass into `output`, then the present pass.
+const DRAW: &str = r#"
+[resources.output]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[[pass]]
+name = "draw"
+kind = "fullscreen"
+module = "src/main.wgsl"
+entry = "main"
+color = ["output"]
+
+[[pass]]
+kind = "present"
+source = "output"
+"#;
+
+/// `let` chains that double their uses, and calls that fan out like a
+/// diamond, are explained in linear time: a pack can't hang the client.
+#[test]
+fn uniformity_checks_are_linear() {
+    let mut doubling = String::from(
+        "#import pomme::frame::frame\n@fragment fn main() -> @location(0) vec4f {\n    let x0 = frame.seconds;\n",
+    );
+    for i in 1..=48 {
+        doubling.push_str(&format!("    let x{i} = x{} + x{};\n", i - 1, i - 1));
+    }
+    doubling.push_str(
+        "    if (x48 > 0.0) {\n        return vec4f(1.0);\n    }\n    return vec4f(0.0);\n}\n",
+    );
+    assert_eq!(codes(DRAW, &doubling), Vec::<&str>::new());
+
+    let mut diamond = String::from("fn g48() -> f32 {\n    return 1.0;\n}\n");
+    for i in (0..48).rev() {
+        diamond.push_str(&format!(
+            "fn g{i}() -> f32 {{\n    return g{}() + g{}();\n}}\n",
+            i + 1,
+            i + 1
+        ));
+    }
+    diamond.push_str("@fragment fn main() -> @location(0) vec4f {\n    return vec4f(g0());\n}\n");
+    assert_eq!(codes(DRAW, &diamond), Vec::<&str>::new());
+}
+
+/// Push constants are the engine's.
+#[test]
+fn pack_push_constants_are_refused() {
+    let wgsl = "var<immediate> mine: array<vec4f, 64>;\n@fragment fn main() -> @location(0) vec4f {\n    return mine[0];\n}\n";
+    assert_eq!(codes(DRAW, wgsl), ["E0405"]);
+}
+
+const OK: &str = "@fragment fn main() -> @location(0) vec4f {\n    return vec4f(1.0);\n}\n";
+
+#[test]
+fn manifest_limits_and_ranges_are_checked() {
+    // A mip past what any texture has, which once wrapped around.
+    let far = DRAW.replace(
+        "color = [\"output\"]",
+        "color = [{ resource = \"output\", mip = 4294967296 }]",
+    );
+    assert_eq!(codes(&far, OK), ["E0214"]);
+    // A full chain on a texture sized by the frame.
+    let full = DRAW.replace("size = \"screen\"", "size = \"screen\"\nmips = \"full\"");
+    assert_eq!(codes(&full, OK), ["E0106"]);
+    // `present` names the present pass.
+    let named = DRAW.replace("name = \"draw\"", "name = \"present\"");
+    assert_eq!(codes(&named, OK), ["E0106"]);
+    // An invalid target is reported once, not also as missing.
+    let invalid = DRAW.replace("color = [\"output\"]", "color = [123]");
+    assert_eq!(codes(&invalid, OK), ["E0106"]);
+    // Too many reads for one pass.
+    let reads: Vec<String> = (0..17).map(|_| "\"pomme:scene\"".to_owned()).collect();
+    let many = DRAW.replace(
+        "color = [\"output\"]",
+        &format!("reads = [{}]\ncolor = [\"output\"]", reads.join(", ")),
+    );
+    assert_eq!(codes(&many, OK), ["E0703"]);
+}

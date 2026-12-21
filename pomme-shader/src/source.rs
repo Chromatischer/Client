@@ -149,7 +149,13 @@ fn walk(
             format!("the pack folder holds more than {MAX_FILES} files"),
         )
     };
-    if !visited.insert(dir.to_path_buf()) || visited.len() > MAX_FILES {
+    if !visited.insert(dir.to_path_buf()) {
+        return Err(Diagnostic::new(
+            "E0703",
+            format!("a symbolic link under `{prefix}` loops back into the pack"),
+        ));
+    }
+    if visited.len() > MAX_FILES {
         return Err(too_many());
     }
     let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -182,7 +188,7 @@ fn walk(
         }
         if target.is_dir() {
             walk(root, &target, &relative, files, visited)?;
-        } else {
+        } else if target.is_file() {
             files.push(relative);
         }
         if files.len() > MAX_FILES {
