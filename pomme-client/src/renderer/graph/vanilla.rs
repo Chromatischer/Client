@@ -251,7 +251,14 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
                 ));
             }
             ResourceKind::Texture(_) => {
-                b.graph.resources.push(resource.clone());
+                let mut resource = resource.clone();
+                // The history it is the last frame of came before it.
+                if let Lifetime::Previous(of) = &mut resource.lifetime {
+                    *of = *ids
+                        .get(of.0 as usize)
+                        .ok_or_else(|| format!("`{}` has no history", resource.name))?;
+                }
+                b.graph.resources.push(resource);
                 ResourceId(b.graph.resources.len() as u32 - 1)
             }
         };
@@ -564,6 +571,12 @@ impl PackGraphs {
             .short_of_memory(device, &self.pack, size, size)
     }
 
+    /// Forgets what the pack's textures keep between frames, which the GPU
+    /// must be done with.
+    pub fn reset(&mut self) {
+        self.textures.reset();
+    }
+
     pub fn has_textures(&self) -> bool {
         !self.textures.is_empty()
     }
@@ -833,6 +846,49 @@ mod tests {
         let hand = &plan.groups[pass(&plan, "hand").group.expect("it draws").0];
         assert_eq!(hand.color[0].load, Load::Keep);
         assert_eq!(hand.depth.map(|d| d.load), Some(Load::Clear(1.0)));
+    }
+
+    /// The history fixture's last frames follow their history textures into
+    /// every shape, whose graphs number resources differently, and are read
+    /// from whatever use the frame before left them in.
+    #[test]
+    fn history_joins_every_shape() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/ingame/fixtures/shaderpacks/pomme_history");
+        let source = pomme_shader::source::FolderSource::open(&path).expect("the fixture opens");
+        let pack = pomme_shader::native::build(&source)
+            .expect("the fixture builds")
+            .graph;
+        PackGraphs::native(pack.clone()).expect("every shape builds");
+        for distant in [false, true] {
+            let shape = Shape {
+                world: true,
+                native: true,
+                distant,
+                ..Shape::default()
+            };
+            let graph = with_pack(shape, Some(&pack)).expect("the pack joins");
+            let previous = id(&graph, "average.previous");
+            assert_eq!(
+                graph.resource(previous).lifetime,
+                Lifetime::Previous(id(&graph, "average"))
+            );
+            let compiled = compile(&graph).expect("the frame compiles");
+            let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
+            assert!(pass(&plan, "accumulate").transitions.contains(&Transition {
+                image: previous,
+                mip: None,
+                from: From::Entry,
+                to: Use::ShaderRead,
+            }));
+            // The strip keeps the columns this frame doesn't write.
+            let strip = id(&graph, "strip");
+            assert!(
+                plan.owned_final
+                    .iter()
+                    .any(|(r, _, usage)| (*r, *usage) == (strip, Use::ShaderRead))
+            );
+        }
     }
 
     /// Every shape a pack draws keeps the pack's textures at the same

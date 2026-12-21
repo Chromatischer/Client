@@ -1687,11 +1687,19 @@ impl CommandEncoder {
 
     /// Clears a depth `image` ([`TextureUse::DepthCopyDst`]) to `depth`.
     pub fn clear_depth(&self, image: TextureHandle, depth: f32) {
+        self.clear_depth_range(image, TextureRange::BASE, depth);
+    }
+
+    /// [`Self::clear_depth`] of `range`.
+    pub fn clear_depth_range(&self, image: TextureHandle, range: TextureRange, depth: f32) {
         self.cmd.clear_depth_stencil_image(
             image.image,
             TextureUse::DepthCopyDst.layout(),
             &vk::ClearDepthStencilValue { depth, stencil: 0 },
-            &[DEPTH_SUBRESOURCE_RANGE],
+            &[vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::Depth,
+                ..vk_range(range)
+            }],
         );
     }
 

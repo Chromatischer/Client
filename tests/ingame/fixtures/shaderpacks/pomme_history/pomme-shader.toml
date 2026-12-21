@@ -1,0 +1,80 @@
+# A native pack for tests: resources carried between frames. The scene is
+# drawn with strong noise and averaged over up to 64 frames through two
+# history textures, reprojected as the camera moves. The left quarter shows
+# one frame's noise, the middle the average, the right quarter how many
+# frames each pixel has averaged, black to white. The bottom strip is a
+# persistent texture that every frame writes one column of.
+format = 1
+id = "pomme_history"
+name = "Pomme history test"
+version = "0.1.0"
+catalog = "1.0"
+
+[resources.noisy]
+kind = "texture"
+format = "rgba16float"
+size = "screen"
+
+# The average so far, linear, and the frames in it.
+[resources.average]
+kind = "texture"
+format = "rgba16float"
+size = "screen"
+history = true
+
+# Each pixel's distance from the eye, to tell what it shows has changed.
+[resources.distance]
+kind = "texture"
+format = "r32float"
+size = "screen"
+clear = [-1.0, 0.0, 0.0, 0.0]
+history = true
+
+[resources.strip]
+kind = "texture"
+format = "rgba8unorm"
+size = [256, 1]
+clear = [0.0, 0.0, 0.25, 1.0]
+persistent = true
+
+[resources.final]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[[pass]]
+name = "noise"
+kind = "fullscreen"
+module = "src/noise.wgsl"
+entry = "noise"
+reads = ["pomme:scene"]
+color = ["noisy"]
+
+[[pass]]
+name = "accumulate"
+kind = "fullscreen"
+module = "src/accumulate.wgsl"
+entry = "accumulate"
+reads = ["pomme:depth", "noisy", "average.previous", "distance.previous"]
+color = ["average", "distance"]
+
+[[pass]]
+name = "tick"
+kind = "compute"
+module = "src/tick.wgsl"
+entry = "tick"
+reads = ["average"]
+writes = ["strip"]
+dispatch = [1, 1, 1]
+
+[[pass]]
+name = "show"
+kind = "fullscreen"
+module = "src/show.wgsl"
+entry = "show"
+reads = ["noisy", "average", "strip"]
+color = ["final"]
+
+[[pass]]
+kind = "present"
+source = "final"

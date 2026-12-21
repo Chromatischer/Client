@@ -20,6 +20,9 @@ pub fn describe(graph: &FrameGraph, compiled: &CompiledGraph) -> String {
         let lifetime = match r.lifetime {
             Lifetime::Transient => "transient",
             Lifetime::External => "external",
+            Lifetime::History { .. } => "history",
+            Lifetime::Previous(_) => "previous",
+            Lifetime::Persistent { .. } => "persistent",
         };
         let owner = match &r.kind {
             ResourceKind::Engine { .. } => " engine",

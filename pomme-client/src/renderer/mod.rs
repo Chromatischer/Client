@@ -1440,6 +1440,7 @@ impl Renderer {
 
     pub fn clear_chunk_meshes(&mut self) {
         self.wait_for_all_frames();
+        self.packs.reset();
         self.chunk_buffers.clear();
     }
 
@@ -2658,7 +2659,7 @@ impl Renderer {
                 }),
             ) => {
                 let moment = self.packs.clock.frame(std::time::Instant::now());
-                let shader_frame = native::NativePack::frame(frame, size, moment, view);
+                let shader_frame = pack.frame(frame, size, moment, view);
                 (Some(shader_frame), None, pack.graphs().get(shape))
             }
             Some(Taken::Pack(Drawing {
@@ -2773,6 +2774,8 @@ impl Renderer {
             near,
             origin: self.camera.anchor().as_ivec3().to_array(),
             far,
+            // The pack fills in the last frame's.
+            ..Default::default()
         }
     }
 

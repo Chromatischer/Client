@@ -564,3 +564,91 @@ fn sizes_that_only_nearly_match_are_no_exact_copy() {
     assert_eq!(exact(wide(1), base(6)), Some(true));
     assert_eq!(exact(wide(0), base(6)), Some(false));
 }
+
+fn carried(name: &str, lifetime: Lifetime) -> Resource {
+    Resource {
+        lifetime,
+        ..texture(name, TextureDesc::screen(Format::Rgba16Float))
+    }
+}
+
+const NOTHING: ClearValue = ClearValue::Color([0.0; 4]);
+
+/// A frame that blends its light with the last frame's.
+fn accumulating() -> FrameGraph {
+    let mut graph = frame(vec![
+        Pass {
+            reads: vec![Access::whole(ResourceId(3))],
+            color: vec![color(2, None)],
+            ..Pass::engine("accumulate")
+        },
+        drawing("draw", CLEAR, CLEAR_DEPTH),
+    ]);
+    graph.resources.extend([
+        carried("light", Lifetime::History { clear: NOTHING }),
+        carried("light.previous", Lifetime::Previous(ResourceId(2))),
+        carried("exposure", Lifetime::Persistent { clear: NOTHING }),
+    ]);
+    graph
+}
+
+/// A history texture starts the frame undefined, so its first write
+/// discards, and is stored for the next frame though no pass reads it. Its
+/// last frame is there before any pass writes, and is another texture.
+#[test]
+fn a_history_texture_is_kept_for_the_next_frame() {
+    let compiled = compile(&accumulating()).expect("it compiles");
+    let pass = &compiled.passes[0];
+    assert_eq!(pass.color[0].load, LoadOp::Discard);
+    assert_eq!(pass.color[0].store, StoreOp::Store);
+    assert_eq!(
+        compiled.final_uses[2..4],
+        [Use::ColorAttachment, Use::ShaderRead]
+    );
+    assert!(pass.barriers.contains(&Barrier {
+        subresource: Access::whole(ResourceId(3)),
+        from: Use::Undefined,
+        to: Use::ShaderRead,
+    }));
+}
+
+/// A history texture holds nothing of this frame before a pass writes it,
+/// and nothing writes the last frame's.
+#[test]
+fn history_is_written_before_it_is_read_and_the_past_is_read_only() {
+    let mut early = accumulating();
+    early.passes[0].reads = vec![Access::whole(ResourceId(2))];
+    early.passes[0].color = vec![color(0, CLEAR)];
+    let errors = compile(&early).expect_err("read before written");
+    assert_eq!(errors[0].code, "E0207");
+    assert!(
+        errors[0]
+            .notes
+            .iter()
+            .any(|n| n.message.contains("light.previous"))
+    );
+
+    let mut past = accumulating();
+    past.passes[0].reads.clear();
+    past.passes[0].color = vec![color(3, None)];
+    assert_eq!(codes(&past), ["E0212"]);
+}
+
+/// A persistent texture is readable from the start, and a write keeps what
+/// it doesn't cover.
+#[test]
+fn a_persistent_texture_goes_on() {
+    let mut graph = accumulating();
+    graph.passes[0].reads.push(Access::whole(ResourceId(4)));
+    graph.passes.push(Pass {
+        writes: vec![Access::base(ResourceId(4))],
+        ..Pass::engine("adapt")
+    });
+    graph.passes.push(Pass {
+        color: vec![color(4, None)],
+        ..Pass::engine("mark")
+    });
+    let compiled = compile(&graph).expect("it compiles");
+    let mark = &compiled.passes[3].color[0];
+    assert_eq!((mark.load, mark.store), (LoadOp::Keep, StoreOp::Store));
+}

@@ -50,13 +50,59 @@ impl ShaderFrame {
     }
 }
 
+/// Group 1 of a pass, over the textures it reads and writes, for either of
+/// the turns [`Textures`]'s history resources take.
+#[derive(Default)]
+struct PassGroup {
+    turns: [Option<(Vec<backend::BindingResource>, backend::BindGroup)>; 2],
+}
+
+impl PassGroup {
+    /// Makes the group of `turn` over `resources` if it isn't. Replacing
+    /// one waits for the GPU unless `idle` says the frame already has.
+    fn bind(
+        &mut self,
+        device: &backend::Device,
+        layout: backend::BindGroupLayout,
+        turn: usize,
+        resources: Vec<backend::BindingResource>,
+        idle: &mut bool,
+    ) {
+        let slot = &mut self.turns[turn];
+        if slot.as_ref().is_some_and(|(r, _)| *r == resources) {
+            return;
+        }
+        if let Some((_, old)) = slot.take() {
+            // The previous frames may still sample through it.
+            if !std::mem::replace(idle, true) {
+                device.wait_idle();
+            }
+            old.destroy(device);
+        }
+        let bindings: Vec<(u32, backend::BindingResource)> =
+            (0..).zip(resources.iter().copied()).collect();
+        let group = device.create_bind_group(layout, &bindings);
+        *slot = Some((resources, group));
+    }
+
+    fn get(&self, turn: usize) -> Option<backend::BindGroup> {
+        self.turns[turn].as_ref().map(|(_, group)| *group)
+    }
+
+    fn destroy(&mut self, device: &backend::Device) {
+        for (_, group) in self.turns.iter_mut().filter_map(Option::take) {
+            group.destroy(device);
+        }
+    }
+}
+
 /// A full-screen or compute pass's GPU objects.
 struct ShaderPass {
     pipeline: Pipeline,
     layout: backend::PipelineLayout,
     /// Group 1: the pass's reads, then its writes.
     group_layout: backend::BindGroupLayout,
-    group: Option<(Vec<backend::BindingResource>, backend::BindGroup)>,
+    group: PassGroup,
     /// The color formats a full-screen pipeline was made for.
     formats: Vec<backend::Format>,
 }
@@ -79,7 +125,7 @@ struct EngineGroup {
 /// class it draws.
 struct GeometryPass {
     group_layout: backend::BindGroupLayout,
-    group: Option<(Vec<backend::BindingResource>, backend::BindGroup)>,
+    group: PassGroup,
     draws: Vec<ClassPipeline>,
     /// The color formats the pipelines were made for.
     formats: Vec<backend::Format>,
@@ -114,6 +160,8 @@ struct SourceLayouts {
 pub struct Gpu {
     /// The [`Textures::generation`] the bind groups name views of.
     generation: u64,
+    /// The [`Textures::turn`] this frame draws.
+    turn: usize,
     /// Group 0's layout, which every shader pass's pipeline layout starts
     /// with.
     engine_layout: Option<backend::BindGroupLayout>,
@@ -208,6 +256,7 @@ impl Gpu {
             self.forget_groups(device);
             self.generation = textures.generation();
         }
+        self.turn = textures.turn();
         let engine_format = |id| view(id).map(|(_, format)| format);
         let view = |a: Access| match (owned(a.resource), a.mip) {
             (Some(index), Some(mip)) => textures.mip(index, mip).map(|v| v.texture),
@@ -302,23 +351,9 @@ impl Gpu {
             let Some(shader_pass) = self.passes[index].as_mut() else {
                 continue;
             };
-            if shader_pass
-                .group
-                .as_ref()
-                .is_none_or(|(r, _)| *r != resources)
-            {
-                if let Some((_, old)) = shader_pass.group.take() {
-                    // The previous frames may still sample through it.
-                    if !std::mem::replace(&mut idle, true) {
-                        device.wait_idle();
-                    }
-                    old.destroy(device);
-                }
-                let bindings: Vec<(u32, backend::BindingResource)> =
-                    (0..).zip(resources.iter().copied()).collect();
-                let group = device.create_bind_group(shader_pass.group_layout, &bindings);
-                shader_pass.group = Some((resources, group));
-            }
+            let layout = shader_pass.group_layout;
+            let group = &mut shader_pass.group;
+            group.bind(device, layout, self.turn, resources, &mut idle);
         }
         Ok(())
     }
@@ -343,19 +378,9 @@ impl Gpu {
         let Some(Some(geometry)) = self.geometry.get_mut(index) else {
             return Ok(());
         };
-        if geometry.group.as_ref().is_none_or(|(r, _)| *r != resources) {
-            if let Some((_, old)) = geometry.group.take() {
-                // The previous frames may still sample through it.
-                if !std::mem::replace(idle, true) {
-                    device.wait_idle();
-                }
-                old.destroy(device);
-            }
-            let bindings: Vec<(u32, backend::BindingResource)> =
-                (0..).zip(resources.iter().copied()).collect();
-            let group = device.create_bind_group(geometry.group_layout, &bindings);
-            geometry.group = Some((resources, group));
-        }
+        let layout = geometry.group_layout;
+        let group = &mut geometry.group;
+        group.bind(device, layout, self.turn, resources, idle);
         Ok(())
     }
 
@@ -367,7 +392,7 @@ impl Gpu {
         else {
             return Vec::new();
         };
-        let Some((_, group)) = &pass.group else {
+        let Some(group) = pass.group.get(self.turn) else {
             return Vec::new();
         };
         pass.draws
@@ -376,7 +401,7 @@ impl Gpu {
                 let binding = PackBinding {
                     pipeline: d.pipeline,
                     variant: d.variant,
-                    sets: [engine.groups[in_flight], *group, empty],
+                    sets: [engine.groups[in_flight], group, empty],
                 };
                 (d.class, binding)
             })
@@ -389,14 +414,10 @@ impl Gpu {
     /// with them.
     pub fn forget_groups(&mut self, device: &backend::Device) {
         for pass in self.passes.iter_mut().flatten() {
-            if let Some((_, group)) = pass.group.take() {
-                group.destroy(device);
-            }
+            pass.group.destroy(device);
         }
         for pass in self.geometry.iter_mut().flatten() {
-            if let Some((_, group)) = pass.group.take() {
-                group.destroy(device);
-            }
+            pass.group.destroy(device);
         }
     }
 
@@ -411,11 +432,12 @@ impl Gpu {
         let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
             return;
         };
-        let (Pipeline::Render(pipeline), Some((_, group))) = (&pass.pipeline, &pass.group) else {
+        let (Pipeline::Render(pipeline), Some(group)) = (&pass.pipeline, pass.group.get(self.turn))
+        else {
             return;
         };
         render.set_pipeline(pipeline);
-        render.set_bind_groups(0, &[engine.groups[in_flight], *group]);
+        render.set_bind_groups(0, &[engine.groups[in_flight], group]);
         render.set_push_constants(
             rhi::ShaderStages::FRAGMENT,
             0,
@@ -437,7 +459,9 @@ impl Gpu {
         let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
             return;
         };
-        let (Pipeline::Compute(pipeline), Some((_, group))) = (&pass.pipeline, &pass.group) else {
+        let (Pipeline::Compute(pipeline), Some(group)) =
+            (&pass.pipeline, pass.group.get(self.turn))
+        else {
             return;
         };
         let Some(counts) = dispatch_counts(graph, index, frame) else {
@@ -445,7 +469,7 @@ impl Gpu {
         };
         encoder.dispatch_groups(
             pipeline,
-            &[engine.groups[frame.in_flight], *group],
+            &[engine.groups[frame.in_flight], group],
             &catalog::pass_constants(target),
             counts,
         );
@@ -728,7 +752,7 @@ impl ShaderPass {
                 pipeline,
                 layout,
                 group_layout,
-                group: None,
+                group: PassGroup::default(),
                 formats,
             }),
             Err(e) => {
@@ -739,14 +763,12 @@ impl ShaderPass {
         }
     }
 
-    fn destroy(self, device: &backend::Device) {
+    fn destroy(mut self, device: &backend::Device) {
         match self.pipeline {
             Pipeline::Render(p) => p.destroy(device),
             Pipeline::Compute(p) => p.destroy(device),
         }
-        if let Some((_, group)) = self.group {
-            group.destroy(device);
-        }
+        self.group.destroy(device);
         self.layout.destroy(device);
         self.group_layout.destroy(device);
     }
@@ -878,7 +900,7 @@ impl GeometryPass {
         let entries = read_entries(pass.reads.len());
         let mut made = Self {
             group_layout: backend::create_bind_group_layout(device, &entries),
-            group: None,
+            group: PassGroup::default(),
             draws: Vec::new(),
             formats,
         };
@@ -965,7 +987,7 @@ impl GeometryPass {
         Ok(made)
     }
 
-    fn destroy(self, device: &backend::Device) {
+    fn destroy(mut self, device: &backend::Device) {
         for draw in self.draws {
             draw.pipeline.destroy(device);
             if let Some(variant) = draw.variant {
@@ -973,9 +995,7 @@ impl GeometryPass {
             }
             draw.layout.destroy(device);
         }
-        if let Some((_, group)) = self.group {
-            group.destroy(device);
-        }
+        self.group.destroy(device);
         self.group_layout.destroy(device);
     }
 }

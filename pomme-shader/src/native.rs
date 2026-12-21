@@ -186,8 +186,20 @@ struct ResourceDecl {
     format: Spanned<Format>,
     size: Spanned<Size>,
     mips: Mips,
-    /// What the first pass to draw into it each frame clears it to.
+    /// What the first pass to draw into it each frame clears it to; for a
+    /// carried texture, also what it holds before the first frame.
     clear: Option<ClearValue>,
+    carry: Carry,
+}
+
+/// What a resource keeps from frame to frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Carry {
+    Nothing,
+    /// `history = true`: the last frame's contents, read as `<name>.previous`.
+    History,
+    /// `persistent = true`: one texture every frame goes on with.
+    Persistent,
 }
 
 /// A geometry program: the functions a geometry pass draws its classes
@@ -288,15 +300,13 @@ struct Manifest {
 
 /// Keys of the native format this engine doesn't read yet, with what
 /// brings them.
-const LATER: [(&str, &str); 14] = [
+const LATER: [(&str, &str); 12] = [
     ("options", "pack options"),
     ("ui", "pack options"),
     ("views", "shadow views"),
     ("undrawn", "warnings for undrawn geometry"),
     ("engine", "engine settings"),
     ("materials", "material tables"),
-    ("persistent", "history resources"),
-    ("history", "history resources"),
     ("blend", "blend overrides"),
     ("features", "device features"),
     ("dimensions", "pack options"),
@@ -462,8 +472,13 @@ impl Manifest {
             None => Vec::new(),
         };
         r.unique(passes.iter().filter_map(|p| p.name.as_ref()), "passes");
+        // A history resource is two textures.
+        let textures = resources
+            .iter()
+            .map(|d| 1 + usize::from(d.carry == Carry::History))
+            .sum();
         for (count, most, what) in [
-            (resources.len(), MAX_RESOURCES, "resources"),
+            (textures, MAX_RESOURCES, "resources"),
             (passes.len(), MAX_PASSES, "passes"),
             (programs.len(), MAX_PROGRAMS, "programs"),
         ] {
@@ -535,7 +550,19 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
                 .help("use letters, digits and `_`, not starting with a digit, `__` or `pomme`, and not a WGSL keyword"),
             );
         }
-        later_keys(r, &t, &["kind", "format", "size", "mips", "clear"]);
+        later_keys(
+            r,
+            &t,
+            &[
+                "kind",
+                "format",
+                "size",
+                "mips",
+                "clear",
+                "history",
+                "persistent",
+            ],
+        );
         if let Some(kind) = r
             .required(&t, "kind")
             .and_then(|n| r.choice(n, &t.span, "kind", &[("texture", true), ("buffer", false)]))
@@ -596,6 +623,19 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
             (Some(n), Some(format)) => read_clear(r, n, &t.span, format.value).map(Some),
             _ => Some(None),
         };
+        let mut flag = |key: &str| t.get(key).and_then(|n| r.boolean(n, &t.span, key));
+        let carry = match (flag("history"), flag("persistent")) {
+            (Some(h), Some(p)) if h.value && p.value => {
+                r.invalid(
+                    &p.span,
+                    "a resource is `history` or `persistent`, not both: a history texture already keeps the last frame's contents",
+                );
+                Carry::Nothing
+            }
+            (Some(h), _) if h.value => Carry::History,
+            (_, Some(p)) if p.value => Carry::Persistent,
+            _ => Carry::Nothing,
+        };
         if let (Some(format), Some(size), Some(mips), Some(clear)) = (format, size, mips, clear) {
             out.push(ResourceDecl {
                 name,
@@ -603,6 +643,7 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
                 size,
                 mips,
                 clear,
+                carry,
             });
         }
     }
@@ -1219,21 +1260,24 @@ impl Lowering<'_> {
 
     fn lower(&mut self) {
         for r in &self.manifest.resources {
-            self.ids.insert(
-                r.name.value.clone(),
-                ResourceId(self.graph.resources.len() as u32),
-            );
-            self.graph.resources.push(Resource {
-                name: r.name.value.clone(),
-                kind: ResourceKind::Texture(TextureDesc {
-                    format: r.format.value,
-                    dimension: Dimension::D2,
-                    size: r.size.value.clone(),
-                    layers: 1,
-                    mips: r.mips,
-                }),
-                lifetime: Lifetime::Transient,
+            let kind = ResourceKind::Texture(TextureDesc {
+                format: r.format.value,
+                dimension: Dimension::D2,
+                size: r.size.value.clone(),
+                layers: 1,
+                mips: r.mips,
             });
+            let name = r.name.value.clone();
+            let clear = r.clear.unwrap_or(empty(r.format.value));
+            let lifetime = match r.carry {
+                Carry::Nothing => Lifetime::Transient,
+                Carry::History => Lifetime::History { clear },
+                Carry::Persistent => Lifetime::Persistent { clear },
+            };
+            let id = self.declare(name.clone(), kind.clone(), lifetime);
+            if r.carry == Carry::History {
+                self.declare(previous(&name), kind, Lifetime::Previous(id));
+            }
         }
         let passes = &self.manifest.passes;
         match passes
@@ -1263,8 +1307,20 @@ impl Lowering<'_> {
         }
     }
 
+    /// Adds a texture of the pack under `name`.
+    fn declare(&mut self, name: String, kind: ResourceKind, lifetime: Lifetime) -> ResourceId {
+        let id = ResourceId(self.graph.resources.len() as u32);
+        self.ids.insert(name.clone(), id);
+        self.graph.resources.push(Resource {
+            name,
+            kind,
+            lifetime,
+        });
+        id
+    }
+
     /// The graph resource `access` names. `write` refuses the engine's
-    /// images, which packs only read.
+    /// images and the last frame's textures, which packs only read.
     fn resolve(&mut self, access: &AccessDecl, pass: &PassDecl, write: bool) -> Option<Access> {
         let name = access.resource.value.as_str();
         let resource = match name {
@@ -1282,8 +1338,43 @@ impl Lowering<'_> {
             SCENE => self.scene(&access.span),
             DEPTH => self.engine(ENGINE_DEPTH, Format::Depth32Float),
             _ => match self.ids.get(name) {
+                Some(id)
+                    if write
+                        && matches!(self.graph.resource(*id).lifetime, Lifetime::Previous(_)) =>
+                {
+                    let current = name.trim_end_matches(PREVIOUS);
+                    let d = Diagnostic::new(
+                        "E0212",
+                        format!(
+                            "pass `{}` writes `{name}`, the last frame's, which packs only read",
+                            pass.label()
+                        ),
+                    )
+                    .at(self.span(&access.resource.span))
+                    .help(format!(
+                        "write `{current}`; the next frame reads it as `{name}`"
+                    ));
+                    self.diagnostics.push(d);
+                    return None;
+                }
                 Some(id) => *id,
                 None => {
+                    // A resource of the pack without a last frame.
+                    if let Some(current) = name.strip_suffix(PREVIOUS)
+                        && self.ids.contains_key(current)
+                    {
+                        let d = Diagnostic::new(
+                            "E0107",
+                            format!(
+                                "pass `{}` reads `{name}`, but `{current}` keeps no last frame",
+                                pass.label()
+                            ),
+                        )
+                        .at(self.span(&access.resource.span))
+                        .help(format!("set `history = true` in `[resources.{current}]`"));
+                        self.diagnostics.push(d);
+                        return None;
+                    }
                     let mut known: Vec<&str> = self.ids.keys().map(String::as_str).collect();
                     known.extend([SCENE, DEPTH]);
                     let d = Diagnostic::new(
@@ -1595,9 +1686,10 @@ impl Lowering<'_> {
 
     /// What attachment `target` holds when its pass begins: the first write
     /// clears it to the resource's `clear`, or for a geometry pass, which
-    /// may not cover it, to zero or the far plane. Otherwise, or if a depth
-    /// texture is in a color slot or the other way round, which the
-    /// compiler refuses, the compiler decides.
+    /// may not cover it, to [`empty`]. The compiler decides for a persistent
+    /// texture, which goes on from the last frame, for a later write, and
+    /// for a depth texture in a color slot or the other way round, which it
+    /// refuses.
     fn load(&mut self, target: Access, geometry: bool, depth_slot: bool) -> Option<Load> {
         if !self.first_write(target) {
             return None;
@@ -1606,16 +1698,19 @@ impl Lowering<'_> {
             .manifest
             .resources
             .iter()
-            .find(|r| self.ids.get(&r.name.value) == Some(&target.resource))
-            .and_then(|r| r.clear);
+            .find(|r| self.ids.get(&r.name.value) == Some(&target.resource));
+        // A persistent texture goes on from what the last frame left.
+        if declared.is_some_and(|r| r.carry == Carry::Persistent) {
+            return None;
+        }
+        let declared = declared.and_then(|r| r.clear);
         let format = texture(&self.graph.resources[target.resource.0 as usize]).format;
         if format.is_depth() != depth_slot {
             return None;
         }
         match declared {
             Some(clear) => Some(Load::Clear(clear)),
-            None if geometry && format.is_depth() => Some(Load::Clear(ClearValue::Depth(1.0))),
-            None if geometry => Some(Load::Clear(ClearValue::Color([0.0; 4]))),
+            None if geometry => Some(Load::Clear(empty(format))),
             None => None,
         }
     }
@@ -2110,7 +2205,7 @@ impl Lowering<'_> {
         let mut ok = true;
         for (index, (access, d, mode)) in accesses.enumerate() {
             let r = &self.graph.resources[access.resource.0 as usize];
-            let item = d.resource.value.trim_start_matches("pomme:").to_owned();
+            let item = item(&d.resource.value);
             if !seen.insert(item.clone()) {
                 self.err(
                     "E0108",
@@ -2160,12 +2255,14 @@ impl Lowering<'_> {
         [("scene", SCENE), ("depth", DEPTH)]
             .into_iter()
             .map(|(item, name)| (item.to_owned(), name.to_owned()))
-            .chain(
-                self.manifest
-                    .resources
-                    .iter()
-                    .map(|r| (r.name.value.clone(), r.name.value.clone())),
-            )
+            .chain(self.manifest.resources.iter().flat_map(|r| {
+                let name = r.name.value.clone();
+                let last = (r.carry == Carry::History).then(|| previous(&name));
+                [Some(name), last]
+                    .into_iter()
+                    .flatten()
+                    .map(|n| (item(&n), n))
+            }))
             .collect()
     }
 
@@ -2430,6 +2527,30 @@ fn fullscreen_inputs(m: &naga::Module, point: &naga::EntryPoint) -> Option<&'sta
     (!inputs.iter().all(fits)).then_some(
         "takes inputs that the full-screen vertex stage does not provide; take `pomme::fullscreen::Input`",
     )
+}
+
+/// What follows a history resource's name to name its last frame.
+const PREVIOUS: &str = ".previous";
+
+/// The name of the last frame of history resource `name`.
+fn previous(name: &str) -> String {
+    format!("{name}{PREVIOUS}")
+}
+
+/// The `pack::pass` item of the resource an access calls `name`: `scene`
+/// for `pomme:scene`, `lit_previous` for `lit.previous`.
+fn item(name: &str) -> String {
+    name.trim_start_matches("pomme:").replace('.', "_")
+}
+
+/// What a texture without a `clear` holds where nothing was drawn: zero, or
+/// the far plane.
+fn empty(format: Format) -> ClearValue {
+    if format.is_depth() {
+        ClearValue::Depth(1.0)
+    } else {
+        ClearValue::Color([0.0; 4])
+    }
 }
 
 fn texture(r: &Resource) -> &TextureDesc {

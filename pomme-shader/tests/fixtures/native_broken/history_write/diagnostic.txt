@@ -1,0 +1,6 @@
+error[E0212]: pass `draw` writes `light.previous`, the last frame's, which packs only read
+  --> pomme-shader.toml:19:6
+   |
+19 | to = "light.previous"
+   |      ^^^^^^^^^^^^^^^^
+help: write `light`; the next frame reads it as `light.previous`
