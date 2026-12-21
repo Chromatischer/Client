@@ -1,12 +1,15 @@
 //! What the executor makes on the GPU for a graph: its graph-owned
 //! textures, sized from the frame, and the pipelines and bind groups of its
-//! full-screen and compute passes. Nothing is made until the first frame
-//! records, and textures are made again when the frame size changes.
+//! full-screen and compute passes. A shader pack's worker makes the
+//! pipelines ahead ([`Gpu::make_pipelines`]); everything else is made when
+//! the first frame records, and textures again when the frame size changes.
 //!
 //! A graph-owned texture's contents don't outlive the frame, but the
 //! texture does, so each mip's first barrier in a frame leaves the use the
 //! previous frame left it in: that orders this frame's writes after the
 //! last frame's reads. Only a texture just made starts from `Undefined`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pomme_shader::catalog;
 use pomme_shader::graph::Use;
@@ -59,7 +62,6 @@ enum Pipeline {
 /// Group 0, the engine's values: a uniform buffer per frame in flight and
 /// the catalog's samplers.
 struct EngineGroup {
-    layout: backend::BindGroupLayout,
     buffers: Vec<backend::Buffer>,
     groups: Vec<backend::BindGroup>,
     samplers: Vec<backend::Sampler>,
@@ -74,6 +76,9 @@ pub struct Gpu {
     made_for: Option<([u32; 2], [u32; 2])>,
     /// Whether the textures were just made, so their mips start undefined.
     fresh: bool,
+    /// Group 0's layout, which every shader pass's pipeline layout starts
+    /// with.
+    engine_layout: Option<backend::BindGroupLayout>,
     engine: Option<EngineGroup>,
     /// Per IR pass, its GPU objects if it runs a shader.
     passes: Vec<Option<ShaderPass>>,
@@ -196,10 +201,45 @@ impl Gpu {
         self.fresh = false;
     }
 
+    /// Makes the pipelines of the graph's shader passes that aren't made,
+    /// through `cache`, for the formats `format` gives the engine's images.
+    /// Makes only layouts and pipelines, so a shader pack's worker can call
+    /// it while the render thread draws; it stops early once `cancel` is
+    /// set.
+    pub fn make_pipelines(
+        &mut self,
+        device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
+        graph: &FrameGraph,
+        format: &dyn Fn(ResourceId) -> Option<backend::Format>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let engine = *self
+            .engine_layout
+            .get_or_insert_with(|| EngineGroup::layout(device));
+        self.passes.resize_with(graph.passes.len(), || None);
+        for (index, pass) in graph.passes.iter().enumerate() {
+            if self.passes[index].is_some() {
+                continue;
+            }
+            let Some(shaders) = shaders(graph, pass) else {
+                continue;
+            };
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("cancelled".to_owned());
+            }
+            let formats = pass_formats(graph, pass, format)?;
+            let made = ShaderPass::new(device, cache, engine, pass, shaders, formats)
+                .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
+            self.passes[index] = Some(made);
+        }
+        Ok(())
+    }
+
     /// Makes what this frame needs: textures at the frame's size, the
     /// engine's group, each shader pass's pipeline for the formats its
-    /// targets have and its group over this frame's views. `view` gives
-    /// an engine image's view and format.
+    /// targets have if it isn't made for them, and its group over this
+    /// frame's views. `view` gives an engine image's view and format.
     pub fn prepare(
         &mut self,
         device: &backend::Device,
@@ -210,9 +250,35 @@ impl Gpu {
         if self.made_for != Some((frame.screen, frame.output)) {
             self.make_textures(device, graph, frame)?;
         }
+        let engine_format = |id| view(id).map(|(_, format)| format);
+        // A pipeline made for other formats, as a pack's worker makes them
+        // for the swapchain's when the pack is selected, is made again.
+        let mut stale = Vec::new();
+        for (index, pass) in graph.passes.iter().enumerate() {
+            let Some(Some(made)) = self.passes.get(index) else {
+                continue;
+            };
+            if made.formats != pass_formats(graph, pass, &engine_format)? {
+                stale.push(index);
+            }
+        }
+        // Replacing a pipeline or group waits for the GPU once a frame.
+        let mut idle = !stale.is_empty();
+        if idle {
+            device.wait_idle();
+            for index in stale {
+                if let Some(old) = self.passes[index].take() {
+                    old.destroy(device);
+                }
+            }
+        }
+        self.make_pipelines(device, None, graph, &engine_format, None)?;
         let engine = match &mut self.engine {
             Some(engine) => engine,
-            None => self.engine.insert(EngineGroup::new(device)?),
+            None => self.engine.insert(EngineGroup::new(
+                device,
+                self.engine_layout.expect("made with the pipelines"),
+            )?),
         };
         let values = catalog::Frame {
             screen: size_vector(frame.screen),
@@ -223,9 +289,6 @@ impl Gpu {
         };
         engine.buffers[frame.in_flight].write(&values.to_bytes());
 
-        self.passes.resize_with(graph.passes.len(), || None);
-        // Replacing a pipeline or group waits for the GPU once a frame.
-        let mut idle = false;
         for (index, pass) in graph.passes.iter().enumerate() {
             if let Some(counts) = dispatch_counts(graph, index, frame)
                 && counts.iter().any(|c| *c > MAX_GROUPS)
@@ -235,35 +298,8 @@ impl Gpu {
                     pass.name
                 ));
             }
-            let shaders = match pass.kind {
-                PassKind::Fullscreen { vertex, fragment } => {
-                    [Some(graph.shader(vertex)), Some(graph.shader(fragment))]
-                }
-                PassKind::Compute { shader, .. } => [None, Some(graph.shader(shader))],
-                PassKind::Engine { .. } | PassKind::Copy { .. } => continue,
-            };
-            let formats: Vec<backend::Format> = pass
-                .color
-                .iter()
-                .map(|c| self.format(c.target.resource, view))
-                .collect::<Option<_>>()
-                .ok_or_else(|| {
-                    format!("pass `{}` draws into an image the frame lacks", pass.name)
-                })?;
-            let stale = self.passes[index]
-                .as_ref()
-                .is_some_and(|p| p.formats != formats);
-            if stale && let Some(old) = self.passes[index].take() {
-                if !std::mem::replace(&mut idle, true) {
-                    device.wait_idle();
-                }
-                old.destroy(device);
-            }
-            if self.passes[index].is_none() {
-                let layout = self.engine.as_ref().map(|e| e.layout).unwrap_or_default();
-                let made = ShaderPass::new(device, layout, pass, shaders, formats)
-                    .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
-                self.passes[index] = Some(made);
+            if shaders(graph, pass).is_none() {
+                continue;
             }
             let resources = pass
                 .reads
@@ -297,17 +333,6 @@ impl Gpu {
             }
         }
         Ok(())
-    }
-
-    fn format(
-        &self,
-        id: ResourceId,
-        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
-    ) -> Option<backend::Format> {
-        match self.owned(id) {
-            Some(owned) => Some(owned.format),
-            None => view(id).map(|(_, format)| format),
-        }
     }
 
     /// The view `access` binds: one mip, or the whole texture.
@@ -457,6 +482,9 @@ impl Gpu {
         if let Some(engine) = self.engine.take() {
             engine.destroy(device);
         }
+        if let Some(layout) = self.engine_layout.take() {
+            layout.destroy(device);
+        }
         self.made_for = None;
     }
 }
@@ -531,13 +559,50 @@ fn dispatch_counts(graph: &FrameGraph, index: usize, frame: &ShaderFrame) -> Opt
     })
 }
 
+/// A shader pass's vertex and fragment stages, or `None` and its compute
+/// stage; `None` for a pass that runs no shader.
+fn shaders<'a>(
+    graph: &'a FrameGraph,
+    pass: &pomme_shader::ir::Pass,
+) -> Option<[Option<&'a ShaderModule>; 2]> {
+    match pass.kind {
+        PassKind::Fullscreen { vertex, fragment } => {
+            Some([Some(graph.shader(vertex)), Some(graph.shader(fragment))])
+        }
+        PassKind::Compute { shader, .. } => Some([None, Some(graph.shader(shader))]),
+        PassKind::Engine { .. } | PassKind::Copy { .. } => None,
+    }
+}
+
+/// The formats of `pass`'s color targets: a graph-owned texture's own, an
+/// engine image's as `engine` gives it.
+fn pass_formats(
+    graph: &FrameGraph,
+    pass: &pomme_shader::ir::Pass,
+    engine: &dyn Fn(ResourceId) -> Option<backend::Format>,
+) -> Result<Vec<backend::Format>, String> {
+    pass.color
+        .iter()
+        .map(|c| {
+            let id = c.target.resource;
+            match &graph.resources[id.0 as usize].kind {
+                ResourceKind::Texture(desc) => {
+                    Some(backend::texture_format(texture_format(desc.format)))
+                }
+                _ => engine(id),
+            }
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("pass `{}` draws into an image the frame lacks", pass.name))
+}
+
 fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     [w, h, 1.0 / w, 1.0 / h]
 }
 
 impl EngineGroup {
-    fn new(device: &backend::Device) -> Result<Self, String> {
+    fn layout(device: &backend::Device) -> backend::BindGroupLayout {
         let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
         let entries: Vec<rhi::BindGroupLayoutEntry> = EngineBinding::ALL
             .iter()
@@ -546,14 +611,18 @@ impl EngineGroup {
                 _ => rhi::BindGroupLayoutEntry::sampler(all),
             })
             .collect();
+        backend::create_bind_group_layout(device, &entries)
+    }
+
+    /// The group over `layout`, [`Self::layout`]'s.
+    fn new(device: &backend::Device, layout: backend::BindGroupLayout) -> Result<Self, String> {
         // Filled as it is made, so a failure frees what was made.
         let mut group = Self {
-            layout: backend::create_bind_group_layout(device, &entries),
             buffers: Vec::new(),
             groups: Vec::new(),
             samplers: Vec::new(),
         };
-        match group.fill(device) {
+        match group.fill(device, layout) {
             Ok(()) => Ok(group),
             Err(e) => {
                 group.destroy(device);
@@ -562,7 +631,11 @@ impl EngineGroup {
         }
     }
 
-    fn fill(&mut self, device: &backend::Device) -> Result<(), String> {
+    fn fill(
+        &mut self,
+        device: &backend::Device,
+        layout: backend::BindGroupLayout,
+    ) -> Result<(), String> {
         for binding in &EngineBinding::ALL[1..] {
             // Every mip a texture has: linear ones blend between them,
             // nearest ones take the nearest.
@@ -601,7 +674,7 @@ impl EngineGroup {
             .map(|(i, r)| (i as u32, r))
             .collect();
             self.groups
-                .push(device.create_bind_group(self.layout, &bindings));
+                .push(device.create_bind_group(layout, &bindings));
             self.buffers.push(buffer);
         }
         Ok(())
@@ -617,7 +690,6 @@ impl EngineGroup {
         for sampler in self.samplers {
             sampler.destroy(device);
         }
-        self.layout.destroy(device);
     }
 }
 
@@ -626,6 +698,7 @@ impl ShaderPass {
     /// or `None` and the compute stage.
     fn new(
         device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
         engine: backend::BindGroupLayout,
         pass: &pomme_shader::ir::Pass,
         shaders: [Option<&ShaderModule>; 2],
@@ -678,11 +751,12 @@ impl ShaderPass {
                     bytemuck::cast_slice(&main.spirv),
                     &[],
                 );
-                backend::try_create_render_pipeline(device, targets, layout, &desc)
+                backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
                     .map(Pipeline::Render)
             }
             None => backend::try_create_compute_pipeline(
                 device,
+                cache,
                 layout,
                 bytemuck::cast_slice(&main.spirv),
             )

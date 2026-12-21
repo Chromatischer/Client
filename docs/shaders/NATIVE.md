@@ -2,9 +2,17 @@
 
 A native pack is a folder with a `pomme-shader.toml` manifest and WGSL
 modules under `src/`. Selecting it as the shader pack (the same option that
-selects an Iris pack) builds it with `pomme-shader`; a pack that doesn't
-build is not drawn, and every finding is logged with its code, the file and
-line, and how to fix it.
+selects an Iris pack) builds it with `pomme-shader` on a worker thread,
+while the game keeps drawing what it drew; the pack draws from the first
+frame after its build is done. A pack that doesn't build is not drawn, and
+every finding is logged with its code, the file and line, and how to fix
+it.
+
+The pipelines a build makes are kept in a pipeline cache under the data
+folder's `cache/pipelines/`, one file per pack, so selecting the pack again
+or restarting the game skips compiling them. Editing the pack, its options,
+updating the client or changing the GPU or driver starts the cache over;
+the folder is safe to delete.
 
 This engine runs a pack's **full-screen**, **compute** and **copy** passes
 over the vanilla world frame: they read what vanilla drew and its depth,

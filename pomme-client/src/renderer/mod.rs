@@ -9,7 +9,9 @@ mod frame;
 pub(crate) mod geometry;
 pub(crate) mod graph;
 mod native;
+mod pack_cache;
 pub(crate) mod packing;
+mod packs;
 pub mod pipelines;
 pub(crate) mod rhi;
 mod screenshot;
@@ -413,16 +415,8 @@ pub struct Renderer {
     entity_shadow_pipeline: EntityShadowPipeline,
     moving_block_buffers: MovingBlockBuffers,
     block_entity_pipeline: BlockEntityPipeline,
-    /// The selected shader pack, and its render path once built.
-    shader_pack: Option<(
-        crate::shaderpack::ShaderPack,
-        Option<pipelines::shaderpack::PackRenderer>,
-    )>,
-    /// The pack last asked for, loaded or not, so a broken one isn't retried
-    /// every frame.
-    shader_pack_selected: Option<std::path::PathBuf>,
-    /// The selected pack if it is a native one, built.
-    native_pack: Option<native::NativePack>,
+    /// The selected shader pack, its build, and the pack drawing.
+    packs: packs::Packs,
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
     /// The `mc_Entity` of each block state, from the selected pack's
@@ -778,9 +772,7 @@ impl Renderer {
             entity_shadow_pipeline,
             moving_block_buffers,
             block_entity_pipeline,
-            shader_pack: None,
-            shader_pack_selected: None,
-            native_pack: None,
+            packs: packs::Packs::new(Some(pomme_dirs::layout().pipeline_cache())),
             pack_world: Default::default(),
             pack_block_ids: None,
             vanilla_graphs,
@@ -924,34 +916,13 @@ impl Renderer {
         self.chunk_buffers.set_fade_ms(fade_ms);
     }
 
-    /// Selects the shader pack at `path`, or turns packs off with `None`. The
-    /// pack's programs compile on the next world frame.
-    pub fn set_shader_pack(&mut self, path: Option<&std::path::Path>) -> Result<(), String> {
-        if self.shader_pack_selected.as_deref() == path {
-            return Ok(());
-        }
-        self.shader_pack_selected = path.map(std::path::Path::to_path_buf);
-        if let Some((_, Some(mut pack))) = self.shader_pack.take() {
-            self.ctx.device.wait_idle();
-            pack.destroy(&self.ctx.device);
-        }
-        self.shader_pack = None;
-        if let Some(pack) = self.native_pack.take() {
-            self.ctx.device.wait_idle();
-            pack.destroy(&self.ctx.device);
-        }
-        let Some(path) = path else {
-            return Ok(());
-        };
-        if native::is_native(path) {
-            let pack = native::NativePack::load(path)?;
-            tracing::info!("Native shader pack {} active", pack.name);
-            self.native_pack = Some(pack);
-            return Ok(());
-        }
-        let pack = crate::shaderpack::ShaderPack::open(path).map_err(|e| e.to_string())?;
-        self.shader_pack = Some((pack, None));
-        Ok(())
+    /// Selects the shader pack at `path`, or turns packs off with `None`.
+    /// The pack builds on a worker while the frame draws what it drew, and
+    /// draws from the first world frame after it is built (see
+    /// [`packs`]).
+    pub fn set_shader_pack(&mut self, path: Option<&std::path::Path>) {
+        self.packs
+            .select(path, &self.ctx.device, self.swapchain.format.format);
     }
 
     /// Sets what the shader pack reads about the player's surroundings.
@@ -959,61 +930,36 @@ impl Renderer {
         self.pack_world = world;
     }
 
-    /// Whether the selected shader pack draws this world frame, building it
-    /// for the frame's dimension first.
+    /// Brings the selected shader pack along at the start of a world frame:
+    /// starts its build for the frame's dimension, and installs a finished
+    /// one. Returns whether an Iris pack draws the frame.
     fn pack_draws(&mut self, mode: &RenderMode) -> bool {
-        use pipelines::shaderpack::PackRenderer;
-
         let RenderMode::World { sky, .. } = mode else {
             return false;
         };
-        if self.camera.top_down().is_some() {
-            return false;
-        }
         let dimension = match sky.skybox {
             crate::world::environment::Skybox::Overworld => "minecraft:overworld",
             crate::world::environment::Skybox::End => "minecraft:the_end",
             crate::world::environment::Skybox::None => "minecraft:the_nether",
         };
-        let Some((files, built)) = &mut self.shader_pack else {
-            return false;
-        };
-        let Some(block_ids) = self
-            .pack_block_ids
-            .as_ref()
-            .filter(|ids| Arc::ptr_eq(&ids.source, &files.block_ids))
-        else {
-            return false;
-        };
-        if built.as_ref().is_some_and(|p| p.dimension() != dimension) {
-            self.ctx.device.wait_idle();
-            if let Some(mut pack) = built.take() {
-                pack.destroy(&self.ctx.device);
-            }
-        }
-        if built.is_none() {
-            match PackRenderer::new(
-                &self.ctx.device,
-                files,
-                dimension,
-                self.swapchain.extent,
-                self.swapchain.targets(),
-                &self.atlas,
-                &self.lightmap,
-                self.chunk_buffers.records_layout(),
-                block_ids,
-            ) {
-                Ok(pack) => *built = Some(pack),
-                Err(e) => {
-                    tracing::error!("Shader pack {} failed: {e}", files.name);
-                    self.shader_pack = None;
-                    return false;
-                }
-            }
-        }
-        self.shader_pack
-            .as_ref()
-            .is_some_and(|(_, built)| built.is_some())
+        let device = &self.ctx.device;
+        let (swapchain, chunks) = (&self.swapchain, &self.chunk_buffers);
+        self.packs
+            .request_iris(device, dimension, || packs::IrisInputs {
+                swapchain_targets: swapchain.targets(),
+                records_layout: chunks.records_layout(),
+            });
+        self.packs.update(
+            device,
+            packs::IrisResources {
+                extent: self.swapchain.extent,
+                atlas: &self.atlas,
+                lightmap: &self.lightmap,
+                block_ids: self.pack_block_ids.as_ref(),
+            },
+        );
+        self.camera.top_down().is_none()
+            && matches!(self.packs.active(), Some(packs::Active::Iris(_)))
     }
 
     /// Draws a world frame's geometry and full-screen passes through the
@@ -1042,9 +988,15 @@ impl Renderer {
         else {
             return;
         };
-        let Some(mut pack) = self.shader_pack.as_mut().and_then(|(_, p)| p.take()) else {
+        // Taken for the frame, so the renderer's other parts can be borrowed.
+        let Some(mut drawing) = self.packs.take_drawing() else {
             return;
         };
+        let packs::Active::Iris(iris) = &mut drawing.pack else {
+            self.packs.restore(drawing);
+            return;
+        };
+        let pack = &mut iris.renderer;
 
         let device = &self.ctx.device;
         let (view, projection) = self.camera.pack_matrices();
@@ -1166,17 +1118,12 @@ impl Renderer {
         // sun or moon, `shadowtex1` copied before its translucents.
         // TODO: `shadowDistanceRenderMul` and `entityShadowDistanceMul`.
         if let Some(planes) = shadow_planes {
-            terrain(&mut pack, PackGeometry::ShadowTerrain, View::Shadow, OPAQUE);
+            terrain(pack, PackGeometry::ShadowTerrain, View::Shadow, OPAQUE);
             let casters = DrawTarget::Shadow(pack.shadow_casters);
-            draw_entities(&mut pack, PackGeometry::ShadowEntities, &planes, casters);
-            draw_block_entities(&mut pack, PackGeometry::ShadowBlockEntities);
+            draw_entities(pack, PackGeometry::ShadowEntities, &planes, casters);
+            draw_block_entities(pack, PackGeometry::ShadowBlockEntities);
             pack.copy_opaque_depth(encoder, true);
-            terrain(
-                &mut pack,
-                PackGeometry::ShadowWater,
-                View::Shadow,
-                TRANSLUCENT,
-            );
+            terrain(pack, PackGeometry::ShadowWater, View::Shadow, TRANSLUCENT);
         }
         pack.run_full_screen(device, encoder, frame, Stage::Prepare);
         // Drawn underwater too, as Iris does; the pack fogs it.
@@ -1195,14 +1142,9 @@ impl Renderer {
         pack.draw_sky(device, encoder, frame, &self.sky_pipeline, &draws);
 
         let frustum = self.camera.frustum_planes();
-        terrain(&mut pack, PackGeometry::Terrain, View::Camera, OPAQUE);
-        draw_entities(
-            &mut pack,
-            PackGeometry::Entities,
-            &frustum,
-            DrawTarget::Camera,
-        );
-        draw_block_entities(&mut pack, PackGeometry::BlockEntities);
+        terrain(pack, PackGeometry::Terrain, View::Camera, OPAQUE);
+        draw_entities(pack, PackGeometry::Entities, &frustum, DrawTarget::Camera);
+        draw_block_entities(pack, PackGeometry::BlockEntities);
         // TODO: `separateEntityDraws`, which draws these after translucent
         // terrain instead.
         for layer in PackLayer::ALL {
@@ -1218,11 +1160,11 @@ impl Renderer {
                 pack.end_geometry(encoder, pass, geometry);
             }
         }
-        draw_particles(&mut pack, false);
+        draw_particles(pack, false);
         pack.copy_opaque_depth(encoder, false);
         pack.run_full_screen(device, encoder, frame, Stage::Deferred);
-        terrain(&mut pack, PackGeometry::Water, View::Camera, TRANSLUCENT);
-        draw_particles(&mut pack, true);
+        terrain(pack, PackGeometry::Water, View::Camera, TRANSLUCENT);
+        draw_particles(pack, true);
         pack.run_full_screen(device, encoder, frame, Stage::Composite);
         // TODO: weather, clouds, dropped items, thrown items, item frames,
         // paintings, XP orbs, a burning entity's flames, the block-break
@@ -1230,9 +1172,7 @@ impl Renderer {
         // block outline and chunk borders over the pack's depth; name tags
         // and sign text through `gbuffers_entities_translucent` (Iris's `TEXT`
         // and `TEXT_BG`), which needs the glyph atlas as an RGBA 2D texture.
-        if let Some((_, slot)) = &mut self.shader_pack {
-            *slot = Some(pack);
-        }
+        self.packs.restore(drawing);
     }
 
     fn recreate_swapchain(&mut self) -> Result<(), RendererError> {
@@ -1320,21 +1260,23 @@ impl Renderer {
             .resize(&self.ctx.device, self.swapchain.extent);
         self.post_effects
             .resize(&self.ctx.device, self.swapchain.extent);
-        // Its bind groups name the old depth's view, and its textures the
-        // old size.
-        if let Some(pack) = &mut self.native_pack {
-            pack.swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
-        }
-        if let Some((_, slot)) = &mut self.shader_pack
-            && let Some(pack) = slot
-        {
-            if targets == old_targets {
-                pack.resize(&self.ctx.device, self.swapchain.extent);
-            } else {
-                // The final pass draws into the swapchain's format.
-                pack.destroy(&self.ctx.device);
-                *slot = None;
+        // A native pack's bind groups name the old depth's view, and its
+        // textures the old size; one still building has made neither. An
+        // Iris pack's final pass draws into the swapchain's format.
+        let mut stale = false;
+        match self.packs.active_mut() {
+            Some(packs::Active::Native(pack)) => {
+                pack.swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
             }
+            Some(packs::Active::Iris(iris)) if targets == old_targets => {
+                iris.renderer
+                    .resize(&self.ctx.device, self.swapchain.extent);
+            }
+            Some(packs::Active::Iris(_)) => stale = true,
+            None => {}
+        }
+        if stale {
+            self.packs.invalidate(&self.ctx.device);
         }
         self.menu_pipeline.set_blur_texture(
             &self.ctx.device,
@@ -1789,6 +1731,13 @@ impl Renderer {
         }
     }
 
+    /// Where the selected shader pack is: `off`, `building`, `drawing` or
+    /// `failed`.
+    #[cfg(feature = "test-harness")]
+    pub fn shader_pack_state(&self) -> &'static str {
+        self.packs.state()
+    }
+
     /// Whether distant terrain is uploaded at block column `x`/`z`.
     #[cfg(feature = "test-harness")]
     pub fn has_distant_column(&self, x: i32, z: i32) -> bool {
@@ -1806,7 +1755,7 @@ impl Renderer {
     /// Whether the vanilla terrain path draws, not a shader pack's: distant
     /// terrain's GPU state is only worth holding while it does.
     pub fn distant_terrain_path(&self) -> bool {
-        self.shader_pack.is_none()
+        !matches!(self.packs.active(), Some(packs::Active::Iris(_)))
     }
 
     /// Whether distant terrain out to `chunks` draws this frame: on, the
@@ -1848,7 +1797,7 @@ impl Renderer {
         table: crate::world::block::BlockStateTable,
         tags: &Arc<crate::world::block::BlockTags>,
     ) -> Option<Arc<crate::shaderpack::block_ids::BlockIds>> {
-        let (pack, _) = self.shader_pack.as_ref()?;
+        let pack = self.packs.iris_files()?;
         let built = self
             .pack_block_ids
             .as_ref()
@@ -1857,14 +1806,15 @@ impl Renderer {
     }
 
     /// Sets the block ids the shader pack's terrain programs read, built
-    /// from its [`Self::pack_block_ids_wanted`]. A pack already built over
-    /// other ids is dropped, to be built over these on its next frame.
+    /// from its [`Self::pack_block_ids_wanted`]. An Iris pack drawing with
+    /// ids from the same `block.properties` for another world stops, to be
+    /// built over these.
     pub fn set_pack_block_ids(&mut self, ids: Arc<crate::shaderpack::block_ids::PackBlockIds>) {
-        if let Some((_, built)) = &mut self.shader_pack
-            && let Some(mut pack) = built.take()
+        if let Some(packs::Active::Iris(iris)) = self.packs.active()
+            && Arc::ptr_eq(&iris.block_ids.source, &ids.source)
+            && !Arc::ptr_eq(&iris.block_ids, &ids)
         {
-            self.ctx.device.wait_idle();
-            pack.destroy(&self.ctx.device);
+            self.packs.invalidate(&self.ctx.device);
         }
         self.pack_block_ids = Some(ids);
     }
@@ -2092,11 +2042,10 @@ impl Renderer {
             .rebind_atlas(&self.ctx.device, &self.atlas);
         self.custom_geometry_pipeline
             .rebind_atlas(&self.ctx.device, &self.atlas);
-        // The pack binds the old atlas; it rebuilds on the next frame.
-        if let Some((_, pack)) = &mut self.shader_pack
-            && let Some(mut pack) = pack.take()
-        {
-            pack.destroy(&self.ctx.device);
+        // An Iris pack binds the old atlas; it builds again on the next
+        // world frame.
+        if let Some(packs::Active::Iris(_)) = self.packs.active() {
+            self.packs.invalidate(&self.ctx.device);
         }
         self.entity_renderer
             .reload_armor_assets(&self.ctx.device, resources);
@@ -2872,17 +2821,21 @@ impl Renderer {
 
         let mut graphs = std::mem::take(&mut self.vanilla_graphs);
         let mut native = if shape.native {
-            self.native_pack.take()
+            self.packs.take_drawing()
         } else {
             None
         };
+        let native_pack = match native.as_mut().map(|drawing| &mut drawing.pack) {
+            Some(packs::Active::Native(pack)) => Some(pack),
+            _ => None,
+        };
         let extent = self.swapchain.extent;
-        let shader_frame = native
-            .as_mut()
-            .map(|pack| pack.frame(frame, [extent.width, extent.height]));
-        let executor = match &mut native {
-            Some(pack) => pack.graphs().get(shape),
-            None => graphs.get(shape),
+        let (shader_frame, executor) = match native_pack {
+            Some(pack) => (
+                Some(pack.frame(frame, [extent.width, extent.height])),
+                pack.graphs().get(shape),
+            ),
+            None => (None, graphs.get(shape)),
         };
         let recorded = match executor {
             Some(executor) => {
@@ -2908,15 +2861,12 @@ impl Renderer {
             None => Err(format!("no vanilla frame graph has shape {shape:?}")),
         };
         self.vanilla_graphs = graphs;
-        match (native, &recorded) {
-            (Some(pack), Err(e)) => {
+        if let Some(drawing) = native {
+            self.packs.restore(drawing);
+            if let Err(e) = &recorded {
                 // Draw vanilla from the next frame on.
-                tracing::error!("Native shader pack {} failed: {e}", pack.name);
-                self.ctx.device.wait_idle();
-                pack.destroy(&self.ctx.device);
+                self.packs.fail_active(&self.ctx.device, e);
             }
-            (Some(pack), Ok(())) => self.native_pack = Some(pack),
-            (None, _) => {}
         }
 
         if recorded.is_ok() {
@@ -3005,10 +2955,10 @@ impl Renderer {
         let extent = self.swapchain.extent;
         shape.native = !shape.pack
             && self.camera.top_down().is_none()
-            && self
-                .native_pack
-                .as_ref()
-                .is_some_and(|p| p.fits(&self.ctx.device, [extent.width, extent.height]));
+            && matches!(
+                self.packs.active(),
+                Some(packs::Active::Native(p)) if p.fits(&self.ctx.device, [extent.width, extent.height])
+            );
         let eye = self.camera_render_position();
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;
@@ -3104,12 +3054,9 @@ impl Drop for Renderer {
         self.ctx.device.wait_idle();
 
         self.screenshot.destroy(&self.ctx.device);
-        if let Some((_, Some(mut pack))) = self.shader_pack.take() {
-            pack.destroy(&self.ctx.device);
-        }
-        if let Some(pack) = self.native_pack.take() {
-            pack.destroy(&self.ctx.device);
-        }
+        // Before anything a pack worker reads, such as the chunk store's
+        // layout, goes.
+        self.packs.shut_down(&self.ctx.device);
         // Its record groups have the chunk store's layout.
         self.moving_block_buffers.destroy(&self.ctx.device);
         self.chunk_buffers.destroy(&self.ctx.device);

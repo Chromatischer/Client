@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char};
+use std::sync::Arc;
 
 use pomme_gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 #[cfg(debug_assertions)]
@@ -62,7 +63,9 @@ pub struct Context {
     pub surface: vk::SurfaceKHR,
 
     pub physical_device: vk::PhysicalDevice,
-    pub device: super::Device,
+    /// Shared with the workers that make a shader pack's pipelines; the
+    /// renderer joins them before the context goes.
+    pub device: Arc<super::Device>,
 
     pub graphics_family: u32,
     pub present_queue: vk::Queue,
@@ -301,14 +304,14 @@ impl Context {
             instance,
             surface,
             physical_device,
-            device: super::Device::new(
+            device: Arc::new(super::Device::new(
                 device,
                 &physical_device,
                 allocator,
                 graphics_queue,
                 command_pool,
                 memory_budget,
-            ),
+            )),
             graphics_family,
             present_queue,
             present_family,
@@ -343,8 +346,14 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        let Some(device) = Arc::get_mut(&mut self.device) else {
+            // Destroying it under a pipeline worker would be undefined; the
+            // process is ending, and the driver frees the rest.
+            tracing::error!("A pipeline worker still holds the GPU device; not destroying it");
+            return;
+        };
         unsafe {
-            self.device.destroy();
+            device.destroy();
 
             #[cfg(debug_assertions)]
             if self.debug_messenger != vk::DebugUtilsMessengerEXT::null() {

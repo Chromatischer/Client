@@ -484,6 +484,23 @@ impl NativeGraphs {
         }
     }
 
+    /// Makes every shape's pipelines ahead of its first frame (see
+    /// [`Executor::make_pipelines`]).
+    pub fn make_pipelines(
+        &mut self,
+        device: &crate::renderer::rhi::backend::Device,
+        cache: Option<&crate::renderer::rhi::backend::PipelineCache>,
+        engine: &dyn Fn(&str) -> Option<crate::renderer::rhi::backend::Format>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        for (shape, executor) in &mut self.built {
+            executor
+                .make_pipelines(device, cache, engine, cancel)
+                .map_err(|e| format!("frame {shape:?} with the pack: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Frees every executor's GPU objects, which the GPU must be done with.
     pub fn destroy(&mut self, device: &crate::renderer::rhi::backend::Device) {
         for executor in self.built.values_mut() {

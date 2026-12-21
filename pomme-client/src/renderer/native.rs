@@ -1,8 +1,9 @@
-//! The active native shader pack: built with `pomme-shader` when the pack
-//! is selected, its passes joined to every world frame shape, and what its
-//! shaders read about the frame.
+//! A native shader pack: built with `pomme-shader` on a worker when the
+//! pack is selected, its passes joined to every world frame shape with
+//! their pipelines made, and what its shaders read about the frame.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use pomme_shader::source::FolderSource;
@@ -43,6 +44,28 @@ impl NativePack {
             last_frame: now,
             frames: 0,
         })
+    }
+
+    /// Makes every shape's pipelines through `cache`, for frames drawn into
+    /// a swapchain of format `swapchain`, until `cancel` is set. Runs on a
+    /// shader pack worker with [`Self::load`] (see [`super::packs`]).
+    pub fn make_pipelines(
+        &mut self,
+        device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
+        swapchain: backend::Format,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let engine = |name: &str| super::frame::engine_format(name, swapchain);
+        self.graphs.make_pipelines(device, cache, &engine, cancel)
+    }
+
+    /// Starts the pack's clock, as it starts drawing.
+    pub fn restart_clock(&mut self) {
+        let now = Instant::now();
+        self.activated = now;
+        self.last_frame = now;
+        self.frames = 0;
     }
 
     /// The world frame's executors, with the pack's passes.

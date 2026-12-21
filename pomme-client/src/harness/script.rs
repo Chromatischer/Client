@@ -121,6 +121,7 @@ enum Expect {
     Terrain(TerrainExpect),
     Distant(DistantExpect),
     FontAtlas(FontAtlasExpect),
+    ShaderPack(ShaderPackExpect),
     Menu(MenuExpect),
     Screen(ScreenExpect),
     Button(ButtonExpect),
@@ -303,6 +304,14 @@ struct DistantAt {
     at: [i32; 2],
     #[serde(default)]
     gone: bool,
+}
+
+/// Where the selected shader pack is: `off`, `building`, `drawing` or
+/// `failed` (Pomme-only).
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShaderPackExpect {
+    shader_pack: String,
 }
 
 /// The grayscale glyph atlas holds at least `at_least` pages (Pomme-only).
@@ -617,10 +626,11 @@ fn summarize(samples: &[FrameSample]) -> String {
         )
     };
     format!(
-        "{} frames: {:.1} fps, 1% low {:.1} fps; encode {:.2} ms, gpu wait {:.2} ms{gpu}; {:.0} sections, {:.0}k triangles",
+        "{} frames: {:.1} fps, 1% low {:.1} fps, longest {:.1} ms; encode {:.2} ms, gpu wait {:.2} ms{gpu}; {:.0} sections, {:.0}k triangles",
         samples.len(),
         1000.0 / mean(|s| s.interval_ms),
         1000.0 / low,
+        intervals.last().copied().unwrap_or_default(),
         mean(|s| s.frame_ms),
         mean(|s| s.fence_ms),
         mean(|s| s.sections as f32),
@@ -1119,6 +1129,12 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             let state = if *gone { "still" } else { "no" };
             format!("{state} distant terrain at {x}, {z}")
         }),
+        Expect::ShaderPack(ShaderPackExpect { shader_pack }) => {
+            let state = gfx.renderer.shader_pack_state();
+            ensure(state == shader_pack, || {
+                format!("the shader pack is {state}")
+            })
+        }
         Expect::FontAtlas(FontAtlasExpect {
             font_atlas: FontAtlasFields { at_least },
         }) => {
@@ -1449,7 +1465,7 @@ wait_ms = 1"
             .collect();
         assert_eq!(
             summarize(&samples),
-            "200 frames: 96.2 fps, 1% low 20.0 fps; encode 1.00 ms, gpu wait 0.50 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; 10 sections, 2k triangles"
+            "200 frames: 96.2 fps, 1% low 20.0 fps, longest 50.0 ms; encode 1.00 ms, gpu wait 0.50 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; 10 sections, 2k triangles"
         );
     }
 }

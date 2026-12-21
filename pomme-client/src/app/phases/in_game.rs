@@ -6168,12 +6168,7 @@ pub fn update_game(
     if shader_pack.is_some() {
         gfx.renderer.set_pack_world(pack_world(game));
     }
-    if let Err(e) = gfx.renderer.set_shader_pack(shader_pack.as_deref()) {
-        tracing::error!(
-            "Shader pack {}: {e}",
-            shader_pack.unwrap_or_default().display()
-        );
-    }
+    gfx.renderer.set_shader_pack(shader_pack.as_deref());
     let (table, tags) = (
         game.block_registry.block_state_table(),
         game.block_registry.tags(),
