@@ -1092,6 +1092,8 @@ pub struct EntityRenderer {
     pack_layers: [Vec<DrawRecord>; PackLayer::ALL.len()],
     /// The instances this frame's buffer holds.
     instance_count: usize,
+    /// The last `prepare`'s draws, until they're recorded.
+    prepared: Option<Prepared>,
     pipeline_layout: rhi::backend::PipelineLayout,
     camera_layout: rhi::backend::BindGroupLayout,
     texture_layout: rhi::backend::BindGroupLayout,
@@ -3133,6 +3135,7 @@ impl EntityRenderer {
             outline_records: Default::default(),
             pack_layers: Default::default(),
             instance_count: 0,
+            prepared: None,
             pipeline_layout,
             camera_layout,
             texture_layout,
@@ -4140,6 +4143,25 @@ impl EntityRenderer {
         cull_dist: f32,
         target: DrawTarget,
     ) {
+        self.prepare(frame, entities, frustum, anchor, eye, cull_dist, target);
+        self.draw_prepared(pass, frame);
+    }
+
+    /// The CPU half of [`Self::draw`]: builds and writes the instances and
+    /// draw records, which [`Self::draw_prepared`] records. After it,
+    /// [`Self::has_outlines`] answers for these entities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        frame: usize,
+        entities: &[EntityRenderInfo],
+        frustum: &[[f32; 4]; 6],
+        anchor: glam::DVec3,
+        eye: glam::DVec3,
+        cull_dist: f32,
+        target: DrawTarget,
+    ) {
+        self.prepared = None;
         if target == DrawTarget::Camera {
             self.outline_records = Default::default();
             self.pack_layers = Default::default();
@@ -4331,7 +4353,25 @@ impl EntityRenderer {
             }
         };
         buffer.write(bytes);
-        let buffer = buffer.handle();
+        self.prepared = Some(Prepared {
+            buffer: buffer.handle(),
+            count,
+            target,
+            layers: [opaque, armor, culled, translucent, body, wind, eyes, swirl],
+        });
+    }
+
+    /// Records the last [`Self::prepare`]'s draws.
+    pub fn draw_prepared(&mut self, pass: &mut rhi::backend::RenderPassEncoder, frame: usize) {
+        let Some(Prepared {
+            buffer,
+            count,
+            target,
+            layers: [opaque, armor, culled, translucent, body, wind, eyes, swirl],
+        }) = self.prepared.take()
+        else {
+            return;
+        };
         let camera = if target == DrawTarget::Gui {
             self.gui_camera_sets[frame]
         } else {
@@ -4606,6 +4646,16 @@ impl PackLayer {
             Self::Swirl => PackGeometry::Entities,
         }
     }
+}
+
+/// What [`EntityRenderer::prepare`] leaves for
+/// [`EntityRenderer::draw_prepared`]: the instance buffer it wrote, how many
+/// instances it holds, where they draw, and each layer's draws.
+struct Prepared {
+    buffer: rhi::backend::BufferHandle,
+    count: usize,
+    target: DrawTarget,
+    layers: [Vec<DrawRecord>; 8],
 }
 
 /// A culled, drawable entity with its world transform, animation, and the

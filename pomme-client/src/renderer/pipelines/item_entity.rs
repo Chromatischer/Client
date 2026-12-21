@@ -710,6 +710,13 @@ impl ItemEntityPipeline {
         self.outline_runs = runs(items, &self.meshes, |item, _| item.outline_color.is_some());
     }
 
+    /// Whether [`Self::draw`] would leave any of `items` glowing to outline.
+    pub fn outlines(&self, items: &[ItemRenderInfo]) -> bool {
+        items
+            .iter()
+            .any(|item| item.outline_color.is_some() && self.meshes.contains_key(&*item.item_name))
+    }
+
     /// Whether the last `draw` left any glowing copy to outline.
     pub fn has_outlines(&self) -> bool {
         !self.outline_runs.is_empty()

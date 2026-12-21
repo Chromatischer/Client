@@ -4152,6 +4152,7 @@ dependencies = [
  "pomme-item",
  "pomme-protocol",
  "pomme-registry",
+ "pomme-shader",
  "pomme-singleplayer",
  "pomme-text",
  "pyronyx",

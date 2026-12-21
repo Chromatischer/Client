@@ -467,8 +467,22 @@ impl DistantPipeline {
         self.camera_buffers[frame].write(bytemuck::bytes_of(uniform));
     }
 
-    /// The targets at `extent`, made with `frame_depth` (the swapchain's,
-    /// which the setup pass reads), unless they're already made.
+    /// The image and its depth at `extent`, which [`Self::composite`]
+    /// reads, made with `frame_depth` (the swapchain's, which the setup pass
+    /// reads) unless they're already made. Made, they rest in `ShaderRead`
+    /// and `DepthRead`.
+    pub fn targets(
+        &mut self,
+        device: &rhi::backend::Device,
+        extent: rhi::Extent,
+        frame_depth: rhi::backend::TextureHandle,
+        buffers: &DistantBuffers,
+    ) -> Option<[rhi::backend::TextureHandle; 2]> {
+        self.ensure_targets(device, extent, frame_depth, buffers);
+        let targets = self.targets.as_ref()?;
+        Some([targets.color.handle(), targets.depth.handle()])
+    }
+
     fn ensure_targets(
         &mut self,
         device: &rhi::backend::Device,
@@ -597,6 +611,9 @@ impl DistantPipeline {
     /// cleaner's passes, the traversal picking this frame's sections, the
     /// occlusion pass over them, this frame's draw list, and the newly seen
     /// and translucent draws, shaded by the dimension's `cardinal_lighting`.
+    ///
+    /// `frame_depth` is in `DepthRead` and the [`Self::targets`] in their
+    /// attachment uses throughout, as the frame graph leaves them.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -613,11 +630,7 @@ impl DistantPipeline {
     ) {
         self.ensure_targets(device, extent, frame_depth, buffers);
         let targets = self.targets.as_ref().expect("made above");
-        let (color, depth, bound) = (
-            targets.color.handle(),
-            targets.depth.handle(),
-            targets.bound.handle(),
-        );
+        let (depth, bound) = (targets.depth.handle(), targets.bound.handle());
         let view_proj = camera.distant_view_projection(DISTANT_FAR);
         // The scene uniform: the camera's 32-block section, and the
         // projection moved by where it is within it.
@@ -678,16 +691,11 @@ impl DistantPipeline {
             pass.draw_indexed(36, bounds.count(), CUBE_FIRST_INDEX, 0, 0);
         }
         pass.end();
-        encoder.transition_textures(&[
-            TextureTransition::color(bound, TextureUse::DepthAttachment, TextureUse::DepthRead),
-            TextureTransition::color(
-                frame_depth,
-                TextureUse::DepthAttachment,
-                TextureUse::DepthRead,
-            ),
-            TextureTransition::color(color, TextureUse::ShaderRead, TextureUse::ColorAttachment),
-            TextureTransition::color(depth, TextureUse::DepthRead, TextureUse::DepthAttachment),
-        ]);
+        encoder.transition_textures(&[TextureTransition::color(
+            bound,
+            TextureUse::DepthAttachment,
+            TextureUse::DepthRead,
+        )]);
 
         // The image's depth set up from the chunks', then the opaque draws of
         // the draw list built last frame.
@@ -797,15 +805,6 @@ impl DistantPipeline {
         self.bind_quads(&mut pass, frame, targets, true);
         buffers.draw(&pass, Region::Translucent);
         pass.end();
-        encoder.transition_textures(&[
-            TextureTransition::color(
-                frame_depth,
-                TextureUse::DepthRead,
-                TextureUse::DepthAttachment,
-            ),
-            TextureTransition::color(color, TextureUse::ColorAttachment, TextureUse::ShaderRead),
-            TextureTransition::color(depth, TextureUse::DepthAttachment, TextureUse::DepthRead),
-        ]);
     }
 
     /// The cleaner's passes: the nodes allocated and freed since last frame

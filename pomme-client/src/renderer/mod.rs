@@ -5,6 +5,8 @@ pub mod chunk;
 pub(crate) mod distant;
 pub mod entity_model;
 pub(crate) mod fog;
+mod frame;
+pub(crate) mod graph;
 pub(crate) mod packing;
 pub mod pipelines;
 pub(crate) mod rhi;
@@ -114,6 +116,9 @@ pub enum RendererError {
 
     #[error("failed to build the texture atlas: {0}")]
     Atlas(String),
+
+    #[error("failed to record the frame graph: {0}")]
+    Graph(String),
 }
 
 /// A frame's overlay meshes, built before its render pass: building stitches
@@ -416,6 +421,8 @@ pub struct Renderer {
     shader_pack_selected: Option<std::path::PathBuf>,
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
+    /// The frame graph of each vanilla frame shape drawn so far.
+    vanilla_graphs: graph::vanilla::VanillaGraphs,
     chunk_buffers: ChunkBufferStore,
     distant: Option<Distant>,
     /// Each drawn column's compiled sections and bottom section, and what the
@@ -765,6 +772,7 @@ impl Renderer {
             shader_pack: None,
             shader_pack_selected: None,
             pack_world: Default::default(),
+            vanilla_graphs: Default::default(),
             chunk_border_pipeline,
             item_entity_pipeline,
             held_item_pipeline,
@@ -897,68 +905,12 @@ impl Renderer {
         self.last_timings.pace_ms = t_pace.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// Reopens the frame's pass after an offscreen detour, keeping what it
-    /// drew.
     pub fn set_menu_blur_radius(&mut self, radius: u8) {
         self.menu_blur_radius = radius;
     }
 
     pub fn set_chunk_fade_ms(&mut self, fade_ms: u32) {
         self.chunk_buffers.set_fade_ms(fade_ms);
-    }
-
-    /// Vanilla `GuiRenderer.draw`: draws the elements before the first blur
-    /// marker, then blurs the frame there (`processBlurEffect`). The blur is
-    /// written back over the frame for `BlurBackground`, and only kept as the
-    /// frosted panels' texture for `BlurBackdrop`. Returns the reopened pass
-    /// and the next vertex base.
-    fn draw_until_blur(
-        &mut self,
-        encoder: &rhi::backend::CommandEncoder,
-        image_index: u32,
-        frame: usize,
-        mut pass: rhi::backend::RenderPassEncoder,
-        pre_blur: Option<(MenuMesh, bool)>,
-    ) -> (rhi::backend::RenderPassEncoder, u32) {
-        let Some((mesh, in_place)) = pre_blur else {
-            return (pass, 0);
-        };
-        let extent = self.swapchain.extent;
-        let vbase = self.menu_pipeline.draw_prepared(
-            &self.ctx.device,
-            &mut pass,
-            frame,
-            extent.width as f32,
-            extent.height as f32,
-            mesh,
-            0,
-        );
-        // Vanilla `extractBlurredBackground` skips a radius under 1.
-        if !in_place || self.menu_blur_radius > 0 {
-            pass.end();
-            self.post_effects.blur(
-                &self.ctx.device,
-                encoder,
-                self.swapchain.image(image_index),
-                self.menu_blur_radius,
-            );
-            pass = self.resume_frame_pass(encoder, image_index);
-            if in_place {
-                self.post_effects.finish(&mut pass);
-            }
-        }
-        (pass, vbase)
-    }
-
-    fn resume_frame_pass(
-        &self,
-        encoder: &rhi::backend::CommandEncoder,
-        image_index: u32,
-    ) -> rhi::backend::RenderPassEncoder {
-        encoder.begin_render_pass(
-            &self.ctx.device,
-            &self.swapchain.pass(image_index, rhi::LoadOp::Load),
-        )
     }
 
     /// Selects the shader pack at `path`, or turns packs off with `None`. The
@@ -985,30 +937,12 @@ impl Renderer {
         self.pack_world = world;
     }
 
-    /// Draws a world frame's geometry and full-screen passes through the
-    /// selected shader pack, before the swapchain pass draws its `final`;
-    /// `false` when no pack draws this frame.
-    fn render_pack_world(
-        &mut self,
-        encoder: &rhi::backend::CommandEncoder,
-        frame: usize,
-        mode: &RenderMode,
-    ) -> bool {
-        use pipelines::entity_renderer::PackLayer;
-        use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer};
+    /// Whether the selected shader pack draws this world frame, building it
+    /// for the frame's dimension first.
+    fn pack_draws(&mut self, mode: &RenderMode) -> bool {
+        use pipelines::shaderpack::PackRenderer;
 
-        use crate::shaderpack::programs::Stage;
-        let RenderMode::World {
-            sky,
-            moving_blocks,
-            entities,
-            block_entities,
-            render_distance,
-            hand_light,
-            eyes_in_water,
-            ..
-        } = mode
-        else {
+        let RenderMode::World { sky, .. } = mode else {
             return false;
         };
         if self.camera.top_down().is_some() {
@@ -1046,8 +980,39 @@ impl Renderer {
                 }
             }
         }
+        self.shader_pack
+            .as_ref()
+            .is_some_and(|(_, built)| built.is_some())
+    }
+
+    /// Draws a world frame's geometry and full-screen passes through the
+    /// shader pack [`Self::pack_draws`] built, before the frame's render pass
+    /// draws its `final`.
+    fn render_pack_world(
+        &mut self,
+        encoder: &rhi::backend::CommandEncoder,
+        frame: usize,
+        mode: &RenderMode,
+    ) {
+        use pipelines::entity_renderer::PackLayer;
+        use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer};
+
+        use crate::shaderpack::programs::Stage;
+        let RenderMode::World {
+            sky,
+            moving_blocks,
+            entities,
+            block_entities,
+            render_distance,
+            hand_light,
+            eyes_in_water,
+            ..
+        } = mode
+        else {
+            return;
+        };
         let Some(mut pack) = self.shader_pack.as_mut().and_then(|(_, p)| p.take()) else {
-            return false;
+            return;
         };
 
         let device = &self.ctx.device;
@@ -1233,7 +1198,6 @@ impl Renderer {
         if let Some((_, slot)) = &mut self.shader_pack {
             *slot = Some(pack);
         }
-        true
     }
 
     fn recreate_swapchain(&mut self) -> Result<(), RendererError> {
@@ -2654,32 +2618,6 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.begin_frame(&encoder, frame);
         }
-        self.atlas.record_animation_upload(&encoder, frame);
-        if let Some(distant) = &mut self.distant {
-            distant.buffers.record_model_upload(&encoder, frame);
-            distant.buffers.record_uploads(&encoder, frame);
-        }
-        self.lightmap.record(&self.ctx.device, &encoder);
-        self.gpu_stamp(&encoder, frame, "uploads");
-
-        let scissor = rhi::Rect::covering(self.swapchain.extent);
-
-        if matches!(&mode, RenderMode::World { .. }) {
-            let frustum = self.camera.frustum_planes();
-            // The eye (including the third-person offset) is the origin the
-            // chunk vertex shader renders relative to, so the cull must use it
-            // too.
-            self.chunk_buffers.dispatch_cull(
-                &encoder,
-                frame,
-                &frustum,
-                self.camera.anchor(),
-                self.camera_render_position(),
-            );
-            self.gpu_stamp(&encoder, frame, "cull");
-            self.last_timings.sections = self.chunk_buffers.sections_drawn();
-            self.last_timings.triangles = self.chunk_buffers.triangles_drawn();
-        }
 
         let player_team_color = match &mode {
             RenderMode::World {
@@ -2797,14 +2735,7 @@ impl Renderer {
             );
         }
         let mut item_atlas_uvs: HashMap<String, [f32; 4]> = HashMap::new();
-        struct BakeJob {
-            slot: pipelines::gui_item_atlas::Slot,
-            name: String,
-            item_tints: Vec<u32>,
-            display: crate::world::block::model::DisplayTransform,
-            needs_clear: bool,
-        }
-        let mut bake_list: Vec<BakeJob> = Vec::new();
+        let mut bake_list: Vec<frame::BakeJob> = Vec::new();
         for (key, (name, item_tints)) in &unique_items {
             let discard = pipelines::gui_item_atlas::is_animated_item(name);
             if let Some((slot, state)) = self.gui_item_atlas.get_or_allocate(key, discard) {
@@ -2813,7 +2744,7 @@ impl Renderer {
                     if !name.starts_with(HEAD_SKIN_ITEM_PREFIX) {
                         self.ensure_item_mesh(name);
                     }
-                    bake_list.push(BakeJob {
+                    bake_list.push(frame::BakeJob {
                         slot,
                         name: name.clone(),
                         item_tints: item_tints.clone(),
@@ -2829,52 +2760,6 @@ impl Renderer {
                 }
             }
         }
-        if !bake_list.is_empty() {
-            let mut bake = self
-                .gui_item_atlas
-                .begin_bake_pass(&self.ctx.device, &encoder);
-            let required_tint_colors = bake_list.iter().map(|job| job.item_tints.len()).sum();
-            self.gui_item_pipeline.bind_for_bake_pass(
-                &self.ctx.device,
-                &mut bake,
-                frame,
-                bake_list.len(),
-                required_tint_colors,
-            );
-            for job in &bake_list {
-                if job.needs_clear {
-                    self.gui_item_atlas.clear_slot_color(&bake, &job.slot);
-                }
-                bake.set_scissor_rect(self.gui_item_atlas.scissor_rect(&job.slot));
-                let (sx, sy) = self.gui_item_atlas.slot_origin_pixels(&job.slot);
-                if let Some(key) = job.name.strip_prefix(HEAD_SKIN_ITEM_PREFIX) {
-                    self.gui_item_pipeline.bake_head_to_slot(
-                        &bake,
-                        frame,
-                        &self.item_entity_pipeline,
-                        sx,
-                        sy,
-                        self.gui_item_atlas.slot_px(),
-                        key,
-                        job.display,
-                    );
-                } else {
-                    self.gui_item_pipeline.bake_to_slot(
-                        &bake,
-                        frame,
-                        &self.item_entity_pipeline,
-                        sx,
-                        sy,
-                        self.gui_item_atlas.slot_px(),
-                        &job.name,
-                        job.display,
-                        &job.item_tints,
-                    );
-                }
-            }
-            self.gui_item_atlas.end_bake_pass(&encoder, bake);
-        }
-
         let frame_start = std::time::Instant::now();
         if let RenderMode::World {
             particles,
@@ -2919,557 +2804,30 @@ impl Renderer {
             RenderMode::World { overlay, .. } => overlay,
             RenderMode::MainMenu { elements, .. } => elements,
         };
-        let PreparedMenu {
-            portal,
-            pre_blur,
-            below,
-            above,
-        } = PreparedMenu::new(&mut self.menu_pipeline, menu_elements, &item_atlas_uvs);
-        if self
-            .menu_pipeline
-            .flush_glyph_uploads(&self.ctx.device, &encoder, frame)
-        {
-            self.world_text_pipeline.rebind_font(
-                &self.ctx.device,
-                self.menu_pipeline.mc_font_texture(),
-                self.menu_pipeline.mc_font_color_texture(),
-                self.menu_pipeline.mc_font_sampler(),
-            );
-        }
-        let pack_drawn = self.render_pack_world(&encoder, frame, &mode);
+        let menu = PreparedMenu::new(&mut self.menu_pipeline, menu_elements, &item_atlas_uvs);
+        let (shape, distant_targets) = self.frame_shape(frame, &mode, &menu);
 
-        // Depth kept past the pass: distant terrain draws against it in
-        // passes of its own, then the frame goes on.
-        let mut pass = encoder.begin_render_pass(
-            &self.ctx.device,
-            &self.swapchain.pass_keeping_depth(
+        let mut graphs = std::mem::take(&mut self.vanilla_graphs);
+        let recorded = graphs.get(shape).and_then(|executor| {
+            let mut hooks = frame::VanillaFrame::new(
+                self,
+                &mode,
+                frame,
                 image_index,
-                rhi::LoadOp::Clear(clear_color),
-                rhi::LoadOp::Clear(1.0),
-            ),
-        );
-
-        let sw = self.swapchain.extent.width as f32;
-        let sh = self.swapchain.extent.height as f32;
-
-        match &mode {
-            RenderMode::World {
-                block_render,
-                overlay: _,
-                swing_progress,
-                use_anim,
-                held_items,
-                preview_items,
-                hands_held,
-                main_hand_right,
-                hand_light,
-                shown_hands,
-                player_team_color: _,
-                render_first_person_hand,
-                destroy_info,
-                block_outline,
-                show_chunk_borders,
-                sky,
-                shadows,
-                moving_blocks,
-                entities,
-                item_entities,
-                block_entities,
-                particles: _,
-                nameplates: _,
-                signs: _,
-                weather,
-                world_border,
-                cloud_mode,
-                render_distance,
-                distant_terrain,
-                player_preview,
-                book_preview,
-                entity_preview,
-                eyes_in_water,
-            } => {
-                let cull_ms = if pack_drawn {
-                    // TODO: the block outline, which packs draw through
-                    // `gbuffers_line`.
-                    if let Some((_, Some(pack))) = &mut self.shader_pack {
-                        pack.draw_final(&self.ctx.device, &mut pass, frame);
-                    }
-                    0.0
-                } else {
-                    // Vanilla water fog hides the sky dome and clouds; the
-                    // framebuffer is cleared to the water fog color, so
-                    // skipping them tints the view when looking up out of
-                    // geometry.
-                    let (fog_distance, _) = self.distant_fog(*render_distance, *distant_terrain);
-                    if !*eyes_in_water {
-                        self.sky_pipeline.update_and_draw(
-                            &mut pass,
-                            frame,
-                            &self.camera,
-                            sky,
-                            fog_distance,
-                        );
-                    }
-                    self.gpu_stamp(&encoder, frame, "sky");
-                    let t_cull = std::time::Instant::now();
-                    // A pack that failed to build leaves its vertex format
-                    // until the next frame remeshes; skip those.
-                    let vanilla_terrain = self.chunk_buffers.format() == TerrainFormat::Vanilla;
-                    if vanilla_terrain {
-                        // Solid (no discard) first so it lays down depth and
-                        // early-Z lets the front-to-back order reject occluded
-                        // fragments; cutout after.
-                        self.moving_block_buffers
-                            .upload(&self.ctx.device, frame, moving_blocks);
-                        self.chunk_pipeline.bind(&mut pass, frame, false);
-                        self.chunk_buffers
-                            .draw_indirect(&pass, frame, Layer::Solid, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, Layer::Solid);
-                        self.chunk_pipeline.bind(&mut pass, frame, true);
-                        self.chunk_buffers
-                            .draw_indirect(&pass, frame, Layer::Cutout, View::Camera);
-                        self.moving_block_buffers.draw(&pass, frame, Layer::Cutout);
-                    }
-                    let cull_ms = t_cull.elapsed().as_secs_f32() * 1000.0;
-                    self.gpu_stamp(&encoder, frame, "terrain");
-
-                    let eye = self.camera_render_position();
-                    let draws = self.distant_draws(*distant_terrain);
-                    let mut distant = self.distant.as_mut().filter(|_| draws);
-                    if let Some(distant) = &mut distant {
-                        distant.buffers.update_roots(eye);
-                    }
-                    // Distant terrain draws after the chunks' solid and cutout
-                    // passes: bounded by their depth, into its own image, then
-                    // laid into the frame. Nothing to traverse means nothing
-                    // to draw or request.
-                    if let Some(distant) = distant.filter(|d| d.buffers.top_count() > 0) {
-                        let extent = self.swapchain.extent;
-                        pass.end();
-                        distant.pipeline.render(
-                            &self.ctx.device,
-                            &encoder,
-                            frame,
-                            &mut distant.buffers,
-                            &self.camera,
-                            eye,
-                            *render_distance,
-                            self.swapchain.depth.handle(),
-                            extent,
-                            sky.cardinal_light.table(),
-                        );
-                        pass = encoder.begin_render_pass(
-                            &self.ctx.device,
-                            &self.swapchain.pass_keeping_depth(
-                                image_index,
-                                rhi::LoadOp::Load,
-                                rhi::LoadOp::Load,
-                            ),
-                        );
-                        distant.pipeline.composite(
-                            &mut pass,
-                            frame,
-                            &self.camera,
-                            (*render_distance * 16) as f32,
-                            (*distant_terrain * 16) as f32,
-                        );
-                    }
-
-                    self.gpu_stamp(&encoder, frame, "distant");
-
-                    let anchor = self.camera.anchor();
-
-                    if let Some((block_pos, stage, state)) = destroy_info {
-                        self.block_overlay_pipeline.draw(
-                            &mut pass,
-                            frame,
-                            *block_render,
-                            *state,
-                            block_pos,
-                            anchor,
-                            *stage,
-                        );
-                    }
-                    let ent_frustum = self.camera.frustum_planes();
-                    let ent_cull_dist = entity_cull_distance(*render_distance);
-
-                    self.entity_shadow_pipeline
-                        .draw(&mut pass, frame, shadows, anchor, eye);
-
-                    self.entity_renderer.draw(
-                        &mut pass,
-                        frame,
-                        entities,
-                        &ent_frustum,
-                        anchor,
-                        eye,
-                        ent_cull_dist,
-                        DrawTarget::Camera,
-                    );
-
-                    self.block_entity_pipeline.draw(
-                        &mut pass,
-                        frame,
-                        anchor,
-                        block_entities.camera(),
-                    );
-
-                    self.item_entity_pipeline.draw(
-                        &self.ctx.device,
-                        &mut pass,
-                        frame,
-                        item_entities,
-                    );
-
-                    self.custom_geometry_pipeline.draw(&mut pass, frame);
-
-                    // Break particles draw after entities but before
-                    // translucent water: they write depth, and pomme's water
-                    // doesn't, so this lets water blend over particles behind
-                    // it (vanilla draws particles after all translucents into a
-                    // depth-sharing target).
-                    self.particle_pipeline.draw(&mut pass, frame);
-
-                    // After entities, block entities and particles, as
-                    // `LevelRenderer.submitFeatures` submits it.
-                    if let Some((origin, boxes)) = block_outline {
-                        let origin = (*origin - anchor).as_vec3();
-                        let screen = [self.screen_width() as f32, self.screen_height() as f32];
-                        self.block_outline_pipeline
-                            .draw(&mut pass, frame, boxes, origin, screen);
-                    }
-
-                    self.gpu_stamp(&encoder, frame, "entities");
-
-                    self.entity_renderer.draw_water_masks(&mut pass, frame);
-
-                    // Translucent terrain draws after opaque terrain and
-                    // entities so it blends over them; depth-tested (occluded
-                    // by geometry in front) but doesn't write depth.
-                    // TODO: vanilla writes depth here and sorts its translucent
-                    // quads back to front.
-                    if vanilla_terrain {
-                        self.chunk_pipeline.bind_translucent(&mut pass, frame);
-                        self.chunk_buffers.draw_indirect(
-                            &pass,
-                            frame,
-                            Layer::Translucent,
-                            View::Camera,
-                        );
-                        self.moving_block_buffers
-                            .draw(&pass, frame, Layer::Translucent);
-                    }
-                    self.gpu_stamp(&encoder, frame, "translucent");
-
-                    // Clouds draw after opaque world geometry (so terrain
-                    // occludes them) and before weather, depth-tested against
-                    // the scene.
-                    if !*eyes_in_water {
-                        self.cloud_pipeline.update_and_draw(
-                            &mut pass,
-                            frame,
-                            &self.camera,
-                            sky,
-                            *cloud_mode,
-                        );
-                    }
-
-                    // Weather draws after opaque world geometry (depth-tested
-                    // against terrain) but before the depth clear for the hand
-                    // pass.
-                    self.weather_pipeline.update_and_draw(
-                        &mut pass,
-                        frame,
-                        &self.camera,
-                        sky,
-                        weather,
-                    );
-
-                    if *show_chunk_borders {
-                        self.chunk_border_pipeline.draw(&mut pass, frame);
-                    }
-                    self.world_text_pipeline.draw(&mut pass, frame);
-                    // Last in the pass, as in vanilla: the walls write depth,
-                    // which would cut off anything drawn behind them after.
-                    self.world_border_pipeline.update_and_draw(
-                        &mut pass,
-                        frame,
-                        &self.camera,
-                        world_border,
-                        *render_distance as f32 * 16.0,
-                    );
-                    self.gpu_stamp(&encoder, frame, "clouds");
-                    cull_ms
-                };
-
-                pass.clear_depth(scissor);
-
-                if *render_first_person_hand
-                    && self.camera.mode == camera::CameraMode::FirstPerson
-                    && self.camera.top_down().is_none()
-                {
-                    let aspect = sw / sh.max(1.0);
-                    let hud_fov = self.camera.hud_fov_radians();
-                    // Vanilla applies bobHurt (death + hurt) and bobView to the
-                    // first-person arm/item pose stack as well as the world.
-                    let view_effect = self.camera.view_effect_matrix();
-                    let hand_pose = self.camera.hand_pose();
-                    // Vanilla submitArmWithItem draws the bare arm only for an
-                    // empty main hand; held items render alone, and an empty
-                    // offhand draws nothing. The main arm is the options' one,
-                    // which the server echoes back as `getMainArm`.
-                    // TODO: map (`renderOneHandedMap`/`renderTwoHandedMap`)
-                    // and the crossbow loading pose, once crossbow use is
-                    // tracked.
-                    if shown_hands.main && !hands_held[0] {
-                        self.hand_pipeline.update_and_draw(
-                            &mut pass,
-                            frame,
-                            aspect,
-                            hud_fov,
-                            swing_progress[0],
-                            *main_hand_right,
-                            // `FirstPersonHandsAndItemsRenderer`: the sleeve of
-                            // the arm drawn.
-                            if *main_hand_right {
-                                PlayerModelPart::RightSleeve
-                            } else {
-                                PlayerModelPart::LeftSleeve
-                            }
-                            .shown_in(self.skin_parts),
-                            view_effect,
-                            hand_pose,
-                            *hand_light,
-                            sky.cardinal_light,
-                        );
-                    }
-                    let shown = [shown_hands.main, shown_hands.off];
-                    let hands: Vec<_> = (0..2)
-                        .filter(|&i| shown[i])
-                        .filter_map(|i| {
-                            Some(HeldHand {
-                                item: held_items[i].as_ref()?,
-                                main_hand: i == 0,
-                                right_arm: *main_hand_right == (i == 0),
-                                swing_progress: swing_progress[i],
-                                use_anim: use_anim[i],
-                            })
-                        })
-                        .collect();
-                    if !hands.is_empty() {
-                        self.held_item_pipeline.update_and_draw(
-                            &self.ctx.device,
-                            &mut pass,
-                            frame,
-                            aspect,
-                            hud_fov,
-                            &hands,
-                            &self.item_entity_pipeline,
-                            view_effect,
-                            hand_pose,
-                            *hand_light,
-                            sky.cardinal_light,
-                        );
-                    }
-                }
-
-                self.gpu_stamp(&encoder, frame, "hand");
-
-                // Vanilla blits the outline after the hand, before the GUI.
-                if self.entity_renderer.has_outlines() || self.item_entity_pipeline.has_outlines() {
-                    pass.end();
-                    let mut outline = self.entity_outline.begin(&self.ctx.device, &encoder);
-                    self.entity_renderer.draw_outlines(&mut outline, frame);
-                    self.item_entity_pipeline.draw_outlines(&mut outline, frame);
-                    self.entity_outline
-                        .finish(&self.ctx.device, &encoder, outline);
-                    pass = self.resume_frame_pass(&encoder, image_index);
-                    self.entity_outline.composite(&mut pass);
-                }
-
-                // Vanilla `applyPostEffects`, straight after the outline.
-                if self.post_effects.effect().is_some() {
-                    pass.end();
-                    self.post_effects.apply(
-                        &self.ctx.device,
-                        &encoder,
-                        self.swapchain.image(image_index),
-                    );
-                    pass = self.resume_frame_pass(&encoder, image_index);
-                    self.post_effects.finish(&mut pass);
-                }
-
-                self.gpu_stamp(&encoder, frame, "post");
-
-                if portal {
-                    self.custom_geometry_pipeline.draw_screen_portal(&mut pass);
-                }
-                let (blurred_pass, vbase) =
-                    self.draw_until_blur(&encoder, image_index, frame, pass, pre_blur);
-                pass = blurred_pass;
-                let vbase = self.menu_pipeline.draw_prepared(
-                    &self.ctx.device,
-                    &mut pass,
-                    frame,
-                    sw,
-                    sh,
-                    below,
-                    vbase,
-                );
-
-                // Each preview box gets its depth cleared and its own scissor
-                // while the 3D content draws.
-                if let Some(p) = player_preview
-                    && let Some(rect) = preview_box_rect(p.rect, self.swapchain.extent)
-                {
-                    pass.clear_depth(rect);
-                    pass.set_scissor_rect(rect);
-                    // Hands are main then off; arms are right then left.
-                    let arm_hand = |arm: usize| usize::from(*main_hand_right != (arm == 0));
-                    let arm_poses = [0, 1].map(|arm| {
-                        let hand = arm_hand(arm);
-                        HumanoidArmPose::for_hand(
-                            hands_held[hand],
-                            matches!(use_anim[hand], Some(UseAnim::Block)),
-                        )
-                    });
-                    let preview = self.skin_preview.draw_in_box(
-                        &mut pass,
-                        frame,
-                        p,
-                        sw,
-                        sh,
-                        &self.entity_renderer,
-                        arm_poses,
-                    );
-                    let hands: Vec<_> = (0..2)
-                        .filter_map(|arm| {
-                            let hand = arm_hand(arm);
-                            Some(PreviewHand {
-                                item: preview_items.as_ref()?[hand].as_ref()?,
-                                right_arm: arm == 0,
-                                hand: preview.hands[arm],
-                            })
-                        })
-                        .collect();
-                    if !hands.is_empty() {
-                        self.held_item_pipeline.draw_preview(
-                            &self.ctx.device,
-                            &mut pass,
-                            frame,
-                            preview.view_proj,
-                            preview.normal_basis,
-                            &hands,
-                            &self.item_entity_pipeline,
-                        );
-                    }
-                    pass.set_scissor_rect(scissor);
-                }
-
-                if let Some(p) = book_preview
-                    && let Some(rect) = preview_box_rect(p.rect, self.swapchain.extent)
-                {
-                    pass.clear_depth(rect);
-                    pass.set_scissor_rect(rect);
-                    self.book_preview.draw_in_box(&mut pass, frame, *p, sw, sh);
-                    pass.set_scissor_rect(scissor);
-                }
-
-                if let Some(draw) = entity_preview
-                    && let Some(rect) = preview_box_rect(draw.preview.rect, self.swapchain.extent)
-                {
-                    pass.clear_depth(rect);
-                    pass.set_scissor_rect(rect);
-                    let view_proj = gui_view_proj(sw, sh);
-                    self.entity_renderer.draw_in_gui(
-                        &mut pass,
-                        frame,
-                        &draw.preview.info,
-                        view_proj,
-                    );
-                    let hands: Vec<_> = draw
-                        .hands
-                        .iter()
-                        .map(|(item, right_arm, hand)| PreviewHand {
-                            item,
-                            right_arm: *right_arm,
-                            hand: *hand,
-                        })
-                        .collect();
-                    if !hands.is_empty() {
-                        // Already in the box's view space, where its items
-                        // are lit.
-                        self.held_item_pipeline.draw_preview(
-                            &self.ctx.device,
-                            &mut pass,
-                            frame,
-                            view_proj,
-                            glam::Mat3::IDENTITY,
-                            &hands,
-                            &self.item_entity_pipeline,
-                        );
-                    }
-                    pass.set_scissor_rect(scissor);
-                }
-
-                self.menu_pipeline.draw_prepared(
-                    &self.ctx.device,
-                    &mut pass,
-                    frame,
-                    sw,
-                    sh,
-                    above,
-                    vbase,
-                );
-
+                clear_color,
+                bake_list,
+                menu,
+                distant_targets,
+            );
+            let recorded = executor.execute(&encoder, &mut hooks);
+            let cull_ms = hooks.cull_ms;
+            if shape.world {
                 self.last_timings.cull_ms = cull_ms;
                 self.last_timings.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
             }
-            RenderMode::MainMenu {
-                scroll,
-                elements: _,
-                cursor,
-                skin,
-            } => {
-                let aspect = sw / sh.max(1.0);
-                self.panorama_pipeline
-                    .draw(&mut pass, frame, *scroll, aspect, 0.0);
-
-                let (blurred_pass, vbase) =
-                    self.draw_until_blur(&encoder, image_index, frame, pass, pre_blur);
-                pass = blurred_pass;
-
-                if let Some(skin) = *skin {
-                    self.skin_preview.draw(
-                        &mut pass, frame, aspect, skin.at.0, skin.at.1, skin.scale, cursor.0,
-                        cursor.1, sw, sh,
-                    );
-                }
-
-                let vbase = self.menu_pipeline.draw_prepared(
-                    &self.ctx.device,
-                    &mut pass,
-                    frame,
-                    sw,
-                    sh,
-                    below,
-                    vbase,
-                );
-                self.menu_pipeline.draw_prepared(
-                    &self.ctx.device,
-                    &mut pass,
-                    frame,
-                    sw,
-                    sh,
-                    above,
-                    vbase,
-                );
-            }
-        }
-
-        pass.end();
-        self.swapchain.ready_to_present(&encoder, image_index);
-        self.gpu_stamp(&encoder, frame, "hud");
+            recorded
+        });
+        self.vanilla_graphs = graphs;
 
         // The image is ready to present; grab it first if F2 was pressed.
         self.screenshot.record_if_armed(
@@ -3501,7 +2859,86 @@ impl Renderer {
         self.last_timings.fence_ms = fence_ms;
         self.last_timings.acquire_ms = acquire_ms;
         self.last_timings.present_ms = present_ms;
-        Ok(())
+        recorded.map_err(RendererError::Graph)
+    }
+
+    /// The frame's shape, known before it records: whether a shader pack
+    /// draws the world, whether distant terrain has anything to draw (its
+    /// targets made then), whether anything glows (the entities' instances
+    /// prepared to know), and whether a post effect applies or the GUI
+    /// blurs.
+    fn frame_shape(
+        &mut self,
+        frame: usize,
+        mode: &RenderMode,
+        menu: &PreparedMenu,
+    ) -> (
+        graph::vanilla::Shape,
+        Option<[rhi::backend::TextureHandle; 2]>,
+    ) {
+        let mut shape = graph::vanilla::Shape {
+            world: matches!(mode, RenderMode::World { .. }),
+            // Vanilla `extractBlurredBackground` skips a radius under 1.
+            blur: menu
+                .pre_blur
+                .as_ref()
+                .is_some_and(|(_, in_place)| !in_place || self.menu_blur_radius > 0),
+            ..Default::default()
+        };
+        let RenderMode::World {
+            entities,
+            item_entities,
+            render_distance,
+            distant_terrain,
+            ..
+        } = mode
+        else {
+            return (shape, None);
+        };
+        shape.pack = self.pack_draws(mode);
+        let eye = self.camera_render_position();
+        let draws = self.distant_draws(*distant_terrain);
+        let mut distant_targets = None;
+        // Distant terrain draws after the chunks' solid and cutout passes:
+        // bounded by their depth, into its own image, then laid into the
+        // frame. Nothing to traverse means nothing to draw or request.
+        if !shape.pack
+            && let Some(distant) = self.distant.as_mut().filter(|_| draws)
+        {
+            distant.buffers.update_roots(eye);
+            if distant.buffers.top_count() > 0 {
+                distant_targets = distant.pipeline.targets(
+                    &self.ctx.device,
+                    self.swapchain.extent,
+                    self.swapchain.depth.handle(),
+                    &distant.buffers,
+                );
+            }
+        }
+        shape.distant = distant_targets.is_some();
+        // A shader pack prepares them again with its programs bound.
+        let frustum = self.camera.frustum_planes();
+        self.entity_renderer.prepare(
+            frame,
+            entities,
+            &frustum,
+            self.camera.anchor(),
+            eye,
+            entity_cull_distance(*render_distance),
+            DrawTarget::Camera,
+        );
+        // Packs don't draw item entities: the last vanilla frame's outlines
+        // stay.
+        let item_outlines = if shape.pack {
+            self.item_entity_pipeline.has_outlines()
+        } else {
+            self.item_entity_pipeline.outlines(item_entities)
+        };
+        // Vanilla blits the outline after the hand, before the GUI, and
+        // `applyPostEffects` straight after.
+        shape.outline = self.entity_renderer.has_outlines() || item_outlines;
+        shape.post = self.post_effects.effect().is_some();
+        (shape, distant_targets)
     }
 }
 
