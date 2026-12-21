@@ -1401,6 +1401,23 @@ impl Lowering<'_> {
                 let (Some(from), Some(to)) = (from, self.resolve(to, decl, true)) else {
                     return;
                 };
+                // The graph copies depth exactly, for Iris packs, but the
+                // executor copies color alone.
+                if let Some(depth) = [from, to].into_iter().find(|a| {
+                    texture(&self.graph.resources[a.resource.0 as usize])
+                        .format
+                        .is_depth()
+                }) {
+                    let name = self.graph.resources[depth.resource.0 as usize].name.clone();
+                    self.err(
+                        "E0212",
+                        format!(
+                            "pass `{label}` copies depth texture `{name}`; copies are of color"
+                        ),
+                        &decl.span,
+                    );
+                    return;
+                }
                 self.first_write(to);
                 Pass {
                     kind: PassKind::Copy { from, to },

@@ -385,3 +385,49 @@ fn a_deep_mip_has_a_size() {
     };
     compile(&graph).expect("both are 1 × 1");
 }
+
+/// Depth copies are exact: into depth of the same size, between copy uses.
+#[test]
+fn depth_copies_are_exact() {
+    let copy = |to: u32| Pass {
+        kind: PassKind::Copy {
+            from: Access::base(ResourceId(1)),
+            to: Access::base(ResourceId(to)),
+        },
+        ..Pass::engine("copy")
+    };
+    let mut graph = frame(vec![drawing("opaque", CLEAR, CLEAR_DEPTH), copy(2)]);
+    graph.resources.extend([
+        texture("depth_copy", TextureDesc::screen(Format::Depth32Float)),
+        texture(
+            "small_copy",
+            TextureDesc {
+                size: Size::fixed(64, 64),
+                ..TextureDesc::screen(Format::Depth32Float)
+            },
+        ),
+        texture("color_copy", TextureDesc::screen(Format::R32Float)),
+    ]);
+    let compiled = compile(&graph).expect("an exact depth copy");
+    assert_eq!(
+        compiled.passes[1].barriers,
+        [
+            Barrier {
+                subresource: Access::whole(ResourceId(1)),
+                from: Use::DepthAttachment,
+                to: Use::CopySrc,
+            },
+            Barrier {
+                subresource: Access::whole(ResourceId(2)),
+                from: Use::Undefined,
+                to: Use::CopyDst,
+            },
+        ]
+    );
+    // The depth is stored for the copy.
+    assert_eq!(compiled.passes[0].depth.unwrap().store, StoreOp::Store);
+    graph.passes[1] = copy(3);
+    assert_eq!(codes(&graph), ["E0212", "E0212"]);
+    graph.passes[1] = copy(4);
+    assert_eq!(codes(&graph), ["E0212"]);
+}

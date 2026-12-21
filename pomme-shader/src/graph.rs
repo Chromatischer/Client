@@ -386,12 +386,12 @@ impl Compiler<'_> {
                     );
                 }
                 Slot::CopyFrom | Slot::CopyTo if d.format.is_depth() => {
-                    self.error(
-                        "E0212",
-                        format!(
-                            "pass `{name}` copies depth texture `{rname}`; copies are of color"
-                        ),
-                    );
+                    if let Some(why) = self.depth_copy_mismatch(&pass.kind) {
+                        self.error(
+                            "E0212",
+                            format!("pass `{name}` copies depth texture `{rname}` {why}"),
+                        );
+                    }
                 }
                 Slot::Color(_) if d.format.is_depth() => {
                     self.error(
@@ -465,6 +465,30 @@ impl Compiler<'_> {
             .help = Some("set `write`, or keep the depth".to_owned());
         }
         self.diagnostics.len() == before
+    }
+
+    /// Why a copy that touches depth can't be the exact copy depth
+    /// copies are, or `None` if it can.
+    fn depth_copy_mismatch(&self, kind: &PassKind) -> Option<&'static str> {
+        let PassKind::Copy { from, to } = kind else {
+            return None;
+        };
+        let (a, b) = (
+            texture(self.resource(from.resource)),
+            texture(self.resource(to.resource)),
+        );
+        if a.format != b.format {
+            return Some("between formats; depth is copied only into depth of its format");
+        }
+        let extent = |d: &TextureDesc, mip: Option<u32>| -> Vec<[u32; 2]> {
+            let shrink = |v: u32| v.checked_shr(mip.unwrap_or(0)).unwrap_or(0).max(1);
+            PROBES
+                .iter()
+                .map(|(screen, output)| d.size.resolve(*screen, *output).map(shrink))
+                .collect()
+        };
+        (extent(a, from.mip) != extent(b, to.mip))
+            .then_some("into one of another size; depth copies are exact")
     }
 
     /// E0211: a pass reads and writes overlapping subresources. E0217: a

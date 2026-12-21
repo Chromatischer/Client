@@ -260,6 +260,43 @@ source = "pomme:scene"
     assert_eq!((span.file.as_str(), span.line), ("pomme-shader.toml", 11));
 }
 
+/// The graph copies depth for Iris packs, but a native pack's copies stay
+/// color: the executor blits.
+#[test]
+fn native_copies_are_of_color() {
+    let source = memory(&[(
+        "pomme-shader.toml",
+        &format!(
+            "{HEADER}{}",
+            r#"
+[resources.depth_copy]
+kind = "texture"
+format = "depth32float"
+size = "screen"
+
+[[pass]]
+name = "copy"
+kind = "copy"
+from = "pomme:depth"
+to = "depth_copy"
+
+[[pass]]
+kind = "present"
+source = "pomme:scene"
+"#
+        ),
+    )]);
+    let diagnostics = native::build(&source).expect_err("it copies depth");
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(
+        codes,
+        ["E0212"],
+        "{}",
+        native::render(&diagnostics, &source)
+    );
+    assert!(diagnostics[0].message.contains("copies are of color"));
+}
+
 /// What `render` prints: the code, the message, the line with carets, and
 /// the help.
 #[test]

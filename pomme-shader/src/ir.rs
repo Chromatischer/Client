@@ -335,7 +335,8 @@ pub enum PassKind {
         shader: ShaderId,
         dispatch: Dispatch,
     },
-    /// A filtered blit of one color mip into another, scaled to fit.
+    /// A filtered blit of one color mip into another, scaled to fit, or an
+    /// exact copy of a depth mip into another of the same size.
     Copy { from: Access, to: Access },
     /// The engine's geometry of each class in `draws`, in order, through
     /// the class's stages, into the color targets over the depth target.
