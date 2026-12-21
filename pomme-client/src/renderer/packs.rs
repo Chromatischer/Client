@@ -768,15 +768,17 @@ fn with_cache<T>(
     let built = build(cache.as_ref().map(|(cache, _)| cache));
     stats.pipelines = started.elapsed();
     if let (Some((cache, used)), Some(file)) = (cache, file) {
-        match cache.data(device) {
-            Ok(data) if built.is_ok() && needs_saving(data.len(), loaded.len(), used) => {
+        // A failed or cancelled build's pipelines aren't worth keeping.
+        let data = built.as_ref().ok().map(|_| cache.data(device));
+        match data {
+            Some(Ok(data)) if needs_saving(data.len(), loaded.len(), used) => {
                 stats.cache_saved = data.len();
                 if let Err(e) = file.save(&data) {
                     tracing::warn!("Cannot save {}: {e}", file.path().display());
                 }
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("{e}"),
+            Some(Ok(_)) | None => {}
+            Some(Err(e)) => tracing::warn!("{e}"),
         }
         cache.destroy(device);
     }

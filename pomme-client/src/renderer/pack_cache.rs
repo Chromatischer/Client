@@ -97,16 +97,8 @@ impl CacheFile {
             Err(e) if e.kind() == io::ErrorKind::NotFound => field(&mut key, b""),
             Err(e) => return Err(e),
         }
-        let prefix: String = name
-            .to_string_lossy()
-            .trim_start_matches('.')
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(NAME_PREFIX)
-            .collect();
-        let id = u64::from_le_bytes(slot[..8].try_into().expect("8 bytes"));
         Ok(Self {
-            path: dir.join(format!("{prefix}-{id:016x}.{EXTENSION}")),
+            path: dir.join(file_name(name, dimension)),
             key: key.finalize().into(),
         })
     }
@@ -167,19 +159,31 @@ impl CacheFile {
         file.write_all(&Sha256::digest(payload))?;
         file.write_all(payload)?;
         file.persist(&self.path).map_err(|e| e.error)?;
-        prune(dir, &self.path, MAX_DIR_BYTES)
+        // The cache is saved; a folder that can't be pruned now is next time.
+        if let Err(e) = prune(dir, &self.path, MAX_DIR_BYTES) {
+            tracing::warn!("Cannot prune {}: {e}", dir.display());
+        }
+        Ok(())
     }
 }
 
 /// Deletes the oldest cache files in `dir` but `keep` until they all take
 /// at most `limit` bytes.
+/// Another client may save or prune the same folder at once, so a file
+/// that is gone, or can't be deleted, is passed over.
 fn prune(dir: &Path, keep: &Path, limit: u64) -> io::Result<()> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = entry.metadata()?;
-        if meta.is_file() && path.extension() == Some(OsStr::new(EXTENSION)) {
+        let path = entry?.path();
+        if path.extension() != Some(OsStr::new(EXTENSION)) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.is_file() {
             files.push((meta.modified()?, meta.len(), path));
         }
     }
@@ -189,12 +193,33 @@ fn prune(dir: &Path, keep: &Path, limit: u64) -> io::Result<()> {
         if total <= limit {
             break;
         }
-        if path != keep {
-            fs::remove_file(&path)?;
-            total -= len;
+        if path == keep {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => total -= len,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => total -= len,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
+}
+
+/// The file name of a pack's cache: a readable prefix of the pack's name
+/// and a hash of its whole name and dimension, short and safe on every
+/// file system.
+fn file_name(name: &OsStr, dimension: Option<&str>) -> String {
+    let prefix: String = name
+        .to_string_lossy()
+        .trim_start_matches('.')
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(NAME_PREFIX)
+        .collect();
+    let slot = slot(name, dimension);
+    let id = u64::from_le_bytes(slot[..8].try_into().expect("8 bytes"));
+    format!("{prefix}-{id:016x}.{EXTENSION}")
 }
 
 /// Which cache a pack's name and dimension (none for a native pack) have:
@@ -392,23 +417,21 @@ mod tests {
 
     #[test]
     fn names_that_read_alike_get_their_own_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths: Vec<PathBuf> = ["光影A", "测试A", "Pack (Low)", "Pack [Low]", "CON"]
+        let names: Vec<String> = ["光影A", "测试A", "Pack (Low)", "Pack [Low]", "CON"]
             .iter()
-            .map(|name| {
-                let pack = dir.path().join(name);
-                fs::write(&pack, name).unwrap();
-                file(dir.path(), &pack, None).path().to_path_buf()
-            })
+            .map(|name| file_name(OsStr::new(name), None))
+            .chain([file_name(OsStr::new("CON"), Some("minecraft:overworld"))])
             .collect();
-        for (i, a) in paths.iter().enumerate() {
-            assert!(paths[i + 1..].iter().all(|b| a != b), "{a:?} is shared");
+        for (i, a) in names.iter().enumerate() {
+            assert!(names[i + 1..].iter().all(|b| a != b), "{a} is shared");
         }
-        let long = dir.path().join("x".repeat(250));
-        fs::write(&long, "x").unwrap();
-        let cache = file(dir.path(), &long, Some("minecraft:overworld"));
-        assert!(cache.path().file_name().unwrap().len() < 80);
-        cache.save(b"long").unwrap();
+        assert!(
+            names[4].starts_with("CON-"),
+            "not a device name: {}",
+            names[4]
+        );
+        let long = file_name(OsStr::new(&"x".repeat(250)), Some("minecraft:overworld"));
+        assert!(long.len() < 80, "{long}");
     }
 
     #[test]
@@ -457,9 +480,12 @@ mod tests {
                 .set_modified(time)
                 .unwrap();
         }
+        // Not a cache file, whatever its size.
+        fs::write(dir.path().join("notes.txt"), [0; 1000]).unwrap();
         prune(dir.path(), &dir.path().join("a.vkcache"), 200).unwrap();
         let left = |n: &str| dir.path().join(format!("{n}.vkcache")).exists();
         assert!(left("a") && !left("b") && left("c"));
+        assert!(dir.path().join("notes.txt").exists());
     }
 
     #[test]
