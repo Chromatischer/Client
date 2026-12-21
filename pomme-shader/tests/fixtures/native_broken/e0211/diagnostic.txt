@@ -1,0 +1,6 @@
+error[E0211]: pass `feedback` reads and writes the same subresource of `output`
+  --> pomme-shader.toml:16:1
+   |
+16 | [[pass]]
+   | ^^^^^^^^
+help: write to another resource, or another mip or layer

@@ -1,0 +1,5 @@
+error[E0407]: `main` in `src/main.wgsl` does not exist; pass `draw` needs a @fragment function
+  --> pomme-shader.toml:14:9
+   |
+14 | entry = "main"
+   |         ^^^^^^

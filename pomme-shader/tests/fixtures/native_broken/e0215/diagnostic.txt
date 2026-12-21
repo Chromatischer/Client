@@ -1,0 +1,5 @@
+error[E0215]: attachments `output` and `half` of pass `draw` differ in size
+  --> pomme-shader.toml:14:1
+   |
+14 | [[pass]]
+   | ^^^^^^^^

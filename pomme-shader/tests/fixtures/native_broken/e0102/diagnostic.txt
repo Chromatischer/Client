@@ -1,0 +1,6 @@
+error[E0102]: unknown key `options` in the manifest
+ --> pomme-shader.toml:7:2
+  |
+7 | [options.exposure]
+  |  ^^^^^^^
+note: `options` is part of the native format, but this engine doesn't read it until it supports pack options

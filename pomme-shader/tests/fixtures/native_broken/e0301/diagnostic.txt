@@ -1,0 +1,5 @@
+error[E0301]: expected `;`, found "return"
+ --> src/main.wgsl:3:5
+  |
+3 |     return color;
+  |     ^^^^^^

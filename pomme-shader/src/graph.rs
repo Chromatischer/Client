@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::diagnostic::{self, Diagnostic};
+use crate::diagnostic::{self, Diagnostic, Span};
 use crate::ir::*;
 
 /// How a subresource is used between two barriers.
@@ -16,6 +16,16 @@ pub enum Use {
     ShaderRead,
     /// A depth texture sampled by a vertex or fragment shader.
     DepthRead,
+    /// Sampled by a compute shader.
+    ComputeRead,
+    /// A depth texture sampled by a compute shader.
+    DepthComputeRead,
+    /// Written by a compute shader as a storage texture.
+    StorageWrite,
+    /// A copy's source.
+    CopySrc,
+    /// A copy's destination.
+    CopyDst,
     ColorAttachment,
     DepthAttachment,
     /// A depth attachment the pass only tests.
@@ -27,7 +37,10 @@ pub enum Use {
 impl Use {
     /// Whether this use can modify the contents.
     pub fn writes(self) -> bool {
-        matches!(self, Self::ColorAttachment | Self::DepthAttachment)
+        matches!(
+            self,
+            Self::ColorAttachment | Self::DepthAttachment | Self::StorageWrite | Self::CopyDst
+        )
     }
 }
 
@@ -82,6 +95,9 @@ pub struct CompiledGraph {
     /// Per resource, the use the last pass touching its first mip and layer
     /// leaves them in; `Undefined` if no pass does.
     pub final_uses: Vec<Use>,
+    /// Every mip and layer the frame touches, as one-mip, one-layer
+    /// accesses, with the use the frame leaves it in.
+    pub final_cells: Vec<(Access, Use)>,
 }
 
 /// Mips tracked for a `Mips::Full` chain whose size follows the frame:
@@ -142,6 +158,9 @@ struct Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Read,
+    Write(usize),
+    CopyFrom,
+    CopyTo,
     Color(usize),
     Depth,
 }
@@ -162,6 +181,8 @@ struct Touch {
 struct Compiler<'a> {
     graph: &'a FrameGraph,
     diagnostics: Vec<Diagnostic>,
+    /// Where each pass is declared, if a pack declares it.
+    locate: &'a dyn Fn(usize) -> Option<Span>,
 }
 
 impl Compiler<'_> {
@@ -182,6 +203,14 @@ impl Compiler<'_> {
                 })
             })
             .collect()
+    }
+
+    /// Places the findings from `since` on at pass `index`.
+    fn locate_since(&mut self, since: usize, index: usize) {
+        let span = (self.locate)(index);
+        for d in &mut self.diagnostics[since..] {
+            d.span = d.span.take().or_else(|| span.clone().map(Box::new));
+        }
     }
 
     fn error(&mut self, code: &'static str, message: String) -> &mut Diagnostic {
@@ -230,6 +259,7 @@ impl Compiler<'_> {
     /// reads them, so the pass before stores them.
     fn touches(&self, index: usize) -> Vec<Touch> {
         let pass = &self.graph.passes[index];
+        let compute = matches!(pass.kind, PassKind::Compute { .. });
         let mut out = Vec::new();
         for a in &pass.reads {
             let depth = self
@@ -239,14 +269,47 @@ impl Compiler<'_> {
                 .is_some_and(is_depth);
             out.push(Touch {
                 access: *a,
-                usage: if depth {
-                    Use::DepthRead
-                } else {
-                    Use::ShaderRead
+                usage: match (compute, depth) {
+                    (false, false) => Use::ShaderRead,
+                    (false, true) => Use::DepthRead,
+                    (true, false) => Use::ComputeRead,
+                    (true, true) => Use::DepthComputeRead,
                 },
                 read: true,
                 write: false,
                 slot: Slot::Read,
+                load: None,
+            });
+        }
+        if let PassKind::Copy { from, to } = pass.kind {
+            out.push(Touch {
+                access: from,
+                usage: Use::CopySrc,
+                read: true,
+                write: false,
+                slot: Slot::CopyFrom,
+                load: None,
+            });
+            // A copy covers its destination mip whole.
+            out.push(Touch {
+                access: to,
+                usage: Use::CopyDst,
+                read: false,
+                write: true,
+                slot: Slot::CopyTo,
+                load: None,
+            });
+        }
+        for (i, w) in pass.writes.iter().enumerate() {
+            // As an attachment without a load: a transient's first write
+            // replaces the contents, later ones keep what they don't write.
+            let load = self.load(index, *w, None, false);
+            out.push(Touch {
+                access: *w,
+                usage: Use::StorageWrite,
+                read: load == LoadOp::Keep,
+                write: true,
+                slot: Slot::Write(i),
                 load: None,
             });
         }
@@ -299,6 +362,37 @@ impl Compiler<'_> {
             let rname = r.name.clone();
             let d = texture(r).clone();
             match t.slot {
+                Slot::Write(_) if !d.format.storage() => {
+                    self.error(
+                        "E0212",
+                        format!(
+                            "pass `{name}` writes `{rname}` ({}) from a compute shader, which needs `rgba8unorm`, `rgba16float`, `r32float`, `rg32float` or `rgba32float`",
+                            d.format.name()
+                        ),
+                    );
+                }
+                Slot::CopyFrom
+                    if matches!(
+                        d.format,
+                        Format::R32Float | Format::Rg32Float | Format::Rgba32Float
+                    ) =>
+                {
+                    self.error(
+                        "E0212",
+                        format!(
+                            "pass `{name}` copies `{rname}` ({}), which not every device can filter; copies filter linearly",
+                            d.format.name()
+                        ),
+                    );
+                }
+                Slot::CopyFrom | Slot::CopyTo if d.format.is_depth() => {
+                    self.error(
+                        "E0212",
+                        format!(
+                            "pass `{name}` copies depth texture `{rname}`; copies are of color"
+                        ),
+                    );
+                }
                 Slot::Color(_) if d.format.is_depth() => {
                     self.error(
                         "E0212",
@@ -319,7 +413,7 @@ impl Compiler<'_> {
             if t.slot != Slot::Read && (t.access.mip.is_none() || t.access.layer.is_none()) {
                 self.error(
                     "E0212",
-                    format!("pass `{name}` attaches `{rname}` without selecting one mip and layer"),
+                    format!("pass `{name}` writes or copies `{rname}` without selecting one mip and layer"),
                 );
             }
             if let Some(mip) = t.access.mip
@@ -487,7 +581,7 @@ impl Compiler<'_> {
                         .help(format!("move pass `{writer}` above `{name}`")),
                     None => diagnostic.help(format!("write `{rname}` in an earlier pass")),
                 };
-                self.diagnostics.push(diagnostic);
+                self.diagnostics.push(diagnostic.at((self.locate)(index)));
             }
             for t in ts.iter().filter(|t| t.write) {
                 written.extend(self.cells(t.access));
@@ -554,9 +648,19 @@ fn merge(compiler: &Compiler, transitions: Vec<(Cell, Use, Use)>) -> Vec<Barrier
 
 /// Compiles `graph`, or says everything wrong with it.
 pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
+    compile_located(graph, &|_| None)
+}
+
+/// [`compile`] for a graph a pack declares: findings about pass `i` point
+/// at `locate(i)`.
+pub fn compile_located(
+    graph: &FrameGraph,
+    locate: &dyn Fn(usize) -> Option<Span>,
+) -> Result<CompiledGraph, Vec<Diagnostic>> {
     let mut c = Compiler {
         graph,
         diagnostics: Vec::new(),
+        locate,
     };
     for r in &graph.resources {
         if let ResourceKind::Texture(d) = &r.kind
@@ -574,12 +678,16 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
     let touches: Vec<Vec<Touch>> = (0..graph.passes.len()).map(|i| c.touches(i)).collect();
     let mut valid = c.diagnostics.is_empty();
     for (index, ts) in touches.iter().enumerate() {
+        let before = c.diagnostics.len();
         valid &= c.check_accesses(index, ts);
+        c.locate_since(before, index);
     }
     if valid {
         for (index, ts) in touches.iter().enumerate() {
+            let before = c.diagnostics.len();
             c.check_overlaps(index, ts);
             c.check_sizes(index);
+            c.locate_since(before, index);
         }
         c.check_initialization(&touches);
     }
@@ -644,10 +752,21 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
         });
     }
     let mut final_uses = vec![Use::Undefined; graph.resources.len()];
+    let mut final_cells = Vec::new();
     for (cell, usage) in state {
         if cell.mip == 0 && cell.layer == 0 {
             final_uses[cell.resource.0 as usize] = usage;
         }
+        let access = Access {
+            resource: cell.resource,
+            mip: Some(cell.mip),
+            layer: Some(cell.layer),
+        };
+        final_cells.push((access, usage));
     }
-    Ok(CompiledGraph { passes, final_uses })
+    Ok(CompiledGraph {
+        passes,
+        final_uses,
+        final_cells,
+    })
 }

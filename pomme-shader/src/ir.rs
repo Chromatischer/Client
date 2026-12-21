@@ -3,9 +3,11 @@
 //! [`crate::graph`] compiles it; the renderer's executor records the result.
 //!
 //! A resource is either the engine's own image, which it binds every frame,
-//! or a texture the graph owns; its [`Lifetime`] says whether its contents
-//! outlive the frame. A pass is engine work run by name; the engine records
-//! it, the graph only knows its accesses.
+//! or a texture the graph owns, which the executor allocates; its
+//! [`Lifetime`] says whether its contents outlive the frame. A pass is
+//! engine work run by name, which the engine records and the graph only
+//! knows the accesses of, or a shader pass, a copy, that the executor
+//! records itself from the graph's [`ShaderModule`]s.
 
 /// Index into [`FrameGraph::resources`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -18,11 +20,17 @@ pub struct FrameGraph {
     pub label: String,
     pub resources: Vec<Resource>,
     pub passes: Vec<Pass>,
+    /// What full-screen and compute passes run.
+    pub shaders: Vec<ShaderModule>,
 }
 
 impl FrameGraph {
     pub fn resource(&self, id: ResourceId) -> &Resource {
         &self.resources[id.0 as usize]
+    }
+
+    pub fn shader(&self, id: ShaderId) -> &ShaderModule {
+        &self.shaders[id.0 as usize]
     }
 }
 
@@ -121,6 +129,51 @@ impl Format {
 
     pub fn is_depth(self) -> bool {
         self == Self::Depth32Float
+    }
+
+    /// Every format a graph-owned texture may have.
+    pub const OWNED: [Self; 13] = [
+        Self::R8Unorm,
+        Self::Rg8Unorm,
+        Self::Rgba8Unorm,
+        Self::Rgba16Unorm,
+        Self::Rgb10a2Unorm,
+        Self::R16Float,
+        Self::Rg16Float,
+        Self::Rgba16Float,
+        Self::R32Float,
+        Self::Rg32Float,
+        Self::Rgba32Float,
+        Self::Rg11b10Float,
+        Self::Depth32Float,
+    ];
+
+    /// The format named `name`, if a graph-owned texture may have it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::OWNED.into_iter().find(|f| f.name() == name)
+    }
+
+    /// Channels a shader reads or writes.
+    pub fn components(self) -> u32 {
+        match self {
+            Self::R8Unorm | Self::R16Float | Self::R32Float | Self::Depth32Float => 1,
+            Self::Rg8Unorm | Self::Rg16Float | Self::Rg32Float => 2,
+            Self::Rg11b10Float => 3,
+            _ => 4,
+        }
+    }
+
+    /// Whether every Vulkan device can write it from a compute shader
+    /// without the extended storage formats.
+    pub fn storage(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Unorm
+                | Self::Rgba16Float
+                | Self::R32Float
+                | Self::Rg32Float
+                | Self::Rgba32Float
+        )
     }
 }
 
@@ -225,6 +278,8 @@ pub struct Pass {
     pub kind: PassKind,
     /// Sampled by the pass.
     pub reads: Vec<Access>,
+    /// Written by a compute pass as storage textures, each one mip.
+    pub writes: Vec<Access>,
     pub color: Vec<ColorTarget>,
     pub depth: Option<DepthTarget>,
 }
@@ -238,18 +293,24 @@ impl Pass {
                 name: name.to_owned(),
             },
             reads: Vec::new(),
+            writes: Vec::new(),
             color: Vec::new(),
             depth: None,
         }
     }
-}
 
-impl Pass {
-    /// Everything the pass touches: its reads, then its targets.
+    /// Everything the pass touches: its reads, a copy's source and
+    /// destination, its storage writes and its targets.
     pub fn accesses(&self) -> impl Iterator<Item = Access> + '_ {
+        let copy = match &self.kind {
+            PassKind::Copy { from, to } => vec![*from, *to],
+            _ => Vec::new(),
+        };
         self.reads
             .iter()
             .copied()
+            .chain(copy)
+            .chain(self.writes.iter().copied())
             .chain(self.color.iter().map(|c| c.target))
             .chain(self.depth.as_ref().map(|d| d.target))
     }
@@ -261,6 +322,96 @@ pub enum PassKind {
     /// pass over its targets or on the command encoder is the engine's to
     /// say.
     Engine { name: String },
+    /// One triangle over the color targets: the engine's full-screen
+    /// `vertex` stage, then `fragment`, with one output per target.
+    Fullscreen {
+        vertex: ShaderId,
+        fragment: ShaderId,
+    },
+    /// `shader` dispatched outside any render pass.
+    Compute {
+        shader: ShaderId,
+        dispatch: Dispatch,
+    },
+    /// A filtered blit of one color mip into another, scaled to fit.
+    Copy { from: Access, to: Access },
+}
+
+/// Index into [`FrameGraph::shaders`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShaderId(pub u32);
+
+/// How many workgroups a compute pass runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dispatch {
+    Groups([u32; 3]),
+    /// At least one invocation per texel of `size`: the executor divides
+    /// by the shader's workgroup size, rounding up.
+    Invocations(Size),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+/// One entry point compiled to SPIR-V, named `main`, with the bindings it
+/// uses.
+#[derive(Clone, Debug)]
+pub struct ShaderModule {
+    /// The pass and function it came from, for messages.
+    pub label: String,
+    pub stage: Stage,
+    pub spirv: Vec<u32>,
+    /// Sorted by group, then binding.
+    pub bindings: Vec<Binding>,
+    /// Bytes of push constants the stage reads: the pass's constants, or
+    /// none.
+    pub push_constants: u32,
+    /// A compute stage's workgroup size.
+    pub workgroup_size: [u32; 3],
+}
+
+/// One `@group(g) @binding(b)` of a shader. Group 0 holds the engine's
+/// values ([`EngineBinding`]), group 1 the pass's resources.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Binding {
+    pub group: u32,
+    pub binding: u32,
+    pub source: BindingSource,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BindingSource {
+    Engine(EngineBinding),
+    /// One of the pass's reads, sampled.
+    Sampled(Access),
+    /// One of a compute pass's writes.
+    Storage(Access),
+}
+
+/// What group 0 binds, at its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineBinding {
+    /// `pomme::frame::frame`.
+    Frame,
+    LinearClamp,
+    NearestClamp,
+    LinearRepeat,
+    NearestRepeat,
+}
+
+impl EngineBinding {
+    /// Every engine binding, at its binding number.
+    pub const ALL: [Self; 5] = [
+        Self::Frame,
+        Self::LinearClamp,
+        Self::NearestClamp,
+        Self::LinearRepeat,
+        Self::NearestRepeat,
+    ];
 }
 
 /// A resource, or part of one, as a pass touches it.

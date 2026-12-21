@@ -1,0 +1,5 @@
+error[E0101]: manifest format 2 is not supported; this engine reads format 1
+ --> pomme-shader.toml:1:10
+  |
+1 | format = 2
+  |          ^

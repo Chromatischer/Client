@@ -1,0 +1,6 @@
+error[E0408]: the outputs of `main` do not match the color targets of pass `draw`
+ --> src/main.wgsl:2:12
+  |
+2 |     return vec2f(1.0);
+  |            ^^^^^^^^^^
+note: `@location(0)` is `vec2<f32>`; target `output` (rgba8unorm) takes vec4<f32>

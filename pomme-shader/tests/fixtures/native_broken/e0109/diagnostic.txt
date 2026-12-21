@@ -1,0 +1,5 @@
+error[E0109]: the pack has no file `src/missing.wgsl`
+  --> pomme-shader.toml:13:10
+   |
+13 | module = "src/missing.wgsl"
+   |          ^^^^^^^^^^^^^^^^^^

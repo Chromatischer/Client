@@ -1,0 +1,7 @@
+error[E0301]: cannot assign to `color`: expected `vec4<f32>`, found `u32`
+ --> src/main.wgsl:3:13
+  |
+3 |     color = 1u;
+  |             ^^
+note: assignment destination `color`
+  --> src/main.wgsl:3:5

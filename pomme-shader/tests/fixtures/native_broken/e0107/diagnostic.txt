@@ -1,0 +1,6 @@
+error[E0107]: pass `draw` uses `bloom`, which the pack doesn't declare
+  --> pomme-shader.toml:15:10
+   |
+15 | reads = ["bloom"]
+   |          ^^^^^^^
+help: declare it under `[resources.bloom]`, or use one of `output`, `pomme:scene`, `pomme:depth`

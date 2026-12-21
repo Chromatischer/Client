@@ -263,7 +263,7 @@ fn reading_a_transient_before_it_is_written_is_an_error() {
     ]);
     let errors = compile(&graph).expect_err("read before written");
     assert_eq!(errors[0].code, "E0207");
-    assert!(errors[0].notes.iter().any(|n| n.contains("`late`")));
+    assert!(errors[0].notes.iter().any(|n| n.message.contains("`late`")));
 }
 
 /// A depth target that is only tested keeps its contents, even with a

@@ -1,12 +1,16 @@
 //! What the executor records for a compiled graph, worked out once per
 //! build and without a GPU: the transitions before each pass, which passes
-//! share a render pass, and each render pass's attachments.
+//! share a render pass, each render pass's attachments, and the use each
+//! graph-owned mip ends the frame in.
 //!
-//! Graphs over the engine's own images plan. A graph-owned texture is
-//! refused until something allocates them.
+//! Engine images have one mip and one layer; graph-owned textures are 2D
+//! with one layer and any number of mips.
 
 use pomme_shader::graph::{self, CompiledGraph, LoadOp, StoreOp, Use};
-use pomme_shader::ir::{ClearValue, FrameGraph, Mips, PassKind, ResourceId, ResourceKind};
+use pomme_shader::ir::{
+    Access, ClearValue, Dimension, Dispatch, FrameGraph, Mips, PassKind, ResourceId, ResourceKind,
+    ShaderId,
+};
 
 /// How an engine pass records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +33,12 @@ pub enum From {
     Entry,
 }
 
-/// An engine image moving to `to` before a pass.
+/// An image, or one mip of it, moving to `to` before a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub image: ResourceId,
+    /// One mip, or all of them.
+    pub mip: Option<u32>,
     pub from: From,
     pub to: Use,
 }
@@ -49,6 +55,7 @@ pub enum Load<T> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Attachment<T> {
     pub image: ResourceId,
+    pub mip: u32,
     pub load: Load<T>,
     pub store: StoreOp,
 }
@@ -60,11 +67,32 @@ pub struct Group {
     pub depth: Option<Attachment<f32>>,
 }
 
+/// What a pass records.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Engine pass `name`, which the engine records.
+    Engine(String),
+    /// One triangle with these shaders over the open render pass.
+    Fullscreen {
+        vertex: ShaderId,
+        fragment: ShaderId,
+    },
+    Compute {
+        shader: ShaderId,
+        dispatch: Dispatch,
+    },
+    /// A blit of one mip into another.
+    Copy { from: Access, to: Access },
+}
+
 /// One compiled pass as the executor records it.
 #[derive(Clone, Debug)]
 pub struct PassPlan {
-    /// The engine pass's name.
+    /// The pass's name in the graph.
     pub name: String,
+    pub step: Step,
+    /// Where it records: a full-screen pass draws in a render pass, a
+    /// compute pass or a copy on the encoder.
     pub mode: EngineMode,
     /// Transitions before the pass.
     pub transitions: Vec<Transition>,
@@ -80,6 +108,9 @@ pub struct Plan {
     pub groups: Vec<Group>,
     /// Each engine image the frame touches and the use it leaves it in.
     pub engine_final: Vec<(ResourceId, Use)>,
+    /// Each mip of a graph-owned texture the frame touches and the use it
+    /// leaves it in, which the next frame starts from.
+    pub owned_final: Vec<(ResourceId, u32, Use)>,
 }
 
 /// The use the RHI knows `usage` as: a depth attachment that is only tested
@@ -108,24 +139,55 @@ pub fn plan(
                     resource.name
                 ));
             }
-            ResourceKind::Engine { .. } => {}
-            ResourceKind::Texture(_) => {
+            ResourceKind::Texture(desc) if desc.dimension != Dimension::D2 || desc.layers != 1 => {
                 return Err(format!(
-                    "graph `{}` owns texture `{}`, which nothing allocates yet",
-                    graph.label, resource.name
+                    "texture `{}` of graph `{}` must be 2D with one layer",
+                    resource.name, graph.label
                 ));
             }
+            ResourceKind::Engine { .. } | ResourceKind::Texture(_) => {}
         }
     }
 
     let mut passes: Vec<PassPlan> = Vec::new();
     let mut groups: Vec<Group> = Vec::new();
-    // The open group and the images it draws into.
-    let mut open: Option<(usize, Vec<ResourceId>)> = None;
+    // The open group and the mips it draws into.
+    let mut open: Option<(usize, Vec<(ResourceId, u32)>)> = None;
     for cp in &compiled.passes {
         let pass = &graph.passes[cp.pass];
-        let PassKind::Engine { name } = &pass.kind;
-        let mode = mode(name).ok_or_else(|| format!("the engine has no pass `{name}`"))?;
+        let name = &pass.name;
+        let (step, mode) = match &pass.kind {
+            PassKind::Engine { name } => (
+                Step::Engine(name.clone()),
+                mode(name).ok_or_else(|| format!("the engine has no pass `{name}`"))?,
+            ),
+            PassKind::Fullscreen { vertex, fragment } => {
+                if cp.color.is_empty() || cp.depth.is_some() {
+                    return Err(format!(
+                        "full-screen pass `{name}` needs color targets and no depth"
+                    ));
+                }
+                let step = Step::Fullscreen {
+                    vertex: *vertex,
+                    fragment: *fragment,
+                };
+                (step, EngineMode::Render)
+            }
+            PassKind::Compute { shader, dispatch } => {
+                let step = Step::Compute {
+                    shader: *shader,
+                    dispatch: dispatch.clone(),
+                };
+                (step, EngineMode::Commands)
+            }
+            PassKind::Copy { from, to } => (
+                Step::Copy {
+                    from: *from,
+                    to: *to,
+                },
+                EngineMode::Commands,
+            ),
+        };
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
             return Err(format!("pass `{name}` draws without targets"));
         }
@@ -142,17 +204,18 @@ pub fn plan(
                 };
                 (from != From::Use(to)).then_some(Transition {
                     image: b.subresource.resource,
+                    mip: b.subresource.mip,
                     from,
                     to,
                 })
             })
             .collect();
 
-        let images: Vec<ResourceId> = cp
+        let images: Vec<(ResourceId, u32)> = cp
             .color
             .iter()
             .chain(&cp.depth)
-            .map(|a| a.target.resource)
+            .map(|a| (a.target.resource, a.target.mip.unwrap_or(0)))
             .collect();
         let continues = mode == EngineMode::Render
             && transitions.is_empty()
@@ -197,23 +260,32 @@ pub fn plan(
         };
         passes.push(PassPlan {
             name: name.clone(),
+            step,
             mode,
             transitions,
             group,
         });
     }
 
+    let owned = |id: ResourceId| matches!(graph.resource(id).kind, ResourceKind::Texture(_));
     let engine_final = compiled
         .final_uses
         .iter()
         .enumerate()
-        .filter(|(_, usage)| **usage != Use::Undefined)
         .map(|(id, usage)| (ResourceId(id as u32), attached(*usage)))
+        .filter(|(id, usage)| *usage != Use::Undefined && !owned(*id))
+        .collect();
+    let owned_final = compiled
+        .final_cells
+        .iter()
+        .filter(|(access, _)| owned(access.resource))
+        .map(|(access, usage)| (access.resource, access.mip.unwrap_or(0), attached(*usage)))
         .collect();
     Ok(Plan {
         passes,
         groups,
         engine_final,
+        owned_final,
     })
 }
 
@@ -244,6 +316,7 @@ fn attachment<T>(
 ) -> Result<Attachment<T>, String> {
     Ok(Attachment {
         image: ops.target.resource,
+        mip: ops.target.mip.unwrap_or(0),
         load: load(ops.load)
             .ok_or_else(|| format!("pass `{pass}` clears an attachment to the wrong kind"))?,
         store: ops.store,
@@ -405,11 +478,13 @@ mod tests {
         assert_eq!(distant.mode, EngineMode::Commands);
         assert!(distant.transitions.contains(&Transition {
             image: ResourceId(1),
+            mip: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
         assert!(distant.transitions.contains(&Transition {
             image: ResourceId(2),
+            mip: None,
             from: From::Entry,
             to: Use::ColorAttachment,
         }));
@@ -417,11 +492,13 @@ mod tests {
         assert_eq!(composite.group, Some((1, true)));
         assert!(composite.transitions.contains(&Transition {
             image: ResourceId(1),
+            mip: None,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: ResourceId(2),
+            mip: None,
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
@@ -448,6 +525,7 @@ mod tests {
             plan.passes[1].transitions,
             [Transition {
                 image: ResourceId(2),
+                mip: None,
                 from: From::Entry,
                 to: Use::ShaderRead,
             }]
@@ -481,29 +559,125 @@ mod tests {
             plan.passes[2].transitions,
             [Transition {
                 image: ResourceId(1),
+                mip: None,
                 from: From::Use(Use::DepthAttachment),
                 to: Use::DepthRead,
             }]
         );
     }
 
+    fn owned(name: &str, mips: u32) -> Resource {
+        Resource {
+            name: name.to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                mips: Mips::Count(mips),
+                ..TextureDesc::screen(Format::Rgba16Float)
+            }),
+            lifetime: Lifetime::Transient,
+        }
+    }
+
+    fn fullscreen(name: &str) -> Pass {
+        Pass {
+            kind: PassKind::Fullscreen {
+                vertex: ShaderId(0),
+                fragment: ShaderId(1),
+            },
+            ..Pass::engine(name)
+        }
+    }
+
+    /// A full-screen pass draws a texture's first mip, a copy shrinks it
+    /// into the second, and a last pass samples both: each mip moves on
+    /// its own, and the plan says what each ends the frame in.
     #[test]
-    fn a_graph_owned_texture_is_refused() {
+    fn graph_owned_mips_move_on_their_own() {
+        let mip = |mip: u32| Access {
+            mip: Some(mip),
+            ..Access::base(ResourceId(0))
+        };
         let graph = FrameGraph {
-            resources: vec![Resource {
-                name: "bloom".to_owned(),
-                kind: ResourceKind::Texture(TextureDesc::screen(Format::Rgba16Float)),
-                lifetime: Lifetime::Transient,
-            }],
+            resources: vec![owned("bloom", 2), owned("out", 1)],
+            passes: vec![
+                Pass {
+                    color: vec![color(0, None)],
+                    ..fullscreen("seed")
+                },
+                Pass {
+                    kind: PassKind::Copy {
+                        from: mip(0),
+                        to: mip(1),
+                    },
+                    ..Pass::engine("shrink")
+                },
+                Pass {
+                    reads: vec![Access::whole(ResourceId(0))],
+                    color: vec![color(1, None)],
+                    ..fullscreen("combine")
+                },
+            ],
+            ..FrameGraph::default()
+        };
+        let plan = planned(&graph);
+        let modes: Vec<EngineMode> = plan.passes.iter().map(|p| p.mode).collect();
+        assert_eq!(
+            modes,
+            [EngineMode::Render, EngineMode::Commands, EngineMode::Render]
+        );
+        assert!(matches!(plan.passes[1].step, Step::Copy { .. }));
+        let shrink = &plan.passes[1].transitions;
+        assert!(shrink.contains(&Transition {
+            image: ResourceId(0),
+            mip: Some(0),
+            from: From::Use(Use::ColorAttachment),
+            to: Use::CopySrc,
+        }));
+        assert!(shrink.contains(&Transition {
+            image: ResourceId(0),
+            mip: Some(1),
+            from: From::Entry,
+            to: Use::CopyDst,
+        }));
+        let combine = &plan.passes[2].transitions;
+        assert!(combine.contains(&Transition {
+            image: ResourceId(0),
+            mip: Some(1),
+            from: From::Use(Use::CopyDst),
+            to: Use::ShaderRead,
+        }));
+        // The first write of each texture discards, and the copy's source
+        // is stored for it.
+        assert_eq!(plan.groups[0].color[0].load, Load::Clear([0.0; 4]));
+        assert_eq!(plan.groups[0].color[0].store, StoreOp::Store);
+        assert_eq!(
+            plan.owned_final,
+            [
+                (ResourceId(0), 0, Use::ShaderRead),
+                (ResourceId(0), 1, Use::ShaderRead),
+                (ResourceId(1), 0, Use::ColorAttachment),
+            ]
+        );
+        assert!(plan.engine_final.is_empty());
+    }
+
+    #[test]
+    fn a_layered_graph_owned_texture_is_refused() {
+        let mut array = owned("cascades", 1);
+        if let ResourceKind::Texture(desc) = &mut array.kind {
+            desc.dimension = pomme_shader::ir::Dimension::D2Array;
+            desc.layers = 4;
+        }
+        let graph = FrameGraph {
+            resources: vec![array],
             passes: vec![Pass {
                 color: vec![color(0, None)],
-                ..Pass::engine("bloom")
+                ..fullscreen("draw")
             }],
             ..FrameGraph::default()
         };
         let compiled = compile(&graph).expect("the graph compiles");
-        let error = plan(&graph, &compiled, &modes).expect_err("nothing allocates it");
-        assert!(error.contains("bloom"));
+        let error = plan(&graph, &compiled, &modes).expect_err("only 2D textures plan");
+        assert!(error.contains("cascades"));
     }
 
     #[test]
