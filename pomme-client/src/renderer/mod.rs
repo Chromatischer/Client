@@ -8,6 +8,7 @@ pub(crate) mod fog;
 mod frame;
 pub(crate) mod geometry;
 pub(crate) mod graph;
+mod native;
 pub(crate) mod packing;
 pub mod pipelines;
 pub(crate) mod rhi;
@@ -420,6 +421,8 @@ pub struct Renderer {
     /// The pack last asked for, loaded or not, so a broken one isn't retried
     /// every frame.
     shader_pack_selected: Option<std::path::PathBuf>,
+    /// The selected pack if it is a native one, built.
+    native_pack: Option<native::NativePack>,
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
     /// The `mc_Entity` of each block state, from the selected pack's
@@ -777,6 +780,7 @@ impl Renderer {
             block_entity_pipeline,
             shader_pack: None,
             shader_pack_selected: None,
+            native_pack: None,
             pack_world: Default::default(),
             pack_block_ids: None,
             vanilla_graphs,
@@ -931,9 +935,20 @@ impl Renderer {
             self.ctx.device.wait_idle();
             pack.destroy(&self.ctx.device);
         }
+        self.shader_pack = None;
+        if let Some(pack) = self.native_pack.take() {
+            self.ctx.device.wait_idle();
+            pack.destroy(&self.ctx.device);
+        }
         let Some(path) = path else {
             return Ok(());
         };
+        if native::is_native(path) {
+            let pack = native::NativePack::load(path)?;
+            tracing::info!("Native shader pack {} active", pack.name);
+            self.native_pack = Some(pack);
+            return Ok(());
+        }
         let pack = crate::shaderpack::ShaderPack::open(path).map_err(|e| e.to_string())?;
         self.shader_pack = Some((pack, None));
         Ok(())
@@ -2850,7 +2865,20 @@ impl Renderer {
         let (shape, distant_targets) = self.frame_shape(frame, &mode, &menu);
 
         let mut graphs = std::mem::take(&mut self.vanilla_graphs);
-        let recorded = match graphs.get(shape) {
+        let mut native = if shape.native {
+            self.native_pack.take()
+        } else {
+            None
+        };
+        let extent = self.swapchain.extent;
+        let shader_frame = native
+            .as_mut()
+            .map(|pack| pack.frame(frame, [extent.width, extent.height]));
+        let executor = match &mut native {
+            Some(pack) => pack.graphs().get(shape),
+            None => graphs.get(shape),
+        };
+        let recorded = match executor {
             Some(executor) => {
                 let mut hooks = frame::VanillaFrame::new(
                     self,
@@ -2862,6 +2890,7 @@ impl Renderer {
                     menu,
                     distant_targets,
                 );
+                hooks.shader_frame = shader_frame;
                 let recorded = executor.execute(&encoder, &mut hooks);
                 let cull_ms = hooks.cull_ms;
                 if shape.world {
@@ -2873,6 +2902,16 @@ impl Renderer {
             None => Err(format!("no vanilla frame graph has shape {shape:?}")),
         };
         self.vanilla_graphs = graphs;
+        match (native, &recorded) {
+            (Some(pack), Err(e)) => {
+                // Draw vanilla from the next frame on.
+                tracing::error!("Native shader pack {} failed: {e}", pack.name);
+                self.ctx.device.wait_idle();
+                pack.destroy(&self.ctx.device);
+            }
+            (Some(pack), Ok(())) => self.native_pack = Some(pack),
+            (None, _) => {}
+        }
 
         if recorded.is_ok() {
             // The image is ready to present; grab it first if F2 was pressed.
@@ -2955,6 +2994,8 @@ impl Renderer {
             return (shape, None);
         };
         shape.pack = self.pack_draws(mode);
+        shape.native =
+            self.native_pack.is_some() && !shape.pack && self.camera.top_down().is_none();
         let eye = self.camera_render_position();
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;
@@ -3051,6 +3092,9 @@ impl Drop for Renderer {
 
         self.screenshot.destroy(&self.ctx.device);
         if let Some((_, Some(mut pack))) = self.shader_pack.take() {
+            pack.destroy(&self.ctx.device);
+        }
+        if let Some(pack) = self.native_pack.take() {
             pack.destroy(&self.ctx.device);
         }
         // Its record groups have the chunk store's layout.
