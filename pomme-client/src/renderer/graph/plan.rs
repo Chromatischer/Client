@@ -3,8 +3,7 @@
 //! share a render pass, and each render pass's attachments.
 //!
 //! Graphs over the engine's own images plan. A graph-owned texture is
-//! refused until something allocates them, as is a pass sampling the depth
-//! it tests, which needs a read-only depth layout the RHI lacks.
+//! refused until something allocates them.
 
 use pomme_shader::graph::{self, CompiledGraph, LoadOp, StoreOp, Use};
 use pomme_shader::ir::{ClearValue, FrameGraph, Mips, PassKind, ResourceId, ResourceKind};
@@ -101,9 +100,11 @@ pub fn plan(
 ) -> Result<Plan, String> {
     for resource in &graph.resources {
         match &resource.kind {
-            ResourceKind::Engine { desc, .. } if desc.layers > 1 || desc.mips != Mips::Count(1) => {
+            ResourceKind::Engine { desc, .. }
+                if desc.layers != 1 || desc.mips != Mips::Count(1) =>
+            {
                 return Err(format!(
-                    "engine image `{}` has more than one mip or layer",
+                    "engine image `{}` must have exactly one mip and one layer",
                     resource.name
                 ));
             }
@@ -128,17 +129,6 @@ pub fn plan(
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
             return Err(format!("pass `{name}` draws without targets"));
         }
-        if let Some(depth) = &pass.depth
-            && pass
-                .reads
-                .iter()
-                .any(|r| r.resource == depth.target.resource)
-        {
-            return Err(format!(
-                "pass `{name}` samples the depth it tests, which needs a read-only depth layout"
-            ));
-        }
-
         // Moving between equal uses needs no barrier: these are attachment
         // writes, which render pass dependencies order, and reads.
         let transitions: Vec<Transition> = cp
@@ -495,26 +485,6 @@ mod tests {
                 to: Use::DepthRead,
             }]
         );
-    }
-
-    #[test]
-    fn sampling_the_tested_depth_is_refused() {
-        let graph = FrameGraph {
-            resources: images(&[]),
-            passes: vec![
-                drawing("opaque", CLEAR, CLEAR_DEPTH),
-                Pass {
-                    reads: vec![Access::whole(ResourceId(1))],
-                    color: vec![color(0, KEEP)],
-                    depth: Some(depth(1, false, KEEP)),
-                    ..Pass::engine("water")
-                },
-            ],
-            ..FrameGraph::default()
-        };
-        let compiled = compile(&graph).expect("the compiler allows it");
-        let error = plan(&graph, &compiled, &modes).expect_err("the RHI can't");
-        assert!(error.contains("water"));
     }
 
     #[test]

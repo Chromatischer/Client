@@ -425,7 +425,7 @@ pub struct Renderer {
     /// The `mc_Entity` of each block state, from the selected pack's
     /// `block.properties` once the game has built them.
     pack_block_ids: Option<Arc<crate::shaderpack::block_ids::PackBlockIds>>,
-    /// The frame graph of each vanilla frame shape drawn so far.
+    /// The frame graph of every vanilla frame shape, built at startup.
     vanilla_graphs: graph::vanilla::VanillaGraphs,
     chunk_buffers: ChunkBufferStore,
     distant: Option<Distant>,

@@ -9,6 +9,7 @@
 //! | E0212 | a resource is used in a way its kind or format does not allow |
 //! | E0214 | a mip or layer is out of range |
 //! | E0215 | the attachments of one pass differ in size |
+//! | E0217 | a pass samples the depth it tests |
 //!
 //! Codes are grouped by area (E01xx names, E02xx accesses) and leave room
 //! for the codes shader pack front ends will add, so they aren't

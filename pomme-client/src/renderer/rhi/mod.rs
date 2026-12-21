@@ -166,7 +166,7 @@ pub struct Blit {
 
 /// How a texture is used between commands. Vulkan moves between uses with
 /// barriers; WebGPU tracks them itself and ignores transitions.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureUse {
     /// Contents don't matter; only valid as the use being left.
     Undefined,

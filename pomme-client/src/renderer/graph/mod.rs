@@ -155,7 +155,7 @@ impl Executor {
         for &(image, left) in &self.plan.engine_final {
             let texture = &self.bound[image.0 as usize];
             if let Some(exit) = texture.exit
-                && exit != left
+                && texture_use(exit) != texture_use(left)
             {
                 self.barriers.push(backend::TextureTransition::color(
                     texture.texture,
@@ -228,10 +228,7 @@ impl Executor {
     }
 }
 
-/// The RHI barrier `t` needs, if any. Moving into an attachment that the
-/// render pass `opening` clears needs none when the pass's dependency covers
-/// what the image was in: it starts from `Undefined` and waits on earlier
-/// attachment writes, but not on vertex shader reads or transfers.
+/// The RHI barrier `t` needs, if any.
 fn barrier(
     bound: &[EngineTexture],
     t: &Transition,
@@ -252,13 +249,22 @@ fn barrier(
             .is_some_and(|a| a.image == t.image && a.load != Load::Keep);
         color || depth
     });
+    needs_barrier(from, t.to, cleared).then(|| {
+        backend::TextureTransition::color(image.texture, texture_use(from), texture_use(t.to))
+    })
+}
+
+/// Whether moving from `from` to `to` needs a barrier. None is needed
+/// between uses the RHI knows as one, nor into an attachment its render
+/// pass `cleared` when the pass's dependency covers what the image was in:
+/// it starts from `Undefined` and waits on earlier attachment writes, but
+/// not on shader reads, transfers or presentation.
+fn needs_barrier(from: Use, to: Use, cleared: bool) -> bool {
     let covered = matches!(
         from,
         Use::Undefined | Use::ColorAttachment | Use::DepthAttachment | Use::DepthTest
     );
-    (from != t.to && !(cleared && covered)).then(|| {
-        backend::TextureTransition::color(image.texture, texture_use(from), texture_use(t.to))
-    })
+    texture_use(from) != texture_use(to) && !(cleared && covered)
 }
 
 fn store(store: StoreOp) -> rhi::StoreOp {
@@ -278,5 +284,56 @@ fn texture_use(usage: Use) -> rhi::TextureUse {
         Use::ColorAttachment => rhi::TextureUse::ColorAttachment,
         Use::DepthAttachment | Use::DepthTest => rhi::TextureUse::DepthAttachment,
         Use::Present => rhi::TextureUse::Present,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Use; 7] = [
+        Use::Undefined,
+        Use::ShaderRead,
+        Use::DepthRead,
+        Use::ColorAttachment,
+        Use::DepthAttachment,
+        Use::DepthTest,
+        Use::Present,
+    ];
+
+    /// A render pass that clears its target covers the move from what its
+    /// dependency waits on, and from nothing else.
+    #[test]
+    fn a_cleared_target_elides_only_covered_barriers() {
+        for to in [Use::ColorAttachment, Use::DepthAttachment] {
+            for from in [
+                Use::Undefined,
+                Use::ColorAttachment,
+                Use::DepthAttachment,
+                Use::DepthTest,
+            ] {
+                assert!(!needs_barrier(from, to, true), "{from:?} -> {to:?}");
+            }
+            for from in [Use::ShaderRead, Use::DepthRead, Use::Present] {
+                assert!(needs_barrier(from, to, true), "{from:?} -> {to:?}");
+            }
+        }
+    }
+
+    /// A kept target needs a barrier for every change of RHI use, and none
+    /// between uses the RHI knows as one.
+    #[test]
+    fn a_kept_target_moves_on_every_change_of_use() {
+        for from in ALL {
+            for to in ALL.into_iter().filter(|u| *u != Use::Undefined) {
+                assert_eq!(
+                    needs_barrier(from, to, false),
+                    texture_use(from) != texture_use(to),
+                    "{from:?} -> {to:?}"
+                );
+            }
+        }
+        assert!(!needs_barrier(Use::DepthTest, Use::DepthAttachment, false));
+        assert!(needs_barrier(Use::DepthAttachment, Use::DepthRead, false));
     }
 }

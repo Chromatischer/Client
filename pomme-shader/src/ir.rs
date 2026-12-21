@@ -244,6 +244,17 @@ impl Pass {
     }
 }
 
+impl Pass {
+    /// Everything the pass touches: its reads, then its targets.
+    pub fn accesses(&self) -> impl Iterator<Item = Access> + '_ {
+        self.reads
+            .iter()
+            .copied()
+            .chain(self.color.iter().map(|c| c.target))
+            .chain(self.depth.as_ref().map(|d| d.target))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PassKind {
     /// Work the engine records by name. Whether it records inside the render

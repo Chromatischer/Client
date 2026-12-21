@@ -155,6 +155,8 @@ struct Touch {
     read: bool,
     write: bool,
     slot: Slot,
+    /// An attachment's contents when its pass begins.
+    load: Option<LoadOp>,
 }
 
 struct Compiler<'a> {
@@ -188,7 +190,44 @@ impl Compiler<'_> {
         &mut self.diagnostics[last]
     }
 
-    /// The accesses of pass `index`.
+    /// Whether a pass before `index` touches any subresource of `access`.
+    fn touched_before(&self, index: usize, access: Access) -> bool {
+        let overlaps = |a: Option<u32>, b: Option<u32>| a.is_none() || b.is_none() || a == b;
+        self.graph.passes[..index].iter().any(|p| {
+            p.accesses().any(|a| {
+                a.resource == access.resource
+                    && overlaps(a.mip, access.mip)
+                    && overlaps(a.layer, access.layer)
+            })
+        })
+    }
+
+    /// What attachment `target` of pass `index` holds when the pass begins.
+    /// Without a declared load, a transient's first write of the
+    /// subresource discards and every other write keeps; so does a target
+    /// the pass reads through blending or a depth test.
+    fn load(&self, index: usize, target: Access, load: Option<Load>, reads: bool) -> LoadOp {
+        match load {
+            Some(Load::Keep) => LoadOp::Keep,
+            Some(Load::Clear(value)) => LoadOp::Clear(value),
+            None if reads => LoadOp::Keep,
+            None => {
+                let transient = self
+                    .graph
+                    .resources
+                    .get(target.resource.0 as usize)
+                    .is_some_and(|r| r.lifetime == Lifetime::Transient);
+                if transient && !self.touched_before(index, target) {
+                    LoadOp::Discard
+                } else {
+                    LoadOp::Keep
+                }
+            }
+        }
+    }
+
+    /// The accesses of pass `index`. An attachment that keeps its contents
+    /// reads them, so the pass before stores them.
     fn touches(&self, index: usize) -> Vec<Touch> {
         let pass = &self.graph.passes[index];
         let mut out = Vec::new();
@@ -208,29 +247,22 @@ impl Compiler<'_> {
                 read: true,
                 write: false,
                 slot: Slot::Read,
+                load: None,
             });
         }
         for (i, c) in pass.color.iter().enumerate() {
-            let read = match c.load {
-                Some(Load::Clear(_)) => false,
-                Some(Load::Keep) => true,
-                None => c.blends,
-            };
+            let load = self.load(index, c.target, c.load, c.blends);
             out.push(Touch {
                 access: c.target,
                 usage: Use::ColorAttachment,
-                read,
+                read: load == LoadOp::Keep,
                 write: true,
                 slot: Slot::Color(i),
+                load: Some(load),
             });
         }
         if let Some(d) = &pass.depth {
-            // A clear writes the depth whether or not the pass does.
-            let (read, write) = match d.load {
-                Some(Load::Clear(_)) => (false, true),
-                Some(Load::Keep) => (true, d.write),
-                None => (d.test || !d.write, d.write),
-            };
+            let load = self.load(index, d.target, d.load, d.test || !d.write);
             out.push(Touch {
                 access: d.target,
                 usage: if d.write {
@@ -238,9 +270,11 @@ impl Compiler<'_> {
                 } else {
                     Use::DepthTest
                 },
-                read,
-                write,
+                read: load == LoadOp::Keep,
+                // A clear writes the depth whether or not the pass does.
+                write: d.write || matches!(load, LoadOp::Clear(_)),
                 slot: Slot::Depth,
+                load: Some(load),
             });
         }
         out
@@ -339,27 +373,39 @@ impl Compiler<'_> {
         self.diagnostics.len() == before
     }
 
-    /// E0211: a pass reads and writes overlapping subresources.
+    /// E0211: a pass reads and writes overlapping subresources. E0217: a
+    /// pass samples a depth it tests, which needs a layout that is both
+    /// sampled and attached, which [`Use`] doesn't model.
     fn check_overlaps(&mut self, index: usize, touches: &[Touch]) {
         let name = self.graph.passes[index].name.clone();
         for (i, a) in touches.iter().enumerate() {
             for b in &touches[i + 1..] {
+                let same = |x: Option<u32>, y: Option<u32>| x.is_none() || y.is_none() || x == y;
+                if a.access.resource != b.access.resource
+                    || !same(a.access.mip, b.access.mip)
+                    || !same(a.access.layer, b.access.layer)
+                {
+                    continue;
+                }
                 let conflicting = (a.read && !a.write && b.write)
                     || (b.read && !b.write && a.write)
                     || (a.write && b.write);
-                if !conflicting || a.access.resource != b.access.resource {
-                    continue;
-                }
-                let same = |x: Option<u32>, y: Option<u32>| x.is_none() || y.is_none() || x == y;
-                if !same(a.access.mip, b.access.mip) || !same(a.access.layer, b.access.layer) {
-                    continue;
-                }
                 let rname = self.resource(a.access.resource).name.clone();
-                self.error(
-                    "E0211",
-                    format!("pass `{name}` reads and writes the same subresource of `{rname}`"),
-                )
-                .help = Some("write to another resource, or another mip or layer".to_owned());
+                if conflicting {
+                    self.error(
+                        "E0211",
+                        format!("pass `{name}` reads and writes the same subresource of `{rname}`"),
+                    )
+                    .help = Some("write to another resource, or another mip or layer".to_owned());
+                } else if [a.slot, b.slot].contains(&Slot::Depth) {
+                    self.error(
+                        "E0217",
+                        format!(
+                            "pass `{name}` samples `{rname}`, which it also tests as its depth"
+                        ),
+                    )
+                    .help = Some("sample a copy of the depth, or don't test it".to_owned());
+                }
             }
         }
     }
@@ -512,8 +558,21 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
         graph,
         diagnostics: Vec::new(),
     };
+    for r in &graph.resources {
+        if let ResourceKind::Texture(d) = &r.kind
+            && d.format == Format::Swapchain
+        {
+            c.error(
+                "E0212",
+                format!(
+                    "texture `{}` has format `swapchain`, which only engine images have",
+                    r.name
+                ),
+            );
+        }
+    }
     let touches: Vec<Vec<Touch>> = (0..graph.passes.len()).map(|i| c.touches(i)).collect();
-    let mut valid = true;
+    let mut valid = c.diagnostics.is_empty();
     for (index, ts) in touches.iter().enumerate() {
         valid &= c.check_accesses(index, ts);
     }
@@ -560,42 +619,28 @@ pub fn compile(graph: &FrameGraph) -> Result<CompiledGraph, Vec<Diagnostic>> {
                 state.insert(cell, t.usage);
             }
         }
-        let first_touch = |target: Access| {
-            graph.passes[..index].iter().all(|p| {
-                p.reads
-                    .iter()
-                    .copied()
-                    .chain(p.color.iter().map(|c| c.target))
-                    .chain(p.depth.as_ref().map(|d| d.target))
-                    .all(|a| a.resource != target.resource)
-            })
-        };
-        let ops = |target: Access, load: Option<Load>| -> AttachmentOps {
-            let r = c.resource(target.resource);
-            let transient = r.lifetime == Lifetime::Transient;
-            let load = match load {
-                Some(Load::Keep) => LoadOp::Keep,
-                Some(Load::Clear(v)) => LoadOp::Clear(v),
-                None if transient && first_touch(target) => LoadOp::Discard,
-                None => LoadOp::Keep,
-            };
-            let store = if !transient || c.cells(target).iter().any(&read_later) {
+        let ops = |slot: Slot| -> Option<AttachmentOps> {
+            let t = ts.iter().find(|t| t.slot == slot)?;
+            let transient = c.resource(t.access.resource).lifetime == Lifetime::Transient;
+            let store = if !transient || c.cells(t.access).iter().any(&read_later) {
                 StoreOp::Store
             } else {
                 StoreOp::Discard
             };
-            AttachmentOps {
-                target,
-                load,
+            Some(AttachmentOps {
+                target: t.access,
+                load: t.load.unwrap_or(LoadOp::Keep),
                 store,
-            }
+            })
         };
         passes.push(CompiledPass {
             pass: index,
             name: pass.name.clone(),
             barriers: merge(&c, transitions),
-            color: pass.color.iter().map(|t| ops(t.target, t.load)).collect(),
-            depth: pass.depth.as_ref().map(|d| ops(d.target, d.load)),
+            color: (0..pass.color.len())
+                .filter_map(|i| ops(Slot::Color(i)))
+                .collect(),
+            depth: ops(Slot::Depth),
         });
     }
     let mut final_uses = vec![Use::Undefined; graph.resources.len()];
