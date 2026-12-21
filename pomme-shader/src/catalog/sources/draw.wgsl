@@ -81,6 +81,16 @@ fn lane_light(lane: f32) -> vec2f {
     return vec2f(l % 256.0, floor(l / 256.0)) / 240.0;
 }
 
+/// What turns `model`'s normals: the inverse transpose of its upper 3x3,
+/// up to a positive scale (its cofactors, flipped if it mirrors).
+fn normal_matrix(model: mat4x4f) -> mat3x3f {
+    let a = model[0].xyz;
+    let b = model[1].xyz;
+    let c = model[2].xyz;
+    let bc = cross(b, c);
+    return mat3x3f(bc, cross(c, a), cross(a, b)) * sign(dot(a, bc));
+}
+
 /// The unit direction of `v`, or up if it has none.
 fn direction(v: vec3f) -> vec3f {
     let size = length(v);

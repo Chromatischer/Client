@@ -1,0 +1,5 @@
+error[E0409]: class `terrain.opaque` of program `main` uses `draw_texture` in its vertex stage, which can't see it
+  --> pomme-shader.toml:17:10
+   |
+17 | vertex = "sway"
+   |          ^^^^^^

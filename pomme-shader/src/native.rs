@@ -47,6 +47,10 @@ const MAX_COLOR: usize = 8;
 const MAX_PASSES: usize = 128;
 const MAX_RESOURCES: usize = 128;
 const MAX_PROGRAMS: usize = 128;
+/// The most `draw` selectors a geometry pass may list, and class draws a
+/// pack's geometry passes may compile in all: each is a pipeline.
+const MAX_SELECTORS: usize = 32;
+const MAX_DRAWS: usize = 256;
 /// The most textures a pass may sample and write: the sampled images and
 /// storage images every Vulkan device binds per stage.
 const MAX_READS: usize = 16;
@@ -630,10 +634,16 @@ fn read_clear(
                 .collect()
         })
         .unwrap_or(None);
-    match values.and_then(|v| <[f32; 4]>::try_from(v).ok()) {
+    match values
+        .and_then(|v| <[f32; 4]>::try_from(v).ok())
+        .filter(|c| c.iter().all(|v| v.is_finite()))
+    {
         Some(color) => Some(ClearValue::Color(color)),
         None => {
-            r.invalid(&span, "a color texture's `clear` is `[r, g, b, a]`");
+            r.invalid(
+                &span,
+                "a color texture's `clear` is `[r, g, b, a]`, four finite numbers",
+            );
             None
         }
     }
@@ -702,7 +712,7 @@ fn class_name(r: &mut Reader, name: &Spanned<String>) -> Option<Class> {
         format!("there is no geometry class `{}`", name.value),
     )
     .at(r.span(name.span.clone()));
-    d = if classes::later(&name.value) {
+    d = if classes::LATER.contains(&name.value.as_str()) {
         d.note(format!(
             "`{}` is part of the catalog, but this engine doesn't draw it yet",
             name.value
@@ -1017,7 +1027,7 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
                 ),
             );
         }
-        if draw.is_empty() {
+        if declared("draw") == 0 {
             r.push(
                 Diagnostic::new(
                     "E0103",
@@ -1027,7 +1037,18 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
                 .help("list classes or selectors such as `\"terrain.*\"` or `\"*.cutout\"`"),
             );
         }
-        if color.len() > MAX_COLOR || color.is_empty() && depth.is_none() {
+        if declared("draw") > MAX_SELECTORS {
+            r.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!(
+                        "geometry pass `{label}` has more than {MAX_SELECTORS} `draw` selectors"
+                    ),
+                )
+                .at(r.span(t.span.clone())),
+            );
+        }
+        if declared("color") > MAX_COLOR || declared("color") == 0 && t.get("depth").is_none() {
             r.push(
                 Diagnostic::new(
                     "E0103",
@@ -1472,7 +1493,7 @@ impl Lowering<'_> {
                         .into_iter()
                         .map(|target| ColorTarget {
                             target,
-                            load: self.load(target, false),
+                            load: self.load(target, false, false),
                             blends: false,
                         })
                         .collect(),
@@ -1517,7 +1538,7 @@ impl Lowering<'_> {
                         .into_iter()
                         .map(|target| ColorTarget {
                             target,
-                            load: self.load(target, true),
+                            load: self.load(target, true, false),
                             blends,
                         })
                         .collect(),
@@ -1542,9 +1563,10 @@ impl Lowering<'_> {
 
     /// What attachment `target` holds when its pass begins: the first write
     /// clears it to the resource's `clear`, or for a geometry pass, which
-    /// may not cover it, to zero or the far plane. Otherwise the compiler
-    /// decides.
-    fn load(&mut self, target: Access, geometry: bool) -> Option<Load> {
+    /// may not cover it, to zero or the far plane. Otherwise, or if a depth
+    /// texture is in a color slot or the other way round, which the
+    /// compiler refuses, the compiler decides.
+    fn load(&mut self, target: Access, geometry: bool, depth_slot: bool) -> Option<Load> {
         if !self.first_write(target) {
             return None;
         }
@@ -1555,6 +1577,9 @@ impl Lowering<'_> {
             .find(|r| self.ids.get(&r.name.value) == Some(&target.resource))
             .and_then(|r| r.clear);
         let format = texture(&self.graph.resources[target.resource.0 as usize]).format;
+        if format.is_depth() != depth_slot {
+            return None;
+        }
         match declared {
             Some(clear) => Some(Load::Clear(clear)),
             None if geometry && format.is_depth() => Some(Load::Clear(ClearValue::Depth(1.0))),
@@ -1567,6 +1592,15 @@ impl Lowering<'_> {
     /// classes test and write, or `pomme:depth`, which they only test.
     fn depth_target(&mut self, d: &AccessDecl, decl: &PassDecl) -> Option<DepthTarget> {
         match d.resource.value.as_str() {
+            DEPTH if d.mip.as_ref().is_some_and(|m| m.value != 0) => {
+                let span = d.mip.as_ref().map(|m| m.span.clone())?;
+                self.err(
+                    "E0214",
+                    format!("`{DEPTH}` has one mip; pass `{}` tests mip 0", decl.label()),
+                    &span,
+                );
+                None
+            }
             DEPTH => Some(DepthTarget {
                 target: Access::base(self.engine(ENGINE_DEPTH, Format::Depth32Float)),
                 test: true,
@@ -1579,7 +1613,7 @@ impl Lowering<'_> {
                     target,
                     test: true,
                     write: true,
-                    load: self.load(target, true),
+                    load: self.load(target, true, true),
                 })
             }
         }
@@ -1623,6 +1657,28 @@ impl Lowering<'_> {
                     out.push(class);
                 }
             }
+        }
+        let drawn: usize = self
+            .graph
+            .passes
+            .iter()
+            .map(|p| match &p.kind {
+                PassKind::Geometry { draws } => draws.len(),
+                _ => 0,
+            })
+            .sum();
+        if drawn + out.len() > MAX_DRAWS {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!(
+                        "pass `{}` takes the pack's geometry passes past {MAX_DRAWS} class draws in all",
+                        decl.label()
+                    ),
+                )
+                .at(self.span(&decl.span)),
+            );
+            return None;
         }
         ok.then_some(out)
     }
@@ -1727,9 +1783,13 @@ impl Lowering<'_> {
             pass: decl.label(),
             resources: &resources,
         };
-        let validated = shader::validate(&composed, &context)?;
-        let m = &validated.module;
+        // The program's functions are checked on the parsed module, so a
+        // wrong signature isn't reported as a type error in the stages
+        // around them; the stages are validated once, with the program.
+        let parsed = shader::parse(&composed, &context)?;
+        let m = &parsed;
         let (vertex, surface) = program.functions(class);
+        let vertex_hook_span = vertex.map_or_else(|| program.span.clone(), |v| v.span.clone());
         let function = |name: &Spanned<String>, what: &str| {
             let found = m
                 .functions
@@ -1783,10 +1843,21 @@ impl Lowering<'_> {
                     }
                     Some(m.types[result.ty].name.clone().unwrap_or_default())
                 }
-                _ => Some(format!(
+                naga::TypeInner::Scalar(_) | naga::TypeInner::Vector { .. } => Some(format!(
                     "@location(0) {}",
                     crate::shader_diagnostic::type_name(m, result.ty)
                 )),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E0408",
+                        format!(
+                            "`{}` returns `{}`; a surface function returns a vector, or a struct of them, per color target",
+                            surface.value,
+                            crate::shader_diagnostic::type_name(m, result.ty)
+                        ),
+                    )
+                    .at(self.span(&surface.span)));
+                }
             },
         };
         let hook = match vertex {
@@ -1809,7 +1880,7 @@ impl Lowering<'_> {
                     )
                     .at(self.span(&name.span)));
                 }
-                format!("    {}(&v);\n", name.value)
+                format!("    {}(&pomme_v);\n", name.value)
             }
             None => String::new(),
         };
@@ -1817,20 +1888,20 @@ impl Lowering<'_> {
             None => (
                 String::new(),
                 format!(
-                    "    {}({surface_of}(input, front_facing));\n",
+                    "    {}({surface_of}(pomme_input, pomme_front_facing));\n",
                     surface.value
                 ),
             ),
             Some(output) => (
                 format!(" -> {output}"),
                 format!(
-                    "    return {}({surface_of}(input, front_facing));\n",
+                    "    return {}({surface_of}(pomme_input, pomme_front_facing));\n",
                     surface.value
                 ),
             ),
         };
         let code = format!(
-            "\n@vertex fn pomme_vertex(input: {input}) -> {varyings_type} {{\n    var v = {decode}(input);\n{hook}    return {varyings}(v, {cutoff}(input));\n}}\n\n@fragment fn pomme_fragment(input: {varyings_type}, @builtin(front_facing) front_facing: bool){result} {{\n{body}}}\n"
+            "\n@vertex fn pomme_vertex(pomme_input: {input}) -> {varyings_type} {{\n    var pomme_v = {decode}(pomme_input);\n{hook}    return {varyings}(pomme_v, {cutoff}(pomme_input));\n}}\n\n@fragment fn pomme_fragment(pomme_input: {varyings_type}, @builtin(front_facing) pomme_front_facing: bool){result} {{\n{body}}}\n"
         );
         let composed = composed.extend(&code, at.clone());
         let validated = shader::validate(&composed, &context)?;
@@ -1884,6 +1955,49 @@ impl Lowering<'_> {
             format!("{label}:surface"),
             at,
         )?;
+        // The source's records and the draw's immediates are bound to the
+        // vertex stage, the draw's texture, sampler and sprites to the
+        // fragment stage.
+        let unseen = |module: &ShaderModule, wrong: &[DrawBinding]| {
+            module.bindings.iter().find_map(|b| match &b.source {
+                BindingSource::Draw(d) if wrong.contains(d) => Some(match d {
+                    DrawBinding::Records => "the source's records",
+                    DrawBinding::Texture => "`draw_texture`",
+                    DrawBinding::Sampler => "`draw_sampler`",
+                    DrawBinding::Sprites => "the atlas's sprites",
+                }),
+                _ => None,
+            })
+        };
+        let wrong_stage = match (
+            unseen(
+                &vertex,
+                &[
+                    DrawBinding::Texture,
+                    DrawBinding::Sampler,
+                    DrawBinding::Sprites,
+                ],
+            ),
+            unseen(&fragment, &[DrawBinding::Records]),
+        ) {
+            (Some(name), _) => Some((name, "vertex", vertex_hook_span)),
+            (None, Some(name)) => Some((name, "fragment", surface.span.clone())),
+            (None, None) if fragment.push_constants > 0 => {
+                Some(("the draw's immediates", "fragment", surface.span.clone()))
+            }
+            (None, None) => None,
+        };
+        if let Some((name, stage, span)) = wrong_stage {
+            return Err(Diagnostic::new(
+                "E0409",
+                format!(
+                    "class `{}` of program `{}` uses {name} in its {stage} stage, which can't see it",
+                    class.name(),
+                    program.name.value
+                ),
+            )
+            .at(self.span(&span)));
+        }
         Ok(GeometryDraw {
             class,
             vertex: self.add_shader(vertex),

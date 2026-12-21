@@ -18,11 +18,12 @@ var<immediate> draw: Draw;
 
 fn decode(input: Input) -> Vertex {
     var v = defaults((draw.model * vec4f(input.position, 1.0)).xyz - view.eye);
-    v.normal = direction((draw.model * vec4f(input.normal.xyz, 0.0)).xyz);
+    v.normal = direction(normal_matrix(draw.model) * input.normal.xyz);
     v.uv = input.uv + draw.params.xy;
     v.color = draw.tint;
     v.light = lane_light(draw.params.w);
-    v.overlay = draw.overlay;
+    // The engine keeps how much of the color stays, as vanilla does.
+    v.overlay = vec4f(draw.overlay.rgb, 1.0 - draw.overlay.a);
     return v;
 }
 

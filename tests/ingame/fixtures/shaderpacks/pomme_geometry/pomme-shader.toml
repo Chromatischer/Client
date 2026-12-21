@@ -1,10 +1,12 @@
-# A native pack for tests that draws the world itself: a G-buffer of the
-# solid classes, translucent classes blended over it, and entities again
-# over vanilla's depth, then a full-screen pass that lights the G-buffer.
-# Where the pack drew nothing (the sky, items) the frame shows vanilla's
-# scene. Entities are tinted red where they pass vanilla's depth, the right
-# quarter shows the G-buffer's normals, and the bottom tenth the difference
-# between the pack's depth and vanilla's (black where they agree).
+# A native pack for tests that draws the world itself: a depth-only pass of
+# the solid terrain, a G-buffer of the solid classes, translucent classes
+# blended over it, and entities again over vanilla's depth, then a
+# full-screen pass that lights the G-buffer. Where the pack drew nothing
+# (the sky, items) the frame shows vanilla's scene. Entities are tinted red
+# where they pass vanilla's depth and are in front of the solid terrain, the
+# right quarter shows the G-buffer's normals, and the bottom tenth the
+# difference between the pack's depth and vanilla's (black where they
+# agree), with the solid terrain's distance at its right.
 format = 1
 id = "pomme_geometry"
 name = "Pomme geometry test"
@@ -28,6 +30,11 @@ format = "depth32float"
 size = "screen"
 clear = 1.0
 
+[resources.terrain_depth]
+kind = "texture"
+format = "depth32float"
+size = "screen"
+
 [resources.marks]
 kind = "texture"
 format = "r8unorm"
@@ -37,6 +44,10 @@ size = "screen"
 kind = "texture"
 format = "rgba8unorm"
 size = "screen"
+
+[programs.depth]
+module = "src/depth.wgsl"
+surface = "surface"
 
 [programs.gbuffer]
 module = "src/gbuffer.wgsl"
@@ -50,6 +61,13 @@ surface = "surface"
 module = "src/mark.wgsl"
 vertex = "nudge"
 surface = "surface"
+
+[[pass]]
+name = "terrain_depth"
+kind = "geometry"
+program = "depth"
+draw = ["terrain.opaque", "terrain.cutout"]
+depth = "terrain_depth"
 
 [[pass]]
 name = "gbuffer"
@@ -73,6 +91,7 @@ name = "mark"
 kind = "geometry"
 program = "mark"
 draw = ["entity.cutout"]
+reads = ["terrain_depth"]
 color = ["marks"]
 depth = "pomme:depth"
 
@@ -81,7 +100,7 @@ name = "light"
 kind = "fullscreen"
 module = "src/light.wgsl"
 entry = "light"
-reads = ["albedo", "normal", "solid_depth", "marks", "pomme:scene", "pomme:depth"]
+reads = ["albedo", "normal", "solid_depth", "terrain_depth", "marks", "pomme:scene", "pomme:depth"]
 color = ["final"]
 
 [[pass]]

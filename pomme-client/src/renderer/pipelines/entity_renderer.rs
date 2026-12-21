@@ -1093,8 +1093,8 @@ pub struct EntityRenderer {
     pack_layers: [Vec<DrawRecord>; PackLayer::ALL.len()],
     /// The instances this frame's buffer holds.
     instance_count: usize,
-    /// The camera's draws [`EntityRenderer::prepare`] built, until they're
-    /// recorded.
+    /// The camera's draws [`EntityRenderer::prepare`] built, until the next
+    /// frame's replace them; dropped when the textures they bind are.
     prepared: Option<Prepared>,
     pipeline_layout: rhi::backend::PipelineLayout,
     camera_layout: rhi::backend::BindGroupLayout,
@@ -3164,6 +3164,7 @@ impl EntityRenderer {
         device: &rhi::backend::Device,
         resources: &dyn ResourceManager,
     ) {
+        self.prepared = None;
         destroy_armor_assets(device, &mut self.armor_assets);
         self.armor_assets =
             load_armor_assets(device, self.texture_layout, self.texture_sampler, resources);
@@ -3176,6 +3177,7 @@ impl EntityRenderer {
         device: &rhi::backend::Device,
         resources: &dyn ResourceManager,
     ) {
+        self.prepared = None;
         for entry in self.mobs.values_mut() {
             for variant in entry
                 .adult_variants
@@ -3286,6 +3288,7 @@ impl EntityRenderer {
     }
 
     pub fn clear_player_skins(&mut self, device: &rhi::backend::Device) {
+        self.prepared = None;
         for (_, skin) in self.player_skins.drain() {
             free_player_skin_texture(device, skin);
         }

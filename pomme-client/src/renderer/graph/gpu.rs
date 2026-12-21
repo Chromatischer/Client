@@ -290,8 +290,9 @@ impl Gpu {
             let sources = self
                 .sources
                 .get_or_insert_with(|| SourceLayouts::new(device));
-            let made = GeometryPass::new(device, cache, engine, sources, graph, pass, formats)
-                .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
+            let made =
+                GeometryPass::new(device, cache, engine, sources, graph, pass, formats, cancel)
+                    .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
             self.geometry[index] = Some(made);
         }
         Ok(())
@@ -1080,7 +1081,9 @@ fn class_desc<'a>(
 
 impl GeometryPass {
     /// Makes only layouts and pipelines, through `cache`, as
-    /// [`Gpu::make_pipelines`] does.
+    /// [`Gpu::make_pipelines`] does, stopping between classes once
+    /// `cancel` is set.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &backend::Device,
         cache: Option<&backend::PipelineCache>,
@@ -1089,6 +1092,7 @@ impl GeometryPass {
         graph: &FrameGraph,
         pass: &pomme_shader::ir::Pass,
         formats: Vec<backend::Format>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         let PassKind::Geometry { draws } = &pass.kind else {
             return Err("it isn't a geometry pass".to_owned());
@@ -1118,17 +1122,20 @@ impl GeometryPass {
         }
         let depth = pass.depth.as_ref().map(|d| d.write);
         for draw in draws {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                made.destroy(device);
+                return Err("cancelled".to_owned());
+            }
             let source = geometry::Source::from(draw.class.source());
             // Only the block entity decoder reads push constants: what
-            // block entities push.
+            // block entities push, to the vertex stage.
             let push_limit = if source == geometry::Source::BlockEntity {
                 BLOCK_ENTITY_PUSH
             } else {
                 0
             };
-            if [draw.vertex, draw.fragment]
-                .iter()
-                .any(|s| graph.shader(*s).push_constants > push_limit)
+            if graph.shader(draw.vertex).push_constants > push_limit
+                || graph.shader(draw.fragment).push_constants > 0
             {
                 made.destroy(device);
                 return Err(format!(

@@ -1,7 +1,7 @@
 #import pomme::fullscreen::Input
 #import pomme::color::{srgb_to_linear, linear_to_srgb}
 #import pomme::view::unproject
-#import pack::pass::{albedo, normal, solid_depth, marks, scene, depth}
+#import pack::pass::{albedo, normal, solid_depth, terrain_depth, marks, scene, depth}
 
 const SUN = vec3f(0.36, 0.86, 0.36);
 
@@ -9,6 +9,11 @@ const SUN = vec3f(0.36, 0.86, 0.36);
     let pixel = vec2i(input.frag.xy);
     let own = textureLoad(solid_depth, pixel, 0);
     let vanilla = textureLoad(depth, pixel, 0);
+    if (input.uv.y > 0.9 && input.uv.x > 0.75) {
+        // The solid terrain's distance, white from 64 blocks.
+        let terrain = textureLoad(terrain_depth, pixel, 0);
+        return vec4f(vec3f(min(length(unproject(input.uv, terrain)) / 64.0, 1.0)), 1.0);
+    }
     if (input.uv.y > 0.9) {
         // Black where the pack's depth is vanilla's.
         return vec4f(vec3f(clamp(abs(own - vanilla) * 2000.0, 0.0, 1.0)), 1.0);

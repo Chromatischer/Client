@@ -82,6 +82,9 @@ pub struct Device {
     /// The largest single memory allocation, in bytes.
     max_memory_allocation_size: u64,
     depth_clamp: bool,
+    /// `independentBlend` is enabled: a pipeline's color targets may blend
+    /// differently.
+    pub independent_blend: bool,
     physical_device: vk::PhysicalDevice,
     /// `VK_EXT_memory_budget` is enabled.
     memory_budget: bool,
@@ -230,6 +233,7 @@ impl Device {
             max_texture_size: properties.limits.max_image_dimension2_d,
             max_memory_allocation_size,
             depth_clamp: physical_device.get_features().depth_clamp == vk::TRUE,
+            independent_blend: physical_device.get_features().independent_blend == vk::TRUE,
             physical_device: *physical_device,
             memory_budget,
             memory_types,
@@ -336,6 +340,14 @@ impl Device {
             .into_iter()
             .all(|(use_, feature)| !usage.contains(use_) || features.contains(feature))
             && (!filter || features.contains(vk::FormatFeatureFlags::SampledImageFilterLinear))
+    }
+
+    /// Whether optimally tiled `format` color attachments can blend.
+    pub fn blends(&self, format: vk::Format) -> bool {
+        self.physical_device
+            .get_format_properties(format)
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::ColorAttachmentBlend)
     }
 
     /// Drops the framebuffers holding any of `textures`, made outside the RHI
@@ -1150,6 +1162,27 @@ pub fn try_create_render_pipeline(
     layout: PipelineLayout,
     desc: &RenderPipelineDesc,
 ) -> Result<RenderPipeline, String> {
+    // Vulkan doesn't guarantee blending 32-bit float targets, and devices
+    // may not blend some other formats: they're written unblended. Targets
+    // that blend differently need `independentBlend`.
+    let blended: Vec<bool> = targets
+        .color
+        .into_iter()
+        .chain(targets.extra_colors.iter().flatten().copied())
+        .map(|format| {
+            let float32 = matches!(
+                format,
+                vk::Format::R32Sfloat | vk::Format::R32G32Sfloat | vk::Format::R32G32B32A32Sfloat
+            );
+            desc.blend.is_some() && !float32 && device.blends(format)
+        })
+        .collect();
+    if !device.independent_blend && blended.iter().any(|b| *b != blended[0]) {
+        return Err(format!(
+            "pipeline `{}` blends some of its color targets and not others, which this GPU can't",
+            desc.label
+        ));
+    }
     let render_pass = device.targets.compatible_pass(device, &targets);
     let vert_module = try_shader_module(device, desc.vertex_shader)?;
     let frag_module = match try_shader_module(device, desc.fragment_shader) {
@@ -1262,19 +1295,9 @@ pub fn try_create_render_pipeline(
         None => vk::PipelineDepthStencilStateCreateInfo::default(),
     };
 
-    // Vulkan doesn't guarantee blending 32-bit float targets: they're
-    // written unblended.
-    let blend_attachments: Vec<_> = targets
-        .color
-        .into_iter()
-        .chain(targets.extra_colors.iter().flatten().copied())
-        .map(|format| {
-            let blendable = !matches!(
-                format,
-                vk::Format::R32Sfloat | vk::Format::R32G32Sfloat | vk::Format::R32G32B32A32Sfloat
-            );
-            color_blend_attachment(desc.blend.filter(|_| blendable), desc.write_color)
-        })
+    let blend_attachments: Vec<_> = blended
+        .iter()
+        .map(|blend| color_blend_attachment(desc.blend.filter(|_| *blend), desc.write_color))
         .collect();
     let color_blending = vk::PipelineColorBlendStateCreateInfo {
         attachment_count: blend_attachments.len() as u32,

@@ -107,7 +107,8 @@ which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
 Limits: 128 resources, 128 passes and 128 programs, 16 reads and 4 writes
-a pass, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
+a pass, 32 `draw` selectors a geometry pass and 256 class draws in all
+geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
 at most 65,535 workgroups per axis a dispatch. A pass can't be named
 `present`, which names the present pass.
 
@@ -140,7 +141,12 @@ class, `<source>.*`, `*.<layer>` or `*`:
 
 Each class blends, culls and tests depth as vanilla draws it: solid and
 cutout classes write depth, translucent terrain and eyes only test it, and
-translucent classes blend over the targets. With `depth = "pomme:depth"`
+translucent classes blend over the targets. Eyes blend as translucent
+classes do, as vanilla draws them, though `*.additive` selects them.
+Banner patterns draw unblended over the banner, as its other parts do.
+Targets of 32-bit float formats, and of formats the GPU can't blend, are
+written unblended; a GPU without independent blending can't draw a
+blending class into those and other targets at once, and draws vanilla. With `depth = "pomme:depth"`
 the classes test vanilla's depth and never write it; with a texture of the
 pack they test and write it. Without `depth` nothing is depth tested.
 
@@ -191,7 +197,7 @@ A module imports what it uses with `#import`:
 `writes` (`texture_storage_2d<format, write>`), named after the resource;
 `pomme:scene` and `pomme:depth` are `scene` and `depth`. Pack modules are
 `pack::*` from `src/` (`src/lib/noise.wgsl` is `pack::lib::noise`). Pack
-shaders never declare `@group`, `@binding` or `var<immediate>`.
+shaders never declare `@group`, `@binding`, `var<immediate>` or names starting with `pomme`.
 
 The catalog:
 
@@ -231,7 +237,7 @@ face's directional shade, which vanilla multiplies into the color.
 | E0207 | a pass reads a texture before any pass writes it this frame |
 | E0211 | a pass reads and writes the same mip of a texture |
 | E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image |
-| E0214 | a mip is out of range |
+| E0214 | a mip is out of range; `pomme:depth` has only mip 0 |
 | E0215 | the color targets of one pass differ in size |
 | E0217 | a pass samples the depth it tests |
 | E0220 | the present pass is missing, repeated or not last |
@@ -241,9 +247,10 @@ face's directional shade, which vanilla multiplies into the color.
 | E0310 | a directive other than `#import` |
 | E0311 | modules import each other in a cycle |
 | E0402 | a shader uses a resource its pass doesn't read or write |
-| E0405 | a pack shader declares `@group`, `@binding` or `var<immediate>` |
+| E0405 | a pack shader declares `@group`, `@binding`, `var<immediate>` or a name starting with `pomme` |
 | E0407 | an entry point is missing, of another stage, or takes inputs the full-screen stage doesn't give; a program's `vertex` or `surface` function is missing or has the wrong signature |
 | E0408 | a full-screen shader's or `surface` function's outputs don't match the color targets |
+| E0409 | a program's `vertex` function uses what only the fragment stage sees, as `draw_texture` |
 | E0703 | the pack exceeds a loading limit, or a symbolic link loops |
 
 `pomme-shader/tests/fixtures/native_broken` holds a pack per code with the

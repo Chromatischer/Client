@@ -18,11 +18,12 @@ struct Input {
 fn decode(input: Input) -> Vertex {
     let model = mat4x4f(input.model_0, input.model_1, input.model_2, input.model_3);
     var v = defaults((model * vec4f(input.position, 1.0)).xyz - view.eye);
-    v.normal = direction((model * vec4f(input.normal.xyz, 0.0)).xyz);
+    v.normal = direction(normal_matrix(model) * input.normal.xyz);
     v.uv = input.uv + input.params.xy;
     v.color = input.tint;
     v.light = lane_light(input.params.w);
-    v.overlay = input.overlay;
+    // The engine keeps how much of the color stays, as vanilla does.
+    v.overlay = vec4f(input.overlay.rgb, 1.0 - input.overlay.a);
     return v;
 }
 

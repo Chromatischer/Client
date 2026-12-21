@@ -185,10 +185,11 @@ impl Class {
 /// draw yet.
 pub fn later(selector: &str) -> bool {
     LATER.iter().any(|name| {
-        let (source, layer) = name.split_once('.').unwrap_or((name, ""));
         selector == *name
-            || selector.strip_suffix(".*") == Some(source)
-            || selector.strip_prefix("*.") == Some(layer)
+            || name.split_once('.').is_some_and(|(source, layer)| {
+                selector.strip_suffix(".*") == Some(source)
+                    || selector.strip_prefix("*.") == Some(layer)
+            })
     })
 }
 
@@ -221,7 +222,8 @@ mod tests {
         assert_eq!(named("*").len(), Class::ALL.len());
         assert_eq!(named("*.additive"), ["entity.eyes", "entity.energy"]);
         assert!(named("sky.*").is_empty());
-        assert!(later("sky.*") && later("item.cutout") && !later("terrain.*"));
+        assert!(later("sky.*") && later("item.cutout") && later("glint"));
+        assert!(!later("terrain.*") && !later("*.") && !later("glint.*"));
     }
 
     #[test]

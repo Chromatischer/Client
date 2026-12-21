@@ -223,6 +223,9 @@ impl Context {
             multi_draw_indirect: indirect_draw.multi_draw.into(),
             draw_indirect_first_instance: vk::TRUE,
             depth_clamp: physical_device.get_features().depth_clamp,
+            // Native packs' geometry passes blend some targets and not
+            // others (32-bit floats, formats without blending).
+            independent_blend: physical_device.get_features().independent_blend,
             fragment_stores_and_atomics: indirect_draw.fragment_stores.into(),
             ..Default::default()
         };

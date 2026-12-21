@@ -377,7 +377,8 @@ pub struct ShaderModule {
     /// The pass and function it came from, for messages.
     pub label: String,
     pub stage: Stage,
-    pub spirv: Vec<u32>,
+    /// Shared by the copies of the graph the engine makes per frame shape.
+    pub spirv: std::sync::Arc<[u32]>,
     /// Sorted by group, then binding.
     pub bindings: Vec<Binding>,
     /// Bytes of push constants the stage reads: the pass's constants, or
