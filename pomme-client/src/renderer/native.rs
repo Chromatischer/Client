@@ -4,11 +4,12 @@
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
-use pomme_shader::source::FolderSource;
+use pomme_shader::source::{FolderSource, PackSource};
 
+use super::clock::Moment;
 use super::graph::ShaderFrame;
+use super::graph::tools::{self, Viewable};
 use super::graph::vanilla::PackGraphs;
 use super::rhi::backend;
 
@@ -20,27 +21,34 @@ pub fn is_native(path: &Path) -> bool {
 pub struct NativePack {
     pub name: String,
     graphs: PackGraphs,
-    activated: Instant,
-    last_frame: Instant,
-    frames: u32,
 }
 
 impl NativePack {
     /// Builds the pack in folder `path`. A pack that doesn't build gives
     /// every finding, rendered with the pack's lines.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let source = FolderSource::open(path).map_err(|d| d.to_string())?;
-        let pack = pomme_shader::native::build(&source)
-            .map_err(|d| pomme_shader::native::render(&d, &source))?;
+        Self::from_source(&FolderSource::open(path).map_err(|d| d.to_string())?)
+    }
+
+    /// Builds the pack `source` holds, as [`Self::load`] does.
+    pub fn from_source(source: &dyn PackSource) -> Result<Self, String> {
+        let pack = pomme_shader::native::build(source)
+            .map_err(|d| pomme_shader::native::render(&d, source))?;
         let graphs = PackGraphs::native(pack.graph)?;
-        let now = Instant::now();
         Ok(Self {
             name: format!("{} {}", pack.name, pack.version),
             graphs,
-            activated: now,
-            last_frame: now,
-            frames: 0,
         })
+    }
+
+    /// The passes the debug tools can bypass, in the pack's order.
+    pub fn bypassable(&self) -> Vec<String> {
+        tools::bypassable(self.graphs.pack())
+    }
+
+    /// The resources the debug tools can show, in the pack's order.
+    pub fn viewable(&self) -> Vec<Viewable> {
+        tools::viewable(self.graphs.pack())
     }
 
     /// Makes every shape's pipelines through `cache`, for frames drawn into
@@ -58,41 +66,29 @@ impl NativePack {
         self.graphs.make_pipelines(device, cache, &engine, cancel)
     }
 
-    /// Starts the pack's clock, as it starts drawing.
-    pub fn restart_clock(&mut self) {
-        let now = Instant::now();
-        self.activated = now;
-        self.last_frame = now;
-        self.frames = 0;
-    }
-
     /// The world frame's executors, with the pack's passes.
     pub fn graphs(&mut self) -> &mut PackGraphs {
         &mut self.graphs
     }
 
     /// What this frame's shaders read: `in_flight` names the frame's
-    /// uniform buffers, `size` the render and output size, `view` the
-    /// camera.
+    /// uniform buffers, `size` the render and output size, `moment` the
+    /// time and `view` the camera.
     pub fn frame(
-        &mut self,
         in_flight: usize,
         size: [u32; 2],
+        moment: Moment,
         view: pomme_shader::catalog::View,
     ) -> ShaderFrame {
-        let now = Instant::now();
-        let frame = ShaderFrame {
+        ShaderFrame {
             in_flight,
             screen: size,
             output: size,
-            seconds: now.duration_since(self.activated).as_secs_f32() % 3600.0,
-            delta: now.duration_since(self.last_frame).as_secs_f32(),
-            index: self.frames,
+            seconds: moment.seconds,
+            delta: moment.delta,
+            index: moment.index,
             view,
-        };
-        self.last_frame = now;
-        self.frames = self.frames.wrapping_add(1);
-        frame
+        }
     }
 
     /// Whether the pack's textures can be made at frame size `size`.

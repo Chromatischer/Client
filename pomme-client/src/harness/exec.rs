@@ -89,6 +89,10 @@ pub fn run(command: &Command, core: &mut AppCore, phase: &mut AppPhase) -> Outco
             game.block_light_flicker = 0.0;
             Ok(Value::Null)
         }
+        Command::ShaderTools(tools) => {
+            set_shader_tools(tools, game, &mut gfx.renderer);
+            Ok(Value::Null)
+        }
         Command::ChunkArenas(arenas) => {
             if gfx
                 .renderer
@@ -288,6 +292,47 @@ fn bind_keys(core: &mut AppCore, bind: &protocol::Bind) -> Result<Value, String>
 }
 
 /// Sets options as their screen would, then saves them as it does closing.
+fn set_shader_tools(
+    tools: &protocol::ShaderTools,
+    game: &mut crate::app::phases::in_game::GameState,
+    renderer: &mut crate::renderer::Renderer,
+) {
+    if tools
+        .panel
+        .is_some_and(|open| open != game.shader_tools.is_open())
+    {
+        game.shader_tools.toggle();
+    }
+    if tools.reload {
+        renderer.reload_shader_pack();
+    }
+    if let Some(on) = tools.class_view {
+        renderer.set_class_view(on);
+    }
+    if let Some(frozen) = tools.frozen {
+        renderer.freeze_shader_clock(frozen);
+    }
+    if let Some(seconds) = tools.seconds {
+        renderer.freeze_shader_clock_at(seconds);
+    }
+    if let Some(names) = &tools.bypass {
+        renderer.set_shader_bypass(names.iter().cloned().collect());
+    }
+    if let Some(view) = &tools.view {
+        renderer.set_resource_view((!view.resource.is_empty()).then(|| {
+            crate::renderer::shader_tools::ViewRequest {
+                resource: view.resource.clone(),
+                mip: view.mip,
+                channel: view.channel,
+                after: view.after.clone(),
+            }
+        }));
+    }
+    if let Some(on) = tools.time_passes {
+        game.time_passes = on;
+    }
+}
+
 fn set_options(core: &mut AppCore, options: &protocol::OptionSet) -> Result<Value, String> {
     if let Some(hand) = options.main_hand {
         core.menu

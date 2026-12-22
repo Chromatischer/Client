@@ -516,6 +516,11 @@ impl PackGraphs {
         })
     }
 
+    /// The pack's own graph, before it joins the frame.
+    pub fn pack(&self) -> &FrameGraph {
+        &self.pack
+    }
+
     /// The executor of `shape`, and the textures it records over.
     pub fn get(&mut self, shape: Shape) -> Option<(&mut Executor, &mut Textures)> {
         let executor = self.built.get_mut(&shape)?;

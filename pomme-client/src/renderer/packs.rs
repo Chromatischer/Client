@@ -5,6 +5,15 @@
 //! the start of a frame once it is done. A build that fails logs its
 //! findings and the frame draws vanilla.
 //!
+//! A native pack is built again when its files change ([`Watcher`]) or on
+//! request, the same way: the build before keeps drawing until the new one
+//! has drawn a frame, and stays if the new one fails to build or draw, with
+//! the findings kept as [`Packs::report`]. At most [`MAX_RETIRED`] + 1
+//! builds run at once however often the files change.
+//!
+//! The class view, a native pack of the engine's own, builds here too and
+//! draws in place of a native pack or vanilla while it is on.
+//!
 //! What crosses threads: the worker gets the shared [`backend::Device`],
 //! the pack's path, and plain values (formats, a layout handle the renderer
 //! keeps until it joins the worker); it sends back the built pack, which
@@ -23,12 +32,15 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::class_view;
+use super::clock::Clock;
 use super::graph::textures::texture_format;
 use super::graph::vanilla::PackGraphs;
 use super::native::NativePack;
 use super::pack_cache::CacheFile;
 use super::pipelines::shaderpack::{CANCELLED, PackPrograms, PackRenderer};
 use super::rhi::backend;
+use super::watch::Watcher;
 use crate::shaderpack::ShaderPack;
 use crate::shaderpack::block_ids::PackBlockIds;
 use crate::shaderpack::lower::{self, Limits, Lowered};
@@ -37,6 +49,9 @@ use crate::shaderpack::lower::{self, Limits, Lowered};
 /// it, so this only reports a pack that never finishes: a translator or
 /// driver stuck on it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Superseded builds that may still be ending when a changed pack starts
+/// its next.
+const MAX_RETIRED: usize = 2;
 /// How long closing the client waits for a superseded build to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// A build worker's stack, in bytes.
@@ -233,6 +248,37 @@ struct Selected {
     name: String,
     native: bool,
     state: State,
+    /// Reports a native pack's edits.
+    watcher: Option<Watcher>,
+    /// The pack changed, or was asked for again, since its last build
+    /// started.
+    changed: bool,
+    /// The findings of the last build or frame, if it failed.
+    report: Option<String>,
+}
+
+/// The class view: off, or where its build is.
+#[derive(Default)]
+enum ClassView {
+    #[default]
+    Off,
+    Building(Job),
+    On(Box<NativePack>),
+    /// Not built again until turned off and on.
+    Failed,
+}
+
+/// The pack a frame draws, out of [`Packs`] while the frame borrows the
+/// renderer.
+pub(super) enum Taken {
+    Pack(Drawing),
+    ClassView(Box<NativePack>),
+}
+
+/// Which native pack a worker builds.
+enum Origin {
+    Folder(PathBuf),
+    ClassView,
 }
 
 /// The selected pack, its build, and the pack drawing.
@@ -241,6 +287,13 @@ pub(super) struct Packs {
     /// Drawing; it may be an earlier selection's while the selected pack
     /// builds.
     active: Option<Drawing>,
+    /// The build an edited pack's new one took over from, until that has
+    /// drawn a frame.
+    previous: Option<Drawing>,
+    class_view: ClassView,
+    /// What native packs' shaders read as time. It runs on across a pack's
+    /// rebuilds.
+    pub clock: Clock,
     /// Builds superseded before their workers ended.
     retired: Vec<Job>,
     /// Where pipeline caches are kept; none keeps none.
@@ -257,6 +310,7 @@ pub(super) struct IrisInputs {
 
 /// What activating an Iris build needs from the renderer.
 pub(super) struct IrisResources<'a> {
+    pub extent: super::rhi::Extent,
     pub swapchain_targets: backend::PipelineTargets,
     pub atlas: &'a super::chunk::atlas::TextureAtlas,
     pub lightmap: &'a super::pipelines::lightmap::Lightmap,
@@ -268,6 +322,9 @@ impl Packs {
         Self {
             selected: None,
             active: None,
+            previous: None,
+            class_view: ClassView::Off,
+            clock: Clock::new(Instant::now()),
             retired: Vec::new(),
             cache_dir,
         }
@@ -285,36 +342,176 @@ impl Packs {
         self.active.as_mut().map(|drawing| &mut drawing.pack)
     }
 
-    /// Takes the pack drawing for a frame that borrows the renderer, to
-    /// give back with [`Self::restore`].
-    pub fn take_drawing(&mut self) -> Option<Drawing> {
-        self.active.take()
+    /// The native pack a frame would draw: the class view's once it is
+    /// built, else the active pack if it is a native one.
+    pub fn native(&self) -> Option<&NativePack> {
+        match (&self.class_view, self.active()) {
+            (_, Some(Active::Iris(_))) => None,
+            (ClassView::On(pack), _) => Some(pack),
+            (_, Some(Active::Native(pack))) => Some(pack),
+            (_, None) => None,
+        }
     }
 
-    pub fn restore(&mut self, drawing: Drawing) {
-        debug_assert!(self.active.is_none(), "no pack installs during a frame");
-        self.active = Some(drawing);
+    /// Takes the pack that draws, the active Iris pack or
+    /// [`Self::native`]'s, for a frame that borrows the renderer, to give
+    /// back with [`Self::restore`].
+    pub fn take_drawing(&mut self) -> Option<Taken> {
+        if self.class_view_draws() {
+            match std::mem::take(&mut self.class_view) {
+                ClassView::On(pack) => return Some(Taken::ClassView(pack)),
+                other => self.class_view = other,
+            }
+        }
+        self.active.take().map(Taken::Pack)
     }
 
-    /// Selects the pack at `path`, or none. The pack drawing keeps drawing
-    /// until the new one is built; turning packs off stops it now. A native
-    /// pack starts building at once, an Iris pack at its first world frame,
-    /// which names the dimension.
+    /// Gives back the pack [`Self::take_drawing`] took and drew a frame
+    /// with, or failed to. A pack built again that drew frees the build
+    /// before; one that failed gives its place back to it, and only without
+    /// one does the next frame draw vanilla.
+    pub fn restore(
+        &mut self,
+        device: &backend::Device,
+        drawing: Taken,
+        recorded: &Result<(), String>,
+    ) {
+        match (drawing, recorded) {
+            (Taken::Pack(drawing), Ok(())) => {
+                self.active = Some(drawing);
+                self.drop_previous(device);
+            }
+            (Taken::Pack(drawing), Err(e)) => {
+                self.active = Some(drawing);
+                self.fail_active(device, e);
+            }
+            (Taken::ClassView(pack), Ok(())) => self.class_view = ClassView::On(pack),
+            (Taken::ClassView(pack), Err(e)) => {
+                tracing::error!("The class view failed: {e}");
+                device.wait_idle();
+                pack.destroy(device);
+                self.class_view = ClassView::Failed;
+            }
+        }
+    }
+
+    /// Every native pack with GPU objects of its own.
+    pub fn natives_mut(&mut self) -> impl Iterator<Item = &mut NativePack> {
+        let drawings = self.active.iter_mut().chain(&mut self.previous);
+        let packs = drawings.filter_map(|drawing| match &mut drawing.pack {
+            Active::Native(pack) => Some(&mut **pack),
+            Active::Iris(_) => None,
+        });
+        let class_view = match &mut self.class_view {
+            ClassView::On(pack) => Some(&mut **pack),
+            _ => None,
+        };
+        packs.chain(class_view)
+    }
+
+    /// Whether the class view is on, built or not.
+    pub fn class_view(&self) -> bool {
+        !matches!(self.class_view, ClassView::Off)
+    }
+
+    /// Whether the class view draws in place of what [`Self::active`] does.
+    pub fn class_view_draws(&self) -> bool {
+        matches!(self.class_view, ClassView::On(_))
+            && !matches!(self.active(), Some(Active::Iris(_)))
+    }
+
+    /// Turns the class view on, which builds it, or off, which frees it.
+    pub fn set_class_view(
+        &mut self,
+        on: bool,
+        device: &Arc<backend::Device>,
+        swapchain: backend::Format,
+    ) {
+        if on == self.class_view() {
+            return;
+        }
+        match std::mem::take(&mut self.class_view) {
+            ClassView::Building(job) => self.drop_build(device, State::Building(job)),
+            ClassView::On(pack) => {
+                device.wait_idle();
+                pack.destroy(device);
+            }
+            ClassView::Off | ClassView::Failed => {}
+        }
+        if on {
+            self.class_view = match self.native_job(device, Origin::ClassView, swapchain) {
+                Ok(job) => ClassView::Building(job),
+                Err(e) => {
+                    tracing::error!("The class view failed: {e}");
+                    ClassView::Failed
+                }
+            };
+        }
+    }
+
+    /// Installs the class view once it is built.
+    fn update_class_view(&mut self) {
+        let ClassView::Building(job) = &self.class_view else {
+            return;
+        };
+        let Some(finished) = job.poll() else {
+            return;
+        };
+        self.class_view = match finished.built {
+            Ok(Built::Native(pack)) => ClassView::On(pack),
+            Ok(Built::Iris { .. }) => unreachable!("the class view is a native pack"),
+            Err(e) => {
+                tracing::error!("The class view failed: {e}");
+                ClassView::Failed
+            }
+        };
+    }
+
+    /// Builds the selected native pack again, as an edit does.
+    pub fn reload(&mut self) {
+        if let Some(selected) = &mut self.selected {
+            selected.changed |= selected.native;
+        }
+    }
+
+    /// The findings of the selected native pack's last build or frame, if
+    /// it failed, and whether an earlier build still draws.
+    pub fn report(&self) -> Option<(&str, bool)> {
+        let selected = self.selected.as_ref()?;
+        let kept = self
+            .active
+            .as_ref()
+            .is_some_and(|drawing| drawing.path == selected.path);
+        Some((selected.report.as_deref()?, kept))
+    }
+
+    /// Whether the selected pack is being built.
+    pub fn building(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|s| s.changed || matches!(s.state, State::Building(_)))
+    }
+
+    /// Selects the pack at `path`, or none, and returns whether that
+    /// changed anything. The pack drawing keeps drawing until the new one
+    /// is built; turning packs off stops it now. A native pack starts
+    /// building at once, an Iris pack at its first world frame, which names
+    /// the dimension.
     pub fn select(
         &mut self,
         path: Option<&Path>,
         device: &Arc<backend::Device>,
         swapchain: backend::Format,
-    ) {
+    ) -> bool {
         if self.selected_path() == path {
-            return;
+            return false;
         }
         if let Some(old) = self.selected.take() {
             self.drop_build(device, old.state);
         }
         let Some(path) = path else {
             self.deactivate(device);
-            return;
+            return true;
         };
         let native = super::native::is_native(path);
         let name = path
@@ -327,33 +524,63 @@ impl Packs {
             name,
             native,
             state: State::Idle,
+            // Ahead of the build, to see an edit made while it reads.
+            watcher: native.then(|| Watcher::new(path.to_path_buf())),
+            changed: false,
+            report: None,
         };
         let drawn = self.active.as_ref().is_some_and(|d| d.path == path);
         if native && drawn {
             // Selected again while it still draws, as after another pack
             // was selected and dropped before it was built.
             selected.state = State::Done;
+            // It may have been edited since it was built.
+            selected.changed = true;
         } else if native {
             selected.state = self.spawn_native(device, path, swapchain);
         }
         self.selected = Some(selected);
+        true
     }
 
+    /// Starts building the native pack at `path`.
     fn spawn_native(
         &self,
         device: &Arc<backend::Device>,
         path: &Path,
         swapchain: backend::Format,
     ) -> State {
+        match self.native_job(device, Origin::Folder(path.to_path_buf()), swapchain) {
+            Ok(job) => State::Building(job),
+            Err(error) => {
+                tracing::error!("Shader pack {}: {error}", path.display());
+                State::Failed { dimension: None }
+            }
+        }
+    }
+
+    fn native_job(
+        &self,
+        device: &Arc<backend::Device>,
+        origin: Origin,
+        swapchain: backend::Format,
+    ) -> Result<Job, String> {
         let device = Arc::clone(device);
-        let worker_path = path.to_path_buf();
         let cache_dir = self.cache_dir.clone();
-        let job = Job::spawn(None, None, move |cancel| {
-            let path = worker_path;
+        Job::spawn(None, None, move |cancel| {
             let started = Instant::now();
-            let (built, mut stats) = match NativePack::load(&path) {
+            let loaded = match &origin {
+                Origin::Folder(path) => NativePack::load(path),
+                Origin::ClassView => class_view::load(),
+            };
+            let (built, mut stats) = match loaded {
                 Ok(mut pack) => {
-                    let file = cache_file(cache_dir.as_deref(), &path, None, &device, cancel);
+                    let file = match &origin {
+                        Origin::Folder(path) => {
+                            cache_file(cache_dir.as_deref(), path, None, &device, cancel)
+                        }
+                        Origin::ClassView => None,
+                    };
                     with_cache(&device, file, |cache| {
                         match pack.make_pipelines(&device, cache, swapchain, cancel) {
                             Ok(()) => Ok(pack),
@@ -371,13 +598,52 @@ impl Packs {
                 built: built.map(|pack| Built::Native(Box::new(pack))),
                 stats,
             }
-        });
-        match job {
-            Ok(job) => State::Building(job),
-            Err(error) => {
-                tracing::error!("Shader pack {}: {error}", path.display());
-                State::Failed { dimension: None }
-            }
+        })
+    }
+
+    /// Starts building the selected native pack again if it changed; an
+    /// edit during a build starts it over. The pack drawing keeps drawing.
+    fn rebuild_changed(&mut self, device: &Arc<backend::Device>, swapchain: backend::Format) {
+        let Some(selected) = &mut self.selected else {
+            return;
+        };
+        if let Some(watcher) = &mut selected.watcher {
+            selected.changed |= watcher.changed();
+        }
+        if !selected.changed || self.retired.len() >= MAX_RETIRED {
+            return;
+        }
+        selected.changed = false;
+        tracing::info!("Shader pack {} changed; building it again", selected.name);
+        let old = std::mem::take(&mut selected.state);
+        let path = selected.path.clone();
+        self.drop_build(device, old);
+        let state = self.spawn_native(device, &path, swapchain);
+        if let Some(selected) = &mut self.selected {
+            selected.state = state;
+        }
+    }
+
+    /// The selected pack's build failed with `error`: a native pack built
+    /// again keeps its earlier build drawing, anything else stops what
+    /// drew.
+    fn fail_build(&mut self, device: &backend::Device, dimension: Option<String>, error: &str) {
+        let Some(selected) = &mut self.selected else {
+            return;
+        };
+        let drawn = self.active.as_ref();
+        if selected.native && drawn.is_some_and(|drawing| drawing.path == selected.path) {
+            tracing::error!(
+                "Shader pack {} failed to build again; its last build keeps drawing: {error}",
+                selected.name
+            );
+            selected.report = Some(error.to_owned());
+            selected.state = State::Done;
+        } else {
+            tracing::error!("Shader pack {} failed: {error}", selected.name);
+            selected.report = selected.native.then(|| error.to_owned());
+            selected.state = State::Failed { dimension };
+            self.deactivate(device);
         }
     }
 
@@ -491,30 +757,30 @@ impl Packs {
 
     /// Takes a finished build and installs it if it can draw: a native pack
     /// at once, an Iris pack once its block ids are built. A failed build
-    /// logs its findings and turns the pack drawing off. Frees what
-    /// superseded workers left. Call at the start of a world frame.
-    pub fn update(&mut self, device: &backend::Device, iris: IrisResources<'_>) {
+    /// logs its findings and turns the pack drawing off, unless that is an
+    /// earlier build of the same native pack. Starts a changed native
+    /// pack's build and frees what superseded workers left. Call at the
+    /// start of a world frame, drawn into a swapchain of format `swapchain`.
+    pub fn update(
+        &mut self,
+        device: &Arc<backend::Device>,
+        swapchain: backend::Format,
+        iris: IrisResources<'_>,
+    ) {
         self.reap(device);
+        self.update_class_view();
+        self.rebuild_changed(device, swapchain);
         let Some(selected) = &mut self.selected else {
             return;
         };
         if let State::Building(job) = &mut selected.state {
             let finished = job.poll();
             if finished.is_none() && job.started.elapsed() > BUILD_TIMEOUT {
-                tracing::error!(
-                    "Shader pack {} failed: it didn't build in {} s",
-                    selected.name,
-                    BUILD_TIMEOUT.as_secs()
-                );
                 let dimension = job.dimension.clone();
-                let State::Building(job) =
-                    std::mem::replace(&mut selected.state, State::Failed { dimension })
-                else {
-                    unreachable!("matched above");
-                };
-                job.cancel.store(true, Ordering::Relaxed);
-                self.retired.push(job);
-                self.deactivate(device);
+                let state = std::mem::take(&mut selected.state);
+                self.drop_build(device, state);
+                let error = format!("it didn't build in {} s", BUILD_TIMEOUT.as_secs());
+                self.fail_build(device, dimension, &error);
                 return;
             }
             let Some(finished) = finished else {
@@ -535,11 +801,7 @@ impl Packs {
                     };
                 }
                 Err(error) => {
-                    tracing::error!("Shader pack {} failed: {error}", selected.name);
-                    selected.state = State::Failed {
-                        dimension: job.dimension,
-                    };
-                    self.deactivate(device);
+                    self.fail_build(device, job.dimension, &error);
                     return;
                 }
             }
@@ -570,6 +832,26 @@ impl Packs {
             }
             Built::Native(_) => None,
         };
+        // An earlier build of the same pack that this one takes over from.
+        let earlier = match &self.active {
+            Some(drawing) if selected.native && drawing.path == selected.path => {
+                Some(&drawing.pack)
+            }
+            _ => None,
+        };
+        let rebuilt = earlier.is_some();
+        let size = [iris.extent.width, iris.extent.height];
+        if let (Built::Native(new), Some(Active::Native(old))) = (&**built, earlier)
+            && old.fits(device, size)
+            && !new.fits(device, size)
+        {
+            // Installed, it would leave the frame vanilla.
+            let state = std::mem::take(&mut selected.state);
+            self.drop_build(device, state);
+            let error = format!("its textures can't be made at {}×{}", size[0], size[1]);
+            self.fail_build(device, None, &error);
+            return;
+        }
         let State::Ready {
             built,
             dimension,
@@ -602,10 +884,7 @@ impl Packs {
                 files: *files,
                 block_ids,
             })),
-            (Built::Native(mut pack), _) => {
-                pack.restart_clock();
-                Active::Native(pack)
-            }
+            (Built::Native(pack), _) => Active::Native(pack),
             (Built::Iris { .. }, None) => unreachable!("an Iris build waits for its ids"),
         };
         tracing::info!(
@@ -618,8 +897,17 @@ impl Packs {
             stats.cache_loaded / 1024,
             stats.cache_saved / 1024,
         );
+        selected.report = None;
         let path = selected.path.clone();
-        self.deactivate(device);
+        if !rebuilt {
+            self.deactivate(device);
+            self.clock.restart(Instant::now());
+        } else if self.previous.is_none() {
+            self.previous = self.active.take();
+        } else if let Some(undrawn) = self.active.take() {
+            // The one before it is known to draw.
+            undrawn.pack.destroy(device);
+        }
         self.active = Some(Drawing {
             pack: active,
             path,
@@ -679,20 +967,24 @@ impl Packs {
         }
     }
 
-    /// The swapchain was made again, its depth with it, and `resized`: the
-    /// pack drawing drops what names the old views, and its textures of the
-    /// old size. One still building has made neither. The GPU is idle.
+    /// The swapchain was made again, its depth with it, and `resized`: every
+    /// pack that has drawn drops what names the old views, and its textures
+    /// of the old size. One still building has made neither. The GPU is
+    /// idle.
     pub fn swapchain_recreated(&mut self, device: &backend::Device, resized: bool) {
-        match self.active_mut() {
-            Some(Active::Iris(iris)) => iris.graphs.swapchain_recreated(device, resized),
-            Some(Active::Native(native)) => native.graphs().swapchain_recreated(device, resized),
-            None => {}
+        if let Some(Active::Iris(iris)) = self.active_mut() {
+            iris.graphs.swapchain_recreated(device, resized);
+        }
+        for pack in self.natives_mut() {
+            pack.graphs().swapchain_recreated(device, resized);
         }
     }
 
-    /// Stops the pack drawing after its frame failed to record; it builds
-    /// again only once selected anew.
-    pub fn fail_active(&mut self, device: &backend::Device, error: &str) {
+    /// Stops the pack drawing after its frame failed to record. A native
+    /// pack built again gives way to the build before; otherwise the frame
+    /// draws vanilla, and the pack builds again only once selected anew or
+    /// edited.
+    fn fail_active(&mut self, device: &backend::Device, error: &str) {
         let Some(Drawing {
             pack,
             path,
@@ -704,18 +996,40 @@ impl Packs {
         device.wait_idle();
         pack.destroy(device);
         let name = path.file_name().unwrap_or(path.as_os_str());
+        let selected = self.selected.as_mut().filter(|s| s.path == path);
+        if let Some(previous) = self.previous.take() {
+            tracing::error!(
+                "Shader pack {} failed to draw built again; its last build keeps drawing: {error}",
+                name.display()
+            );
+            self.active = Some(previous);
+            if let Some(selected) = selected {
+                selected.report = Some(error.to_owned());
+            }
+            return;
+        }
         tracing::error!("Shader pack {} failed: {error}", name.display());
-        if let Some(selected) = &mut self.selected
-            && selected.path == path
-            && matches!(selected.state, State::Done)
-        {
-            selected.state = State::Failed { dimension };
+        if let Some(selected) = selected {
+            selected.report = selected.native.then(|| error.to_owned());
+            if matches!(selected.state, State::Done) {
+                selected.state = State::Failed { dimension };
+            }
         }
     }
 
-    /// Frees the pack drawing, which the GPU must be done with.
+    /// Frees the pack drawing and the build it took over from, which waits
+    /// for the GPU to be done with them.
     fn deactivate(&mut self, device: &backend::Device) {
         if let Some(drawing) = self.active.take() {
+            device.wait_idle();
+            drawing.pack.destroy(device);
+        }
+        self.drop_previous(device);
+    }
+
+    /// Frees the build an edited pack's new one took over from.
+    fn drop_previous(&mut self, device: &backend::Device) {
+        if let Some(drawing) = self.previous.take() {
             device.wait_idle();
             drawing.pack.destroy(device);
         }
@@ -755,6 +1069,11 @@ impl Packs {
     /// Returns whether every worker stopped: if one didn't, it may still use
     /// the device and what it was given, so the caller must free neither.
     pub fn shut_down(&mut self, device: &backend::Device) -> bool {
+        match std::mem::take(&mut self.class_view) {
+            ClassView::Building(job) => self.drop_build(device, State::Building(job)),
+            ClassView::On(pack) => pack.destroy(device),
+            ClassView::Off | ClassView::Failed => {}
+        }
         if let Some(selected) = self.selected.take() {
             self.drop_build(device, selected.state);
         }
@@ -861,6 +1180,47 @@ fn needs_saving(size: usize, loaded: usize, used: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selected(native: bool) -> Selected {
+        Selected {
+            path: PathBuf::from("packs/a"),
+            name: "a".to_owned(),
+            native,
+            state: State::Done,
+            watcher: None,
+            changed: false,
+            report: None,
+        }
+    }
+
+    #[test]
+    fn only_a_native_pack_is_built_again_when_asked() {
+        let mut packs = Packs::new(None);
+        packs.reload();
+        assert!(!packs.building());
+        packs.selected = Some(selected(false));
+        packs.reload();
+        assert!(!packs.building());
+        packs.selected = Some(selected(true));
+        assert!(!packs.building());
+        packs.reload();
+        assert!(packs.building());
+    }
+
+    #[test]
+    fn a_report_says_whether_an_earlier_build_still_draws() {
+        let mut packs = Packs::new(None);
+        packs.selected = Some(selected(true));
+        assert_eq!(packs.report(), None);
+        packs.selected.as_mut().expect("selected").report = Some("E0301".to_owned());
+        assert_eq!(packs.report(), Some(("E0301", false)));
+        packs.active = Some(Drawing {
+            pack: Active::Native(Box::new(class_view::load().expect("a pack builds"))),
+            path: PathBuf::from("packs/a"),
+            dimension: None,
+        });
+        assert_eq!(packs.report(), Some(("E0301", true)));
+    }
 
     fn job(dimension: &str) -> Job {
         Job::spawn(Some(dimension.to_owned()), None, |_| Finished {

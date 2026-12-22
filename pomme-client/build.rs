@@ -145,6 +145,7 @@ fn main() {
         ("cube.frag", shaderc::ShaderKind::Fragment),
         ("panorama.vert", shaderc::ShaderKind::Vertex),
         ("panorama.frag", shaderc::ShaderKind::Fragment),
+        ("graph_view.frag", shaderc::ShaderKind::Fragment),
         ("hand.vert", shaderc::ShaderKind::Vertex),
         ("hand.frag", shaderc::ShaderKind::Fragment),
         ("preview.vert", shaderc::ShaderKind::Vertex),

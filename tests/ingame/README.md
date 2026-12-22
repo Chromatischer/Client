@@ -242,6 +242,17 @@ chunk_arenas = { vertices = 65536, max = 1 }  # chunk arenas this small, this
                                               # on vanilla)
 
 [[step]]
+shader_tools = { class_view = true }          # the native shader pack tools
+                                              # (Pomme-only): panel, reload,
+                                              # class_view, frozen, seconds
+                                              # (stops the shader clock there),
+                                              # bypass (a list of passes), view
+                                              # ({ resource, mip, channel,
+                                              # after }, "" for none) and
+                                              # time_passes (each pack pass's
+                                              # time in frame_times)
+
+[[step]]
 wait_ms = 1000
 
 [[step]]
@@ -291,6 +302,8 @@ An `expect` is retried every frame until it holds or times out. It can check:
 | A block | `block` (state name, e.g. `air`), `at`, optional `block_entity` (type) |
 | A biome | `biome` (name, e.g. `swamp`), `at` |
 | Settled terrain | `terrain = "settled"`: every loaded column meshed and uploaded (none waiting for pool space nearer than the eviction frontier, or while another arena fits), and no two of the chunk arenas' ranges overlapping; `terrain = "compacted"` also waits for no chunk arena left to drain or free, and `terrain = "evicted"` for far columns waiting for room with the eye's own column drawn |
+| A shader pack's findings | `shader_report`: text the last failed build of the native pack reported, `""` for no findings (Pomme-only) |
+| The resource view | `shader_view`: text its label contains, such as its format or `mip 2 of 11`; fails while it can't show the resource (Pomme-only) |
 | The glyph atlas | `font_atlas = { at_least = N }`: the grayscale glyph atlas holds at least N pages (Pomme-only) |
 | Distant terrain | `distant_terrain = { at = [x, z] }`: the finest distant terrain section holding that block column is meshed and uploaded; `gone = true` for not (Pomme-only) |
 | The local player | `player = { ... }` with any of `health`, `food`, `air` (the air supply in ticks, 300 when full), `level`, `game_mode`, `effect`, `no_effect`, `max_health`, `raining`, `hand`, `dimension`, `day_time`, `position` (within 0.01), `y_rot` (within 0.01), `spectating` (the kind of entity the camera follows, empty for none), `post_effect` (the spectator view effect drawn: `creeper`, `spider`, `invert`, or empty) `using_item` (an item held in use, such as a raised shield) `fall_flying` (gliding on an elytra) and `swinging` (the arm's swing is under way, which lasts six ticks, so check it right after the click) |

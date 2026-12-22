@@ -6,8 +6,9 @@ use pomme_shader::graph::Use;
 
 use super::graph::textures::Textures;
 use super::graph::vanilla::{self, VanillaPass};
-use super::graph::{EngineTexture, Hooks, ShaderFrame, Target};
+use super::graph::{EngineTexture, Hooks, ShaderFrame, Target, tools};
 use super::iris_frame::IrisFrame;
+use super::pass_times::PassName;
 use super::pipelines::gui_item_atlas::Slot;
 use super::pipelines::menu_overlay::MenuMesh;
 use super::pipelines::shaderpack::{PackBinding, TERRAIN_RECORDS_SET};
@@ -44,6 +45,11 @@ pub(super) struct VanillaFrame<'a, 'm> {
     pub iris: Option<IrisFrame<'a>>,
     /// The CPU time the chunks' draws took to record.
     pub cull_ms: f32,
+    /// Whether each of a native pack's passes is timed, not their sum.
+    pub time_pack_passes: bool,
+    /// The CPU time to record what precedes each stamp.
+    pub cpu: Vec<(PassName, f32)>,
+    last_stamp: std::time::Instant,
     /// The GUI's next vertex.
     vbase: u32,
 }
@@ -73,6 +79,9 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             shader_frame: None,
             iris: None,
             cull_ms: 0.0,
+            time_pack_passes: false,
+            cpu: Vec::new(),
+            last_stamp: std::time::Instant::now(),
             vbase: 0,
         }
     }
@@ -807,16 +816,24 @@ impl Hooks for VanillaFrame<'_, '_> {
     }
 
     /// A native pack's passes count toward one `native` stamp, after its
-    /// present pass, and an Iris pack's toward one `pack`, after its last.
+    /// present pass, unless each is timed, and an Iris pack's toward one
+    /// `pack`, after its last.
     fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str, engine: bool) {
         let iris = self.iris.as_ref();
-        let stamp = match engine {
-            _ if iris.is_some_and(|i| i.pack.last_step == name) => Some("pack"),
-            true => VanillaPass::from_name(name).and_then(stamp),
-            false => (name == "present").then_some("native"),
+        let stamp: Option<PassName> = match engine {
+            _ if iris.is_some_and(|i| i.pack.last_step == name) => Some("pack".into()),
+            true => VanillaPass::from_name(name).and_then(stamp).map(Into::into),
+            // Its copies, which the executor records itself.
+            false if iris.is_some() => None,
+            false if self.time_pack_passes => Some(format!("pack/{name}").into()),
+            false => (name == tools::PRESENT).then_some("native".into()),
         };
         if let Some(stamp) = stamp {
-            self.renderer.gpu_stamp(encoder, self.frame, stamp);
+            let now = std::time::Instant::now();
+            let took = now.duration_since(self.last_stamp).as_secs_f32() * 1000.0;
+            self.last_stamp = now;
+            self.renderer.gpu_stamp(encoder, self.frame, stamp.clone());
+            self.cpu.push((stamp, took));
         }
     }
 }

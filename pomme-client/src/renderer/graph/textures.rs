@@ -257,7 +257,7 @@ fn blits(graph: &FrameGraph, id: ResourceId) -> (bool, bool) {
 }
 
 /// The mips a `size` texture has with `mips`: a full chain down to 1 × 1.
-fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
+pub(super) fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
     let chain = 32 - size[0].max(size[1]).max(1).leading_zeros();
     match mips {
         Mips::Count(n) => n.max(1),

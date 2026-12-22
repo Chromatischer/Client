@@ -105,6 +105,44 @@ pub enum Command {
     /// Shrinks or caps the chunk arenas, so a small render distance fills
     /// them.
     ChunkArenas(ChunkArenas),
+    /// Changes the shader pack debug tools, as their panel does.
+    ShaderTools(ShaderTools),
+}
+
+/// Shader pack tools to change; fields left out keep what they do.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShaderTools {
+    /// Opens or closes the panel.
+    pub panel: Option<bool>,
+    /// Builds the pack again.
+    #[serde(default)]
+    pub reload: bool,
+    pub class_view: Option<bool>,
+    /// Stops the clock shaders read, or lets it run.
+    pub frozen: Option<bool>,
+    /// Stops it at this many seconds.
+    pub seconds: Option<f32>,
+    /// The passes to bypass, and no others.
+    pub bypass: Option<Vec<String>>,
+    pub view: Option<ResourceView>,
+    /// Times each pass without the debug overlay.
+    pub time_passes: Option<bool>,
+}
+
+/// A resource to show in place of the pack's frame; an empty name shows the
+/// frame again.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceView {
+    pub resource: String,
+    #[serde(default)]
+    pub mip: u32,
+    #[serde(default)]
+    pub channel: crate::renderer::shader_tools::Channel,
+    /// The pass it is shown after; the last before the present pass if left
+    /// out.
+    pub after: Option<String>,
 }
 
 /// Chunk arenas of `vertices` each, at most `max` of them.

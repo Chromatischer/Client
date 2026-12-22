@@ -11,6 +11,7 @@ use super::exec::{self, Outcome};
 use super::protocol::{self, Click, Command, CreativeSetSlot, Mouse, OptionSet};
 use crate::app::core::AppCore;
 use crate::app::phases::AppPhase;
+use crate::renderer::pass_times::{PassName, PassTime, Side, Totals};
 
 /// How long the client may take to join before the script fails.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -78,6 +79,7 @@ struct StepFile {
     deterministic: Option<bool>,
     hold_packets: Option<bool>,
     chunk_arenas: Option<protocol::ChunkArenas>,
+    shader_tools: Option<protocol::ShaderTools>,
     hover: Option<protocol::Hover>,
     cursor: Option<[f32; 2]>,
     cursor_to_button: Option<String>,
@@ -122,6 +124,8 @@ enum Expect {
     Distant(DistantExpect),
     FontAtlas(FontAtlasExpect),
     ShaderPack(ShaderPackExpect),
+    ShaderReport(ShaderReportExpect),
+    ShaderView(ShaderViewExpect),
     Menu(MenuExpect),
     Screen(ScreenExpect),
     Button(ButtonExpect),
@@ -314,6 +318,22 @@ struct ShaderPackExpect {
     shader_pack: PackState,
 }
 
+/// The findings of a native pack whose last build failed contain
+/// `shader_report`; empty for a pack without any. (Pomme-only)
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShaderReportExpect {
+    shader_report: String,
+}
+
+/// The resource view's label contains `shader_view`, which it doesn't while
+/// it can't show the resource. (Pomme-only)
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShaderViewExpect {
+    shader_view: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum PackState {
@@ -499,6 +519,9 @@ impl StepFile {
         if let Some(arenas) = self.chunk_arenas {
             steps.push(Step::Run(Command::ChunkArenas(arenas)));
         }
+        if let Some(tools) = self.shader_tools {
+            steps.push(Step::Run(Command::ShaderTools(tools)));
+        }
         if let Some(hover) = self.hover {
             steps.push(Step::Run(Command::Hover(hover)));
         }
@@ -602,14 +625,15 @@ struct FrameSample {
     interval_ms: f32,
     frame_ms: f32,
     fence_ms: f32,
-    gpu: Vec<(&'static str, f32)>,
+    gpu: Vec<(PassName, f32)>,
+    cpu: Vec<(PassName, f32)>,
     sections: u32,
     triangles: u32,
 }
 
 /// `samples` summed up: the frame rate, its 1% low, the time the renderer
-/// takes to encode a world frame, the wait for the GPU, the GPU's own time
-/// per pass, and what the chunk draws covered.
+/// takes to encode a world frame, the wait for the GPU, the GPU's and the
+/// CPU's own time per pass, and what the chunk draws covered.
 fn summarize(samples: &[FrameSample]) -> String {
     let mean =
         |f: fn(&FrameSample) -> f32| samples.iter().map(f).sum::<f32>() / samples.len() as f32;
@@ -617,26 +641,23 @@ fn summarize(samples: &[FrameSample]) -> String {
     intervals.sort_by(f32::total_cmp);
     let low = crate::util::slowest_mean(&intervals, 100);
     // Per pass, in the order the frame stamps them.
-    let mut passes: Vec<(&str, f32, u32)> = Vec::new();
-    for &(name, ms) in samples.iter().flat_map(|s| &s.gpu) {
-        match passes.iter_mut().find(|pass| pass.0 == name) {
-            Some(pass) => {
-                pass.1 += ms;
-                pass.2 += 1;
-            }
-            None => passes.push((name, ms, 1)),
-        }
+    let mut totals = Totals::default();
+    for sample in samples {
+        totals.add(Side::Gpu, &sample.gpu);
+        totals.add(Side::Cpu, &sample.cpu);
     }
-    let passes: Vec<(&str, f32)> = passes
-        .into_iter()
-        .map(|(name, sum, count)| (name, sum / count as f32))
-        .collect();
-    // A device without timestamps stamps nothing.
-    let gpu = if passes.is_empty() {
-        String::new()
-    } else {
+    let means = totals.means();
+    let side = |name: &str, time: fn(&PassTime) -> Option<f32>| {
+        let passes: Vec<(&str, f32)> = means
+            .iter()
+            .filter_map(|p| Some((p.name.as_ref(), time(p)?)))
+            .collect();
+        // A device without timestamps stamps nothing.
+        if passes.is_empty() {
+            return String::new();
+        }
         format!(
-            "; gpu {:.2} ms: {}",
+            "; {name} {:.2} ms: {}",
             passes.iter().map(|(_, ms)| ms).sum::<f32>(),
             passes
                 .iter()
@@ -645,8 +666,10 @@ fn summarize(samples: &[FrameSample]) -> String {
                 .join(", "),
         )
     };
+    let gpu = side("gpu", |p| p.gpu);
+    let cpu = side("cpu", |p| p.cpu);
     format!(
-        "{} frames: {:.1} fps, 1% low {:.1} fps, longest {:.1} ms; encode {:.2} ms, gpu wait {:.2} ms{gpu}; {:.0} sections, {:.0}k triangles",
+        "{} frames: {:.1} fps, 1% low {:.1} fps, longest {:.1} ms; encode {:.2} ms, gpu wait {:.2} ms{gpu}{cpu}; {:.0} sections, {:.0}k triangles",
         samples.len(),
         1000.0 / mean(|s| s.interval_ms),
         1000.0 / low,
@@ -795,6 +818,7 @@ impl Script {
                         frame_ms: timings.frame_ms,
                         fence_ms: timings.fence_ms,
                         gpu: timings.gpu.clone(),
+                        cpu: timings.cpu.clone(),
                         sections: timings.sections,
                         triangles: timings.triangles,
                     });
@@ -1149,6 +1173,25 @@ fn check(expect: &Expect, core: &AppCore, phase: &AppPhase) -> Result<(), String
             let state = if *gone { "still" } else { "no" };
             format!("{state} distant terrain at {x}, {z}")
         }),
+        Expect::ShaderReport(ShaderReportExpect { shader_report }) => {
+            let report = gfx.renderer.shader_report().map(|r| r.text);
+            let found = if shader_report.is_empty() {
+                report.is_none()
+            } else {
+                report.is_some_and(|r| r.contains(shader_report))
+            };
+            ensure(found, || {
+                format!("the shader pack reports {}", report.unwrap_or("nothing"))
+            })
+        }
+        Expect::ShaderView(ShaderViewExpect { shader_view }) => {
+            let label = crate::ui::shader_tools::view_label(&gfx.renderer.shader_tools());
+            match label {
+                Some((label, false)) if label.contains(shader_view) => Ok(()),
+                Some((label, _)) => Err(format!("the resource view shows {label}")),
+                None => Err("no resource view shows".to_owned()),
+            }
+        }
         Expect::ShaderPack(ShaderPackExpect { shader_pack }) => {
             let state = gfx.renderer.shader_pack_state();
             ensure(state == shader_pack.name(), || {
@@ -1475,17 +1518,18 @@ wait_ms = 1"
                 frame_ms: 1.0,
                 fence_ms: 0.5,
                 gpu: if i % 2 == 0 {
-                    vec![("chunks", 0.25), ("distant", 0.5)]
+                    vec![("chunks".into(), 0.25), ("distant".into(), 0.5)]
                 } else {
-                    vec![("chunks", 0.75)]
+                    vec![("chunks".into(), 0.75)]
                 },
+                cpu: vec![("chunks".into(), 0.125)],
                 sections: 10,
                 triangles: 2000,
             })
             .collect();
         assert_eq!(
             summarize(&samples),
-            "200 frames: 96.2 fps, 1% low 20.0 fps, longest 50.0 ms; encode 1.00 ms, gpu wait 0.50 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; 10 sections, 2k triangles"
+            "200 frames: 96.2 fps, 1% low 20.0 fps, longest 50.0 ms; encode 1.00 ms, gpu wait 0.50 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; cpu 0.12 ms: chunks 0.12; 10 sections, 2k triangles"
         );
     }
 }

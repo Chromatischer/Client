@@ -358,6 +358,10 @@ pub struct GameState {
     pub sky_state: crate::renderer::SkyState,
     pub show_debug: bool,
     pub show_chunk_borders: bool,
+    /// The shader pack tools' panel, F3+K.
+    pub shader_tools: crate::ui::shader_tools::Panel,
+    /// Whether passes are timed without the overlay, as the harness asks.
+    pub time_passes: bool,
     /// F1 (vanilla `hideGui`): the HUD, chat, and overlays don't render.
     pub hide_gui: bool,
     /// A chord fired while F3 was held, so releasing F3 must not toggle the
@@ -713,6 +717,8 @@ impl GameState {
             sky_state: SkyState::default_day(),
             show_debug: false,
             show_chunk_borders: false,
+            shader_tools: Default::default(),
+            time_passes: false,
             hide_gui: false,
             f3_chord_consumed: false,
             debug_overlay_pending: false,
@@ -1683,6 +1689,12 @@ impl GameState {
                 tracing::info!("Chunk occlusion: {}", self.chunk_occlusion_enabled);
                 true
             }
+            _ if bindings.matches(Action::DebugShaderTools, &input) => {
+                // Pomme-specific.
+                self.shader_tools.toggle();
+                true
+            }
+            _ if self.shader_tools.press(code) => true,
             _ if bindings.matches(Action::DebugDumpVersion, &input) => {
                 self.debug_feedback("Client version info:");
                 self.chat.push_message(vec![crate::ui::text::TextSpan::new(
@@ -3865,7 +3877,7 @@ pub fn update_game(
             screen_w: gfx.renderer.screen_width(),
             screen_h: gfx.renderer.screen_height(),
             timings: Some(hud::FrameTimings {
-                gpu: gfx.renderer.last_timings().gpu.clone(),
+                passes: crate::renderer::pass_times::lines(gfx.renderer.pass_times(), 24),
                 pace_ms: gfx.renderer.last_timings().pace_ms,
                 frame_ms: gfx.renderer.last_timings().frame_ms,
                 fence_ms: gfx.renderer.last_timings().fence_ms,
@@ -5265,6 +5277,20 @@ pub fn update_game(
         debug_entries::push_debug_columns(&mut elements, &debug, sw, gs, &|t, s| {
             gfx.renderer.menu_text_width(t, s)
         });
+        let below = (debug.left.len() as f32 + 1.0) * common::LINE_HEIGHT as f32 * gs;
+        let top = if debug.left.is_empty() {
+            2.0 * gs
+        } else {
+            below
+        };
+        crate::ui::shader_tools::push(
+            &mut elements,
+            &game.shader_tools,
+            &gfx.renderer,
+            top,
+            sh,
+            gs,
+        );
     }
     elements.append(&mut subtitles);
     crate::ui::common::resolve_item_cooldowns(
@@ -6169,6 +6195,9 @@ pub fn update_game(
         gfx.renderer.set_pack_world(pack_world(game));
     }
     gfx.renderer.set_shader_pack(shader_pack.as_deref());
+    game.shader_tools.update(&mut gfx.renderer);
+    gfx.renderer
+        .set_time_passes(game.show_debug || game.time_passes);
     let (table, tags) = (
         game.block_registry.block_state_table(),
         game.block_registry.tags(),
