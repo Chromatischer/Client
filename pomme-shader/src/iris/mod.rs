@@ -389,7 +389,7 @@ mod corpus {
                 Geometry::Terrain,
                 Geometry::Entity,
                 Geometry::BlockEntity,
-                Geometry::Water,
+                Geometry::ShadowWater,
             ] {
                 out.push((text.clone(), geometry));
             }

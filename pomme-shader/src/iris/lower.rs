@@ -514,7 +514,10 @@ impl<'a> Lowering<'a> {
                 } else {
                     self.found(pack.gbuffers(self.dimension, gbuffers))
                 };
-                let geometry = super::gbuffers_geometry(gbuffers);
+                let geometry = match draw {
+                    Draw::ShadowWater => Geometry::ShadowWater,
+                    _ => super::gbuffers_geometry(gbuffers),
+                };
                 let targets = if draw.shadow() {
                     Targets::Shadowcolor
                 } else {

@@ -697,7 +697,7 @@ fn build(
     let desc = rhi::RenderPipelineDesc {
         // The pack draws in OpenGL's orientation, which Vulkan flips:
         // front faces wind the other way round. Iris draws the shadow
-        // pass unculled.
+        // pass unculled, and `gbuffers_water` drops its own back faces.
         cull_mode: match draw {
             Some(Draw::Terrain) => rhi::CullMode::Back,
             _ => rhi::CullMode::None,

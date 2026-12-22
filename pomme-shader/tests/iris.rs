@@ -289,6 +289,43 @@ fn one_program_can_fill_both_skies() {
     );
 }
 
+/// Water's top is a quad each way and its sides one, so each is shaded once
+/// from either side; the shadow pass culls nothing.
+#[test]
+fn water_drops_its_back_faces_but_for_fluid_sides() {
+    let pack = pack(
+        "water",
+        &[
+            ("gbuffers_water.vsh", VERTEX),
+            ("gbuffers_water.fsh", &full_screen(&[], "0")),
+            ("gbuffers_terrain.vsh", VERTEX),
+            ("gbuffers_terrain.fsh", &full_screen(&[], "0")),
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", &full_screen(&[], "0")),
+        ],
+    );
+    let lowered = lowered(&pack);
+    let program = |draw: Draw| {
+        let pass = lowered.passes.iter().find(|p| p.draw == Some(draw));
+        &pass.unwrap().programs[0].compiled.interface
+    };
+    let water = program(Draw::Water);
+    assert!(water.vertex.contains("flat out int pomme_two_sided;"));
+    assert!(
+        water
+            .vertex
+            .contains("pomme_two_sided = int(pomme_fluid && ")
+    );
+    let main = water.fragment.rsplit("void main()").next().unwrap();
+    let discard = main.find("if (pomme_two_sided == 0 && !gl_FrontFacing) discard;");
+    assert!(discard.unwrap() < main.find("pack_main();").unwrap());
+    for draw in [Draw::Terrain, Draw::ShadowTerrain, Draw::ShadowWater] {
+        let other = program(draw);
+        assert!(!other.vertex.contains("pomme_two_sided"), "{draw:?}");
+        assert!(!other.fragment.contains("gl_FrontFacing"), "{draw:?}");
+    }
+}
+
 /// Entities and block entities cast through their own shadow programs, or
 /// `shadow`, unless the pack turns their shadows off; shadow maps are no
 /// wider than the device's textures, and sampled as the pack says.
