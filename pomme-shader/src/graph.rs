@@ -732,6 +732,20 @@ pub fn compile_located(
                 ),
             );
         }
+        if let Lifetime::Previous(of) = r.lifetime
+            && !graph
+                .resources
+                .get(of.0 as usize)
+                .is_some_and(|h| matches!(h.lifetime, Lifetime::History { .. }) && h.kind == r.kind)
+        {
+            c.error(
+                "E0107",
+                format!(
+                    "`{}` is the last frame of a resource that keeps none like it",
+                    r.name
+                ),
+            );
+        }
     }
     let touches: Vec<Vec<Touch>> = (0..graph.passes.len()).map(|i| c.touches(i)).collect();
     let mut valid = c.diagnostics.is_empty();

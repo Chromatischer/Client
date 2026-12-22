@@ -116,7 +116,8 @@ impl View {
         let last = last.copied().unwrap_or(*self);
         // Whole blocks first: `f32` can't hold far coordinates exactly.
         self.motion = std::array::from_fn(|i| {
-            self.origin[i].wrapping_sub(last.origin[i]) as f32 + (self.eye[i] - last.eye[i])
+            (i64::from(self.origin[i]) - i64::from(last.origin[i])) as f32
+                + (self.eye[i] - last.eye[i])
         });
         // The last matrix after a translation by `motion`, which takes
         // positions relative to this eye to the last one's.

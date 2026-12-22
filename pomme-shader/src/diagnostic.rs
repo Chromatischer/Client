@@ -18,7 +18,7 @@
 //! | E0108 | a duplicate name |
 //! | E0109 | a file is missing or unreadable |
 //! | E0112 | a path leaves the pack |
-//! | E0207 | a transient resource is read before any pass writes it |
+//! | E0207 | a resource is read before any pass writes it this frame |
 //! | E0211 | a pass reads and writes the same subresource |
 //! | E0212 | a resource is used in a way its kind or format does not allow |
 //! | E0214 | a mip or layer is out of range |

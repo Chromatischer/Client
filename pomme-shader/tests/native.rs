@@ -576,6 +576,87 @@ fn the_history_fixture_pack_builds() {
     ));
 }
 
+/// Names that end in `.previous` but aren't a last frame say why: each case
+/// is an access, whether it writes, and its code, message and help.
+#[test]
+fn last_frames_that_do_not_exist_are_explained() {
+    let texture = |name: &str, keys: &str| {
+        format!(
+            "[resources.{name}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n{keys}\n"
+        )
+    };
+    let resources = texture("light", "history = true") + &texture("plain", "");
+    for (name, write, code, message, help) in [
+        (
+            "light.previous.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `light.previous.previous`, but `light` keeps only one last frame",
+            "read `light.previous`,",
+        ),
+        (
+            "pomme:scene.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `pomme:scene.previous`, but the engine's images keep no last frame",
+            "copy `pomme:scene` into",
+        ),
+        (
+            "plain.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `plain.previous`, but `plain` keeps no last frame",
+            "set `history = true` in `[resources.plain]`",
+        ),
+        (
+            "plain.previous",
+            true,
+            "E0212",
+            "pass `draw` writes `plain.previous`, but a last frame is only read",
+            "write `plain`",
+        ),
+        (
+            "light.previous.previous",
+            true,
+            "E0212",
+            "pass `draw` writes `light.previous.previous`, but a last frame is only read",
+            "write `light`",
+        ),
+    ] {
+        let color = "color = [\"output\"]";
+        // The first read makes the scene a resource of the graph.
+        let accesses = if write {
+            format!("color = [\"{name}\"]")
+        } else {
+            format!("reads = [\"pomme:scene\", \"{name}\"]\n{color}")
+        };
+        let manifest = format!("{HEADER}{resources}{}", DRAW.replace(color, &accesses));
+        let source = memory(&[("pomme-shader.toml", &manifest), ("src/main.wgsl", OK)]);
+        let found = native::build(&source).expect_err(name);
+        assert_eq!(found[0].code, code, "{name}");
+        assert_eq!(found[0].message, message);
+        let rendered = native::render(&found, &source);
+        assert!(rendered.contains(&format!("help: {help}")), "{rendered}");
+    }
+}
+
+/// `pack::pass` has one item per name, last frames included.
+#[test]
+fn a_last_frame_shares_no_name() {
+    let texture = |name: &str, keys: &str| {
+        format!(
+            "[resources.{name}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n{keys}\n"
+        )
+    };
+    let other = texture("light_previous", "");
+    let kept = texture("light", "history = true");
+    assert_eq!(codes(&format!("{kept}{other}{DRAW}"), OK), ["E0108"]);
+    assert_eq!(codes(&format!("{other}{kept}{DRAW}"), OK), ["E0108"]);
+    // Without history there is no such item.
+    let plain = texture("light", "");
+    assert_eq!(codes(&format!("{plain}{other}{DRAW}"), OK), [""; 0]);
+}
+
 /// A history resource counts as the two textures it is.
 #[test]
 fn history_resources_count_twice() {

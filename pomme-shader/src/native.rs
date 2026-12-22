@@ -445,6 +445,23 @@ impl Manifest {
             None => Vec::new(),
         };
         r.unique(resources.iter().map(|d| &d.name), "resources");
+        // Their last frames are items of `pack::pass` too.
+        for history in resources.iter().filter(|d| d.carry == Carry::History) {
+            let last = previous(&history.name.value);
+            if let Some(taken) = resources.iter().find(|d| d.name.value == item(&last)) {
+                r.push(
+                    Diagnostic::new(
+                        "E0108",
+                        format!(
+                            "resource `{0}` and `{last}`, the last frame of `{1}`, are both `{0}` in `pack::pass`",
+                            taken.name.value, history.name.value
+                        ),
+                    )
+                    .at(r.span(taken.name.span.clone()))
+                    .help(format!("rename `{}`", taken.name.value)),
+                );
+            }
+        }
         let programs = match root.get("programs") {
             Some(node) => r
                 .table(node, "`programs`", &all)
@@ -1359,19 +1376,8 @@ impl Lowering<'_> {
                 }
                 Some(id) => *id,
                 None => {
-                    // A resource of the pack without a last frame.
-                    if let Some(current) = name.strip_suffix(PREVIOUS)
-                        && self.ids.contains_key(current)
-                    {
-                        let d = Diagnostic::new(
-                            "E0107",
-                            format!(
-                                "pass `{}` reads `{name}`, but `{current}` keeps no last frame",
-                                pass.label()
-                            ),
-                        )
-                        .at(self.span(&access.resource.span))
-                        .help(format!("set `history = true` in `[resources.{current}]`"));
+                    if let Some(d) = self.no_last_frame(name, pass.label(), write) {
+                        let d = d.at(self.span(&access.resource.span));
                         self.diagnostics.push(d);
                         return None;
                     }
@@ -1412,6 +1418,60 @@ impl Lowering<'_> {
                 None
             },
         })
+    }
+
+    /// What is wrong with a pass naming `name`, the last frame of an image
+    /// that exists but not of one that keeps it. `None` for other names.
+    fn no_last_frame(&self, name: &str, pass: &str, write: bool) -> Option<Diagnostic> {
+        let current = name.trim_end_matches(PREVIOUS);
+        if current == name {
+            return None;
+        }
+        let engine = [SCENE, DEPTH].contains(&current);
+        let declared = self
+            .manifest
+            .resources
+            .iter()
+            .find(|r| r.name.value == current);
+        if !engine && declared.is_none() {
+            return None;
+        }
+        let history = declared.is_some_and(|r| r.carry == Carry::History);
+        if write {
+            let d = Diagnostic::new(
+                "E0212",
+                format!("pass `{pass}` writes `{name}`, but a last frame is only read"),
+            );
+            return Some(if engine {
+                d.help("write a texture of the pack")
+            } else {
+                d.help(format!("write `{current}`"))
+            });
+        }
+        let (why, help) = if engine {
+            (
+                "the engine's images keep no last frame".to_owned(),
+                format!(
+                    "copy `{current}` into a texture with `history = true`, and read that one's last frame"
+                ),
+            )
+        } else if history {
+            (
+                format!("`{current}` keeps only one last frame"),
+                format!(
+                    "read `{}`, or copy it into another texture with `history = true`",
+                    previous(current)
+                ),
+            )
+        } else {
+            (
+                format!("`{current}` keeps no last frame"),
+                format!("set `history = true` in `[resources.{current}]`"),
+            )
+        };
+        Some(
+            Diagnostic::new("E0107", format!("pass `{pass}` reads `{name}`, but {why}")).help(help),
+        )
     }
 
     /// Engine image `name`, added the first time.

@@ -44,7 +44,7 @@ pub struct Resource {
     pub lifetime: Lifetime,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ResourceKind {
     /// Allocated by whoever runs the graph.
     Texture(TextureDesc),

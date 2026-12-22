@@ -18,8 +18,8 @@ struct View {
     /// The far plane's distance, in blocks.
     far: f32,
     /// Eye-relative world space of this frame to the clip space of the last
-    /// frame the pack drew: `view_projection` before the camera moved. In
-    /// the pack's first frame, and the first in another world, it is this
+    /// frame the pack drew: `view_projection` before the camera moved. Where
+    /// history textures start over, as in the pack's first frame, it is this
     /// frame's.
     previous_view_projection: mat4x4f,
     /// How far the eye moved since that frame, in blocks.
@@ -38,8 +38,9 @@ fn unproject(uv: vec2f, depth: f32) -> vec3f {
 }
 
 /// Where the last frame saw the point at eye-relative `position`, if it
-/// hasn't moved: its uv and its depth. A point outside that frame has a uv
-/// outside 0..1.
+/// hasn't moved: its uv and its depth. Any of the three outside 0..1 means
+/// the point was outside that frame: beside it, or by the depth before its
+/// near plane or past its far plane.
 fn reproject(position: vec3f) -> vec3f {
     let clip = view.previous_view_projection * vec4f(position, 1.0);
     if (clip.w <= 0.0) {

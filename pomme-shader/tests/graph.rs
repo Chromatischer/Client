@@ -634,6 +634,16 @@ fn history_is_written_before_it_is_read_and_the_past_is_read_only() {
     assert_eq!(codes(&past), ["E0212"]);
 }
 
+/// A last frame is that of a history texture with its description.
+#[test]
+fn a_last_frame_needs_its_history() {
+    for of in [1, 4, 99] {
+        let mut graph = accumulating();
+        graph.resources[3].lifetime = Lifetime::Previous(ResourceId(of));
+        assert_eq!(codes(&graph), ["E0107"], "of resource {of}");
+    }
+}
+
 /// A persistent texture is readable from the start, and a write keeps what
 /// it doesn't cover.
 #[test]
