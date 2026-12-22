@@ -7,6 +7,8 @@
 //! [`Class::ALL`]; [`LATER`] lists the rest of the catalog's, which a pack
 //! can't select yet.
 
+use crate::ir::Stage;
+
 /// The engine's buffers a class is drawn from, each with its own vertex
 /// input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,6 +146,17 @@ impl Class {
             | Self::EntityEyes
             | Self::EntityEnergy => Source::Entity,
             Self::ParticleCutout | Self::ParticleTranslucent => Source::Particle,
+        }
+    }
+
+    /// The engine's sampled images `stage` binds for this class, besides
+    /// the pass's reads: its source's own texture, as the block atlas or an
+    /// entity's texture. With the reads they make the stage's sampled
+    /// images, which every device binds 16 of.
+    pub fn engine_images(self, stage: Stage) -> usize {
+        match stage {
+            Stage::Fragment => 1,
+            Stage::Vertex | Stage::Compute => 0,
         }
     }
 

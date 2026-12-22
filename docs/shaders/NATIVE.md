@@ -106,7 +106,9 @@ chain's length changes with the window, and filling it needs `mips` passes,
 which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
-Limits: 128 resources, 128 passes and 128 programs, 16 reads and 4 writes
+Limits: 128 resources, 128 passes and 128 programs, 16 reads (in a geometry
+pass, less the textures its classes sample themselves: one, their own
+texture, so 15) and 4 writes
 a pass, 32 `draw` selectors a geometry pass and 256 class draws in all
 geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
 at most 65,535 workgroups per axis a dispatch. A pass can't be named

@@ -52,8 +52,9 @@ const MAX_PROGRAMS: usize = 128;
 const MAX_SELECTORS: usize = 32;
 const MAX_DRAWS: usize = 256;
 /// The most textures a pass may sample and write: the sampled images and
-/// storage images every Vulkan device binds per stage.
-const MAX_READS: usize = 16;
+/// storage images every Vulkan device binds per stage. A geometry pass's
+/// classes sample their own too ([`Class::engine_images`]).
+pub const MAX_READS: usize = 16;
 const MAX_WRITES: usize = 4;
 /// Tokens in one size expression. This bounds the expression tree's depth,
 /// nested parentheses or a long flat product alike, so parsing, evaluating
@@ -144,6 +145,7 @@ fn read(source: &dyn PackSource, diagnostics: &mut Vec<Diagnostic>) -> Option<Pa
             ..FrameGraph::default()
         },
         ids: BTreeMap::new(),
+        internal: BTreeMap::new(),
         locations: Vec::new(),
         vertex: None,
         written: BTreeSet::new(),
@@ -1183,7 +1185,12 @@ struct Lowering<'a> {
     text: &'a SourceText,
     manifest: &'a Manifest,
     graph: FrameGraph,
+    /// The pack's resources by name: all a pack's names can reach.
     ids: BTreeMap<String, ResourceId>,
+    /// The engine images and `pomme:scene`, once a pass reads them; kept
+    /// apart so no name in the manifest reaches them but the `pomme:` ones
+    /// `resolve` knows.
+    internal: BTreeMap<String, ResourceId>,
     /// Where each graph pass is declared.
     locations: Vec<Option<Span>>,
     /// The full-screen vertex stage, compiled once.
@@ -1319,7 +1326,7 @@ impl Lowering<'_> {
     /// Engine image `name`, added the first time.
     fn engine(&mut self, name: &str, format: Format) -> ResourceId {
         let key = format!("engine:{name}");
-        if let Some(id) = self.ids.get(&key) {
+        if let Some(id) = self.internal.get(&key) {
             return *id;
         }
         let id = ResourceId(self.graph.resources.len() as u32);
@@ -1332,14 +1339,14 @@ impl Lowering<'_> {
             // It holds what the vanilla passes drew before the pack's.
             lifetime: Lifetime::External,
         });
-        self.ids.insert(key, id);
+        self.internal.insert(key, id);
         id
     }
 
     /// `pomme:scene`: a copy of the frame so far, made the first time a
     /// pass reads it, before the pack's passes.
     fn scene(&mut self, at: &Range<usize>) -> ResourceId {
-        if let Some(id) = self.ids.get(SCENE) {
+        if let Some(id) = self.internal.get(SCENE) {
             return *id;
         }
         let frame = self.engine(ENGINE_FRAME, Format::Swapchain);
@@ -1349,7 +1356,7 @@ impl Lowering<'_> {
             kind: ResourceKind::Texture(TextureDesc::screen(Format::Rgba8Unorm)),
             lifetime: Lifetime::Transient,
         });
-        self.ids.insert(SCENE.to_owned(), id);
+        self.internal.insert(SCENE.to_owned(), id);
         self.graph.passes.insert(
             0,
             Pass {
@@ -1655,6 +1662,32 @@ impl Lowering<'_> {
             for class in matched {
                 if !out.contains(&class) {
                     out.push(class);
+                }
+            }
+        }
+        // Each stage samples the pass's reads and its class's own images.
+        let reads = decl.reads.len();
+        for &class in &out {
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                let own = class.engine_images(stage);
+                if reads + own > MAX_READS {
+                    let stage = if stage == Stage::Vertex {
+                        "vertex"
+                    } else {
+                        "fragment"
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "E0703",
+                            format!(
+                                "pass `{}` reads {reads} textures, and the {stage} stage of class `{}` samples {own} of its own; a stage samples at most {MAX_READS}",
+                                decl.label(),
+                                class.name()
+                            ),
+                        )
+                        .at(self.span(&decl.span)),
+                    );
+                    return None;
                 }
             }
         }

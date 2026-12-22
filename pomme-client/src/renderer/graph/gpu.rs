@@ -784,8 +784,12 @@ fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
 
 impl EngineGroup {
     fn layout(device: &backend::Device) -> backend::BindGroupLayout {
+        backend::create_bind_group_layout(device, &Self::entries())
+    }
+
+    fn entries() -> Vec<rhi::BindGroupLayoutEntry> {
         let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
-        let entries: Vec<rhi::BindGroupLayoutEntry> = EngineBinding::ALL
+        EngineBinding::ALL
             .iter()
             .map(|b| match b {
                 EngineBinding::Frame | EngineBinding::View => {
@@ -793,8 +797,7 @@ impl EngineGroup {
                 }
                 _ => rhi::BindGroupLayoutEntry::sampler(all),
             })
-            .collect();
-        backend::create_bind_group_layout(device, &entries)
+            .collect()
     }
 
     /// The group over `layout`, [`Self::layout`]'s.
@@ -990,17 +993,26 @@ impl ShaderPass {
 
 impl SourceLayouts {
     fn new(device: &backend::Device) -> Self {
+        let [records, atlas] = Self::entries(geometry::Source::Terrain);
+        let [empty, texture] = Self::entries(geometry::Source::Entity);
+        let make = |entries| backend::create_bind_group_layout(device, entries);
         Self {
-            empty: backend::create_bind_group_layout(device, &[]),
-            records: backend::create_bind_group_layout(
-                device,
+            empty: make(empty),
+            records: make(records),
+            atlas: make(atlas),
+            texture: make(texture),
+        }
+    }
+
+    /// The entries of groups 2 and 3 of a pipeline drawing `source`: what
+    /// the engine's own draws bind.
+    fn entries(source: geometry::Source) -> [&'static [rhi::BindGroupLayoutEntry]; 2] {
+        match source {
+            geometry::Source::Terrain => [
                 crate::renderer::chunk::buffer::RECORDS_LAYOUT,
-            ),
-            atlas: backend::create_bind_group_layout(
-                device,
                 crate::renderer::pipelines::chunk::ATLAS_LAYOUT,
-            ),
-            texture: backend::create_bind_group_layout(device, util::FRAGMENT_TEXTURE),
+            ],
+            _ => [&[], util::FRAGMENT_TEXTURE],
         }
     }
 
@@ -1079,6 +1091,11 @@ fn class_desc<'a>(
     (desc, variant)
 }
 
+/// Group 1 of a geometry pass reading `reads` textures.
+fn read_entries(reads: usize) -> Vec<rhi::BindGroupLayoutEntry> {
+    vec![rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::VERTEX_FRAGMENT); reads]
+}
+
 impl GeometryPass {
     /// Makes only layouts and pipelines, through `cache`, as
     /// [`Gpu::make_pipelines`] does, stopping between classes once
@@ -1097,11 +1114,7 @@ impl GeometryPass {
         let PassKind::Geometry { draws } = &pass.kind else {
             return Err("it isn't a geometry pass".to_owned());
         };
-        let entries: Vec<rhi::BindGroupLayoutEntry> = pass
-            .reads
-            .iter()
-            .map(|_| rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::VERTEX_FRAGMENT))
-            .collect();
+        let entries = read_entries(pass.reads.len());
         let mut made = Self {
             group_layout: backend::create_bind_group_layout(device, &entries),
             group: None,
@@ -1209,6 +1222,67 @@ impl GeometryPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every class's pipeline binds the engine images `Class::engine_images`
+    /// counts, and at the most reads the compiler allows for it stays
+    /// within what every Vulkan device binds per stage; one more read
+    /// doesn't.
+    #[test]
+    fn geometry_bindings_fit_the_guaranteed_limits() {
+        use pomme_shader::ir::Stage;
+        use pomme_shader::native::MAX_READS;
+        use rhi::BindingType as B;
+        // maxPerStageDescriptor{SampledImages, Samplers, StorageBuffers,
+        // UniformBuffers, StorageImages}; maxPerStageResources is 128.
+        let limits = [
+            (B::Texture, 16),
+            (B::Sampler, 16),
+            (B::StorageBuffer, 4),
+            (B::UniformBuffer, 12),
+            (B::StorageTexture, 4),
+        ];
+        let stages = [
+            (Stage::Vertex, rhi::ShaderStages::VERTEX),
+            (Stage::Fragment, rhi::ShaderStages::FRAGMENT),
+        ];
+        for class in Class::ALL {
+            let [records, texture] = SourceLayouts::entries(geometry::Source::from(class.source()));
+            let seen = |entries: &[rhi::BindGroupLayoutEntry], stage| {
+                entries
+                    .iter()
+                    .filter(|e| e.visibility.contains(stage))
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            for (stage, flag) in stages {
+                let own: Vec<_> = seen(records, flag)
+                    .into_iter()
+                    .chain(seen(texture, flag))
+                    .collect();
+                let images = own.iter().filter(|e| e.ty == B::Texture).count();
+                assert_eq!(images, class.engine_images(stage), "{}", class.name());
+            }
+            let cap = stages
+                .iter()
+                .map(|(stage, _)| MAX_READS - class.engine_images(*stage))
+                .min()
+                .unwrap_or(MAX_READS);
+            for reads in [cap, cap + 1] {
+                let entries: Vec<_> = EngineGroup::entries()
+                    .into_iter()
+                    .chain(read_entries(reads))
+                    .chain(records.iter().copied())
+                    .chain(texture.iter().copied())
+                    .collect();
+                let fits = stages.iter().all(|(_, flag)| {
+                    let seen = seen(&entries, *flag);
+                    let count = |ty: B| seen.iter().filter(|e| e.ty == ty).count();
+                    limits.iter().all(|(ty, max)| count(*ty) <= *max) && seen.len() <= 128
+                });
+                assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
+            }
+        }
+    }
 
     #[test]
     fn mips_shrink_to_one_texel() {

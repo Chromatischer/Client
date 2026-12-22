@@ -685,3 +685,75 @@ fn plain(s: Surface) -> vec4f {
         assert!(interfaces[0] > 2, "{stage}: {interfaces:?}");
     }
 }
+
+/// The engine images are reachable only as `pomme:scene` and `pomme:depth`,
+/// read-only: not by the names the compiler keeps them under, even once a
+/// pass has read them.
+#[test]
+fn engine_images_have_no_other_names() {
+    let read = |what: &str, then: &str| {
+        DRAW.replace(
+            "color = [\"output\"]",
+            &format!("reads = [\"{what}\"]\ncolor = [\"output\"]\n\n[[pass]]\nname = \"again\"\nkind = \"fullscreen\"\nmodule = \"src/main.wgsl\"\nentry = \"main\"\n{then}"),
+        )
+    };
+    for (what, then) in [
+        ("pomme:depth", "color = [\"engine:depth\"]"),
+        ("pomme:scene", "color = [\"engine:swapchain\"]"),
+        (
+            "pomme:scene",
+            "reads = [\"engine:swapchain\"]\ncolor = [\"output\"]",
+        ),
+    ] {
+        assert_eq!(codes(&read(what, then), OK), ["E0107"], "{then}");
+    }
+}
+
+/// A geometry pass's reads and the textures its classes sample themselves
+/// fit one stage's sampled images.
+#[test]
+fn geometry_reads_leave_room_for_the_classes_images() {
+    use pomme_shader::classes::Class;
+    use pomme_shader::ir::Stage;
+    let own = Class::TerrainOpaque.engine_images(Stage::Fragment);
+    let manifest = |reads: usize| {
+        let mut text = String::from(
+            "[resources.color]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n",
+        );
+        for i in 0..reads {
+            text += &format!(
+                "\n[resources.r{i}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n"
+            );
+        }
+        let names: Vec<String> = (0..reads).map(|i| format!("\"r{i}\"")).collect();
+        text += &format!(
+            r#"
+[programs.main]
+module = "src/main.wgsl"
+surface = "plain"
+
+[[pass]]
+name = "world"
+kind = "geometry"
+program = "main"
+draw = ["terrain.opaque"]
+reads = [{}]
+color = ["color"]
+
+[[pass]]
+kind = "present"
+source = "color"
+"#,
+            names.join(", ")
+        );
+        text
+    };
+    let main = "#import pomme::geometry::{Surface, sample_albedo}\n\nfn plain(s: Surface) -> vec4f {\n    return sample_albedo(s);\n}\n";
+    // At the cap only the unwritten reads are refused.
+    let at_cap = codes(&manifest(native::MAX_READS - own), main);
+    assert!(!at_cap.is_empty() && at_cap.iter().all(|c| *c == "E0207"));
+    assert_eq!(
+        codes(&manifest(native::MAX_READS - own + 1), main),
+        ["E0703"]
+    );
+}
