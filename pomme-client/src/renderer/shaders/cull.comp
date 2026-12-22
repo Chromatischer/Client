@@ -42,8 +42,13 @@ layout(set = 0, binding = 0) buffer MetaBuf {
 };
 
 layout(set = 0, binding = 1) uniform FrustumBuf {
-    // `MAX_PLANES`, the first `plane_count` of them set.
-    vec4 planes[18];
+    // `MAX_PLANES`, the first `plane_count` of them set: the view's frustum,
+    // then for a shadow pass those around the light's beams through the
+    // camera's view.
+    vec4 planes[15];
+    // For a shadow pass, the direction toward the light, and how close to its
+    // beam through the eye a section needn't be in the others.
+    vec4 light;
     // Meta slots to walk: every arena's segment, headroom included.
     uint chunk_count;
     // Camera block position plus the eye's small offset from it; the
@@ -185,6 +190,28 @@ void emit_facings(ChunkMeta m, uint base, uint count, uint first, uint idx, uint
     emit(m, base, run, first, idx, layer);
 }
 
+// Whether what lies between `mn` and `mx` is beyond one of the planes from
+// `first` up to `last`.
+bool beyond(uint first, uint last, vec3 mn, vec3 mx) {
+    for (uint i = first; i < last; i++) {
+        vec4 p = planes[i];
+        float d = p.x * (p.x >= 0.0 ? mx.x : mn.x)
+                + p.y * (p.y >= 0.0 ? mx.y : mn.y)
+                + p.z * (p.z >= 0.0 ? mx.z : mn.z)
+                + p.w;
+        if (d < 0.0) return true;
+    }
+    return false;
+}
+
+// Whether it may come as close to the light's beam through the eye as
+// `light` has it.
+bool around_eye(vec3 mn, vec3 mx) {
+    vec3 middle = (mn + mx) * 0.5;
+    vec3 aside = middle - light.xyz * dot(middle, light.xyz);
+    return length(aside) <= light.w + length(mx - mn) * 0.5;
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= chunk_count) return;
@@ -212,14 +239,8 @@ void main() {
     vec3 mn = rel + m.aabb_min.xyz;
     vec3 mx = rel + m.aabb_max.xyz;
 
-    for (uint i = 0u; i < plane_count; i++) {
-        vec4 p = planes[i];
-        float d = p.x * (p.x >= 0.0 ? mx.x : mn.x)
-                + p.y * (p.y >= 0.0 ? mx.y : mn.y)
-                + p.z * (p.z >= 0.0 ? mx.z : mn.z)
-                + p.w;
-        if (d < 0.0) return;
-    }
+    if (beyond(0u, 6u, mn, mx)) return;
+    if (beyond(6u, plane_count, mn, mx) && !around_eye(mn, mx)) return;
 
     // Indices split solid first, then cutout, then water.
     uint solid_count = m.solid_index_count;

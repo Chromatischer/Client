@@ -105,8 +105,8 @@ const COUNTS: usize = 2 * MAX_ARENAS + 1;
 const COUNTS_SIZE: u64 = (COUNTS * size_of::<u32>()) as u64;
 const FRUSTUM_SIZE: u64 = size_of::<FrustumData>() as u64;
 /// The most planes a view is culled against: a shadow view's frustum, and
-/// what the camera's becomes swept toward the light ([`super::casters`]).
-const MAX_PLANES: usize = 6 + super::casters::MAX_PLANES;
+/// those around the light's beams through the camera's ([`super::casters`]).
+const MAX_PLANES: usize = 6 + super::casters::MAX_BEAM_PLANES;
 /// Column slots the visibility masks start with room for.
 const INITIAL_COLUMNS: usize = 1 << 14;
 /// The least meta slots an arena's segment holds; segments grow by doubling
@@ -357,8 +357,11 @@ fn origin_dvec(origin: [i32; 3]) -> DVec3 {
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrustumData {
-    /// The first `plane_count` are set.
+    /// The first `plane_count` are set, the view's frustum first.
     planes: [[f32; 4]; MAX_PLANES],
+    /// For a shadow pass, the direction toward the light, and how close to
+    /// its beam through the eye the planes after the frustum's don't count.
+    light: [f32; 4],
     /// Meta slots to walk: every segment, headroom included.
     chunk_count: u32,
     /// Camera block position (the render anchor as integers); the cull
@@ -384,7 +387,7 @@ struct FrustumData {
 
 // The sizes `cull.comp` lays these out at.
 const _: () = assert!(size_of::<ChunkMeta>() == 128);
-const _: () = assert!(size_of::<FrustumData>() == 2384);
+const _: () = assert!(size_of::<FrustumData>() == 2352);
 
 /// The columns with uploaded sections, each in a slot the visibility masks
 /// and the metas refer to it by.
@@ -2840,26 +2843,31 @@ impl ChunkBufferStore {
         }
     }
 
-    /// The cull's view of the frame: the camera, the clock and the segments.
+    /// The cull's view of the frame, a shadow pass's with `casters`: the
+    /// camera, the clock and the segments.
     fn frustum_data(
         &self,
-        frustum: &[[f32; 4]],
-        light: Option<Vec3>,
+        frustum: &[[f32; 4]; 6],
+        casters: Option<&Casters>,
         anchor: DVec3,
         eye: DVec3,
     ) -> FrustumData {
         let mut planes = [[0.0; 4]; MAX_PLANES];
+        let beams = casters.map_or(&[][..], |c| &c.beams);
+        let plane_count = frustum.len() + beams.len();
         planes[..frustum.len()].copy_from_slice(frustum);
+        planes[frustum.len()..plane_count].copy_from_slice(beams);
         let mut data = FrustumData {
             planes,
+            light: casters.map_or([0.0; 4], |c| c.toward.extend(c.around_eye).to_array()),
             chunk_count: self.lists.slots(),
             cam_block: anchor.as_ivec3().to_array(),
             frac: (eye - anchor).as_vec3().to_array(),
             now_ms: self.now_ms(),
-            shadow: u32::from(light.is_some()),
+            shadow: u32::from(casters.is_some()),
             fade_ms: self.fade_ms,
-            plane_count: frustum.len() as u32,
-            lit_facings: light.map_or(0, facings_toward),
+            plane_count: plane_count as u32,
+            lit_facings: casters.map_or(0, |c| facings_toward(c.toward)),
             arena_base: [[0; 4]; MAX_ARENAS / 4],
             arena_len: [[0; 4]; MAX_ARENAS / 4],
         };
@@ -2959,9 +2967,8 @@ impl ChunkBufferStore {
         self.fade_enabled = true;
     }
 
-    /// Culls the sections for a shader pack's shadow view, which draws
-    /// `casters` within at most [`MAX_PLANES`], after this frame's
-    /// [`Self::dispatch_cull`].
+    /// Culls the sections for a shader pack's shadow pass, which draws
+    /// `casters`, after this frame's [`Self::dispatch_cull`].
     pub fn dispatch_shadow_cull(
         &mut self,
         device: &rhi::backend::Device,
@@ -2974,7 +2981,7 @@ impl ChunkBufferStore {
         if self.lists.columns.is_empty() {
             return;
         }
-        let data = self.frustum_data(&casters.planes, Some(casters.toward), anchor, eye);
+        let data = self.frustum_data(&casters.view, Some(casters), anchor, eye);
         // Both culls write the sections' fade.
         encoder.transition_buffers(rhi::BufferUse::StorageWrite, rhi::BufferUse::StorageWrite);
         let shadow = self.shadow.get_or_insert_with(|| {

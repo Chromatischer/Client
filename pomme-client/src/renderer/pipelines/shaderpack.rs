@@ -1211,18 +1211,25 @@ const SHADOW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 /// How far the eye may be from where the shadow maps were drawn, in blocks,
 /// for a frame to read them.
 const KEPT_SHADOWS_REACH: f64 = 2.0;
-/// How far around the camera's view the shadow maps have every shadow, in
+/// How far around the camera's view the shadow maps have everything, in
 /// blocks: [`KEPT_SHADOWS_REACH`], and what a pack may look up beside the
 /// point it shades, to soften a shadow's edge or keep one off its caster.
 const SHADOW_MARGIN: f32 = 6.0;
+/// How far around the light's beam through the eye they have everything, in
+/// blocks, seen or not. A pack may read the middle of the maps for the light
+/// around the player: Complementary's light shafts do, 24 blocks out. Iris
+/// has the like for `shadow.culling = reversed`, `voxelDistance` around the
+/// player, 32 where a pack sets it.
+const SHADOWS_AROUND_EYE: f32 = 32.0;
 
-/// What a shadow pass has to draw from `light`: what is in its view and casts
-/// into the camera's, inside the planes `view`.
+/// What a shadow pass has to draw from `light` for a camera that sees inside
+/// the planes `view`.
 pub fn shadow_casters(light: &Light, view: &[[f32; 4]; 6]) -> Casters {
-    let into_view = casters::planes(view, light.toward, SHADOW_MARGIN);
     Casters {
         toward: light.toward,
-        planes: light.planes.into_iter().chain(into_view).collect(),
+        view: light.planes,
+        beams: casters::beams(view, light.toward, SHADOW_MARGIN),
+        around_eye: SHADOWS_AROUND_EYE,
     }
 }
 

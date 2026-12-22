@@ -234,7 +234,7 @@ impl VanillaFrame<'_, '_> {
                     render,
                     frame,
                     entities,
-                    &casters.planes,
+                    &casters.view,
                     anchor,
                     eye,
                     entity_cull_distance(*render_distance),
