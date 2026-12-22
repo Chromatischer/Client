@@ -105,6 +105,13 @@ pub fn describe(graph: &FrameGraph, compiled: &CompiledGraph) -> String {
             );
         }
     }
+    if !graph.exchanges.is_empty() {
+        out.push_str("\nafter the frame\n");
+    }
+    for pair in &graph.exchanges {
+        let [a, b] = pair.map(|id| &graph.resource(id).name);
+        let _ = writeln!(out, "     {a} and {b} change places");
+    }
     out
 }
 

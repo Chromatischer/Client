@@ -9,6 +9,7 @@ pub mod expr;
 pub mod glsl;
 pub mod include;
 pub mod lower;
+pub mod optimize;
 pub mod options;
 pub mod prelude;
 pub mod preprocess;

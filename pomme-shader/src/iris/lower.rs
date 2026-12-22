@@ -17,7 +17,8 @@
 //!   `shadowtex1` and its `shadowcolor` buffers.
 //! - Buffers are cleared at the start of each frame, both copies, unless the
 //!   pack keeps them, in passes that draw nothing (`iris:clear`). `colortex0`
-//!   clears to the engine's fog color by default.
+//!   clears to the engine's fog color by default. [`super::optimize`] then
+//!   takes out the clears and copies no pixel depends on.
 //! - Geometry programs, the full-screen programs and `final` are engine passes
 //!   (`iris:terrain`, `iris:composite1`...) with the accesses their samplers
 //!   and draw buffers make. The engine binds what else they sample (the atlas,
@@ -41,6 +42,7 @@ use super::directives::{
 use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
 use super::include::IncludeError;
+use super::optimize::{self, CLEAR};
 use super::prelude::Geometry;
 use super::programs::{Gbuffers, Stage};
 use super::{CompiledProgram, PackError, ProgramText, ShaderPack};
@@ -149,7 +151,8 @@ pub fn lower_for(
     l.warn_ignored(&programs);
     l.resources(&programs);
     l.frame(&programs);
-    let spans = std::mem::take(&mut l.spans);
+    let mut spans = std::mem::take(&mut l.spans);
+    optimize::optimize(&mut l.graph, &mut l.passes, &mut spans);
     let compiled = graph::compile_located(&l.graph, &|i| spans.get(i).cloned().flatten());
     let mut findings = l.diagnostics;
     let compiled = match compiled {
@@ -1134,7 +1137,7 @@ impl<'a> Lowering<'a> {
                         write: true,
                         load: Some(Load::Clear(ClearValue::Depth(1.0))),
                     }),
-                    ..named(&name, "iris:clear")
+                    ..named(&name, CLEAR)
                 },
                 None,
             );
@@ -1155,7 +1158,7 @@ impl<'a> Lowering<'a> {
                     load: Some(Load::Clear(value)),
                     blends: false,
                 }],
-                ..named(&name, "iris:clear")
+                ..named(&name, CLEAR)
             },
             None,
         );

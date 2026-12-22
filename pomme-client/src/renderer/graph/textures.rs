@@ -69,7 +69,8 @@ pub struct View {
 #[derive(Default)]
 pub struct Textures {
     owned: Vec<Owned>,
-    /// The places of each history resource and of its last frame.
+    /// The places of each history resource and of its last frame, and of
+    /// each pair of textures the graph exchanges.
     history: Vec<(usize, usize)>,
     /// Which of the two turns history resources take the next frame is.
     turn: usize,
@@ -357,25 +358,35 @@ fn kept(graph: &FrameGraph, id: ResourceId) -> Option<ClearValue> {
 }
 
 /// The places of `graph`'s history resources among its own textures, each
-/// with its last frame's.
+/// with its last frame's, and of the pairs it exchanges.
 fn history(graph: &FrameGraph) -> Vec<(usize, usize)> {
     let places = super::owned_places(graph);
+    let exchanged = (graph.exchanges.iter())
+        .filter_map(|[a, b]| Some((places[a.0 as usize]?, places[b.0 as usize]?)));
     (graph.resources.iter().zip(&places))
         .filter_map(|(resource, last)| match resource.lifetime {
             Lifetime::Previous(of) => Some((places[of.0 as usize]?, (*last)?)),
             _ => None,
         })
+        .chain(exchanged)
         .collect()
 }
 
 /// The resources texture `id` is in turn: itself, and as a history
-/// resource or its last frame the other one.
+/// resource, its last frame or one of an exchanged pair the other one.
 fn roles(graph: &FrameGraph, id: ResourceId) -> impl Iterator<Item = ResourceId> {
     let other = match graph.resource(id).lifetime {
         Lifetime::Previous(of) => Some(of),
         _ => (0..graph.resources.len() as u32)
             .map(ResourceId)
-            .find(|p| graph.resource(*p).lifetime == Lifetime::Previous(id)),
+            .find(|p| graph.resource(*p).lifetime == Lifetime::Previous(id))
+            .or_else(|| {
+                (graph.exchanges.iter()).find_map(|&[a, b]| match id {
+                    _ if id == a => Some(b),
+                    _ if id == b => Some(a),
+                    _ => None,
+                })
+            }),
     };
     std::iter::once(id).chain(other)
 }

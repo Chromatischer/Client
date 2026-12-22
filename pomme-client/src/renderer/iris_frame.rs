@@ -10,6 +10,7 @@ use super::pipelines::shaderpack::{PackFrame, PackRenderer, TERRAIN_RECORDS_SET}
 use super::{Layer, RenderMode, View, entity_cull_distance, rhi};
 use crate::renderer::camera::Camera;
 use crate::shaderpack::lower::Draw;
+use crate::shaderpack::optimize::CLEAR;
 
 const OPAQUE: &[Layer] = &[Layer::Solid, Layer::Cutout];
 const TRANSLUCENT: &[Layer] = &[Layer::Translucent];
@@ -105,7 +106,7 @@ impl VanillaFrame<'_, '_> {
             (Target::Commands(encoder), Some(Draw::Sky)) => self.iris_sky(encoder),
             (Target::Render(render), Some(draw)) => self.iris_geometry(render, name, draw),
             // The executor's clears draw nothing more.
-            (Target::Render(_), None) if name == "iris:clear" => {}
+            (Target::Render(_), None) if name == CLEAR => {}
             (Target::Render(render), None) => {
                 if let Some(iris) = &self.iris {
                     iris.pack.draw_full_screen(render, name, self.frame);

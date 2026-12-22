@@ -265,6 +265,9 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
         };
         ids.push(id);
     }
+    b.graph.exchanges = (pack.exchanges.iter())
+        .map(|pair| pair.map(|id| ids[id.0 as usize]))
+        .collect();
     let shader = |id: ShaderId| ShaderId(id.0 + b.graph.shaders.len() as u32);
     let access = |a: Access| Access {
         resource: ids[a.resource.0 as usize],
@@ -823,8 +826,7 @@ mod tests {
 
     /// An Iris pack's passes take the world's place in every shape: its
     /// `final` clears and draws the frame, and the hand opens it again over
-    /// a depth nothing drew. The sky records its own render passes, and the
-    /// opaque depth copies exactly.
+    /// a depth nothing drew. The sky records its own render passes.
     #[test]
     fn an_iris_pack_draws_the_world() {
         let pack = iris_fixture();
@@ -840,17 +842,15 @@ mod tests {
         let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
         let order: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
         let first: Vec<&str> = order.iter().copied().take(4).collect();
-        assert_eq!(first, ["uploads", "cull", "gui_items", "clear colortex0"]);
+        let clear = "clear colortex0, depthtex0";
+        assert_eq!(first, ["uploads", "cull", "gui_items", clear]);
         assert_eq!(order[order.len() - 3..], ["final", "hand", "gui"]);
 
         let sky = pass(&plan, "sky (gbuffers_skybasic, gbuffers_skytextured)");
         assert_eq!(sky.mode, EngineMode::Commands);
         let targets: Vec<Use> = sky.transitions.iter().map(|t| t.to).collect();
         assert!(targets.iter().all(|u| *u != Use::Undefined), "{targets:?}");
-        assert!(matches!(
-            pass(&plan, "copy depthtex1").step,
-            super::super::plan::Step::Copy { exact: true, .. }
-        ));
+        assert!(!order.contains(&"copy depthtex1"), "nothing reads it");
         let last = &plan.groups[pass(&plan, "final").group.expect("it draws").0];
         assert!(matches!(last.color[0].load, Load::Clear(_)));
         assert_eq!(last.depth, None);

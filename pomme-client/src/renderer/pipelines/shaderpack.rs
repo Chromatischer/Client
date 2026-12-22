@@ -191,12 +191,9 @@ struct Program {
     uniform_layout: rhi::backend::BindGroupLayout,
     sampler_layout: rhi::backend::BindGroupLayout,
     uniform_sets: Vec<rhi::backend::BindGroup>,
-    /// The program's textures, over the generation of them
-    /// [`PackRenderer::bind_textures`] last saw.
-    sampler_set: Option<rhi::backend::BindGroup>,
-    /// The render pass a sky program's runs of draws open, over its own
-    /// targets.
-    own_pass: Option<OwnPass>,
+    /// What names the pack's textures, for each [`Textures::turn`], over the
+    /// generation of them [`PackRenderer::bind_textures`] last saw.
+    bound: [Option<Bound>; 2],
     compiled: Arc<CompiledProgram>,
     /// The `gbuffers_*` programs of its pass it stands for.
     fills: Vec<Gbuffers>,
@@ -206,6 +203,14 @@ struct Program {
     /// What each of the interface's samplers reads of the graph, in its
     /// order.
     samplers: Vec<Option<Sampled>>,
+}
+
+/// A program's bindings that name the pack's textures.
+struct Bound {
+    samplers: rhi::backend::BindGroup,
+    /// The render pass a sky program's runs of draws open, over its own
+    /// targets.
+    own_pass: Option<OwnPass>,
 }
 
 struct OwnPass {
@@ -313,6 +318,16 @@ impl Program {
             .collect();
     }
 
+    fn own_pass(&self, turn: usize) -> Option<&OwnPass> {
+        self.bound[turn].as_ref()?.own_pass.as_ref()
+    }
+
+    /// Drops what names the pack's textures, which the GPU must be done with.
+    fn unbind(&mut self, device: &rhi::backend::Device) {
+        let bound = self.bound.iter_mut().filter_map(Option::take);
+        util::destroy_bind_groups(device, bound.map(|b| b.samplers));
+    }
+
     fn destroy(mut self, device: &rhi::backend::Device) {
         self.pipeline.destroy(device);
         if let Some(variant) = self.variant {
@@ -320,7 +335,7 @@ impl Program {
         }
         self.layout.destroy(device);
         util::destroy_bind_groups(device, self.uniform_sets.drain(..));
-        util::destroy_bind_groups(device, self.sampler_set);
+        self.unbind(device);
         self.uniform_layout.destroy(device);
         self.sampler_layout.destroy(device);
     }
@@ -430,6 +445,8 @@ pub struct PackRenderer {
     stand_ins: StandIns,
     /// The [`Textures::generation`] the programs' sampler sets name.
     generation: Option<u64>,
+    /// The [`Textures::turn`] this frame draws in.
+    turn: usize,
     frame_buffers: Vec<rhi::backend::Buffer>,
     /// `PommeFrame` seen from the sun or moon, if the pack has a shadow
     /// pass.
@@ -751,8 +768,7 @@ fn build(
         uniform_layout,
         sampler_layout,
         uniform_sets: Vec::new(),
-        sampler_set: None,
-        own_pass: None,
+        bound: [None, None],
         compiled: Arc::clone(compiled),
         fills: program.fills.clone(),
         color: program.color.iter().filter_map(|id| place(*id)).collect(),
@@ -851,6 +867,7 @@ impl PackRenderer {
             uniforms,
             stand_ins: StandIns::new(device, lightmap),
             generation: None,
+            turn: 0,
             frame_buffers,
             shadow_frame_buffers,
             empty_layout: layouts.empty,
@@ -875,36 +892,44 @@ impl PackRenderer {
         }
     }
 
-    /// Makes every program's sampler set over `textures` before the frame
-    /// records, unless they are made: again only once the textures are, as
-    /// after a resize, which also starts the `previous*` uniforms anew. The
-    /// GPU is then done with the old sets, as the textures' remaking waited
-    /// for it.
+    /// Makes every program's sampler set over `textures` for their turn
+    /// before the frame records, unless they are made: again only once the
+    /// textures are, as after a resize, which also starts the `previous*`
+    /// uniforms anew. The GPU is then done with the old sets, as the
+    /// textures' remaking waited for it.
     pub fn bind_textures(
         &mut self,
         device: &rhi::backend::Device,
         textures: &Textures,
     ) -> Result<(), String> {
-        if self.generation == Some(textures.generation()) {
-            return Ok(());
+        self.turn = textures.turn();
+        if self.generation != Some(textures.generation()) {
+            for program in self.passes.values_mut().flat_map(|p| &mut p.programs) {
+                program.unbind(device);
+            }
+            self.generation = Some(textures.generation());
+            self.previous = None;
         }
         for (name, pass) in &mut self.passes {
             for program in &mut pass.programs {
-                util::destroy_bind_groups(device, program.sampler_set.take());
+                if program.bound[self.turn].is_some() {
+                    continue;
+                }
                 let lacks = || format!("pass `{name}` names a texture the graph lacks");
                 let bindings = self
                     .stand_ins
                     .bindings(device, program, textures)
                     .ok_or_else(lacks)?;
-                program.sampler_set =
-                    Some(device.create_bind_group(program.sampler_layout, &bindings));
-                if pass.draw == Some(Draw::Sky) {
-                    program.own_pass = Some(OwnPass::new(program, textures).ok_or_else(lacks)?);
-                }
+                let own_pass = match pass.draw {
+                    Some(Draw::Sky) => Some(OwnPass::new(program, textures).ok_or_else(lacks)?),
+                    _ => None,
+                };
+                program.bound[self.turn] = Some(Bound {
+                    samplers: device.create_bind_group(program.sampler_layout, &bindings),
+                    own_pass,
+                });
             }
         }
-        self.generation = Some(textures.generation());
-        self.previous = None;
         Ok(())
     }
 
@@ -1001,7 +1026,7 @@ impl PackRenderer {
             variant: program.variant,
             sets: [
                 program.uniform_sets[frame],
-                program.sampler_set?,
+                program.bound[self.turn].as_ref()?.samplers,
                 self.empty_group,
             ],
         })
@@ -1053,7 +1078,7 @@ impl PackRenderer {
             };
             let program = pass.programs.iter().find(|p| p.fills.contains(&gbuffers));
             let Some((own_pass, binding)) =
-                program.and_then(|p| Some((p.own_pass.as_ref()?, self.binding(p, frame)?)))
+                program.and_then(|p| Some((p.own_pass(self.turn)?, self.binding(p, frame)?)))
             else {
                 continue;
             };
