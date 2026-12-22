@@ -44,6 +44,7 @@
 //! | E1303 | an Iris program has more samplers than the device binds |
 //! | W1310 | an Iris program samples a texture its pass draws into |
 //! | W1503 | an Iris feature the renderer doesn't draw yet is ignored |
+//! | W1504 | an Iris pack's image can't be read, or leaves the pack |
 //! | E1601 | naga rejects an Iris program's translated GLSL |
 //! | E1602 | an Iris program's translated GLSL doesn't validate |
 //! | E1603 | an Iris program's SPIR-V can't be written |

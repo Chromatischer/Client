@@ -33,8 +33,10 @@ pub enum Geometry {
     /// `PackedVertex` plus the section's `ChunkMeta`, and the quad's
     /// `QuadRecord`.
     Terrain,
-    /// Terrain's translucent water, the same inputs.
+    /// Terrain's translucent layer, the same inputs, without its back faces.
     Water,
+    /// The translucent layer in the shadow pass, which Iris draws unculled.
+    ShadowWater,
     /// `EntityVertex` plus the entity renderer's per-instance data.
     Entity,
     /// `EntityVertex` with the block-entity push constants.
@@ -149,6 +151,7 @@ pub struct Preludes {
     vertex_decls: String,
     vertex_main: String,
     attributes: &'static [(&'static str, &'static str)],
+    flags: &'static [&'static str],
     fragment_decls: String,
     fragment_main: String,
 }
@@ -163,9 +166,14 @@ impl Geometry {
 impl Preludes {
     pub fn new(geometry: Geometry, lighting: TerrainLighting) -> Self {
         let (inputs, setup, model_view) = match geometry {
-            Geometry::Terrain | Geometry::Water => {
+            Geometry::Terrain | Geometry::ShadowWater => {
                 (terrain_inputs(), terrain_setup(lighting), "pomme_view")
             }
+            Geometry::Water => (
+                terrain_inputs(),
+                format!("{}{WATER_SETUP}", terrain_setup(lighting)),
+                "pomme_view",
+            ),
             Geometry::Entity => (
                 ENTITY_INPUTS.to_owned(),
                 ENTITY_SETUP.to_owned(),
@@ -195,7 +203,7 @@ impl Preludes {
             other => render_stage(match other {
                 // TODO: cutout terrain reads TERRAIN_CUTOUT.
                 Geometry::Terrain => "TERRAIN_SOLID",
-                Geometry::Water => "TERRAIN_TRANSLUCENT",
+                Geometry::Water | Geometry::ShadowWater => "TERRAIN_TRANSLUCENT",
                 Geometry::Entity => "ENTITIES",
                 Geometry::BlockEntity => "BLOCK_ENTITIES",
                 Geometry::Particle => "PARTICLES",
@@ -214,6 +222,11 @@ impl Preludes {
         } else {
             ("mat4(1.0)", "pomme_screen_projection")
         };
+        let (flags, cull): (&[_], _) = if geometry == Geometry::Water {
+            (&["pomme_two_sided"], WATER_CULL)
+        } else {
+            (&[], "")
+        };
         let flip = if geometry == Geometry::Final {
             "    gl_Position.y = -gl_Position.y;\n"
         } else {
@@ -227,14 +240,18 @@ impl Preludes {
             vertex_main: format!(
                 "\nvoid main() {{\n{stage}{setup}    pomme_MultiTexCoord2 = pomme_MultiTexCoord1;\n    pomme_matrices({model_view}, {projection});\n    pomme_attributes();\n    pack_main();\n{GL_DEPTH}{flip}}}\n"
             ),
-            attributes: if matches!(geometry, Geometry::Terrain | Geometry::Water) {
+            attributes: if matches!(
+                geometry,
+                Geometry::Terrain | Geometry::Water | Geometry::ShadowWater
+            ) {
                 &[("mc_Entity", "pomme_mc_Entity")]
             } else {
                 &[]
             },
+            flags,
             fragment_decls: format!("{FRAME}{MATRICES}{POLYFILLS}{fragment_inputs}"),
             fragment_main: format!(
-                "\nvoid main() {{\n{stage}    pomme_matrices({fragment_view}, {projection});\n    pack_main();\n    pomme_alpha_test();\n}}\n"
+                "\nvoid main() {{\n{cull}{stage}    pomme_matrices({fragment_view}, {projection});\n    pack_main();\n    pomme_alpha_test();\n}}\n"
             ),
         }
     }
@@ -244,6 +261,7 @@ impl Preludes {
             decls: &self.vertex_decls,
             main: &self.vertex_main,
             attributes: self.attributes,
+            flags: self.flags,
         }
     }
 
@@ -252,6 +270,7 @@ impl Preludes {
             decls: &self.fragment_decls,
             main: &self.fragment_main,
             attributes: &[],
+            flags: &[],
         }
     }
 }
@@ -366,6 +385,20 @@ fn terrain_setup(lighting: TerrainLighting) -> String {
     };
     format!("{TERRAIN_SETUP}    float pomme_shade = {shade};\n    pomme_Color = {color};\n")
 }
+
+/// Vanilla culls the translucent layer, and gives a fluid's top and sides a
+/// quad each way. The mesher makes the top's alone, so a fluid's side is
+/// drawn from both sides, facing the eye.
+// TODO: vanilla has no quad behind a side with the overlay, against glass.
+const WATER_SETUP: &str = "
+    pomme_two_sided = int(pomme_fluid && (pomme_in_sprite >> POMME_SPRITE_BITS) >= 3u);
+    if (pomme_two_sided != 0 && dot(rel, pomme_Normal) > 0.0) {
+        pomme_Normal = -pomme_Normal;
+    }
+";
+
+/// Before the pack's code runs, so a back face costs no shading.
+const WATER_CULL: &str = "    if (pomme_two_sided == 0 && !gl_FrontFacing) discard;\n";
 
 const ENTITY_INPUTS: &str = "
 layout(location = 0) in vec3 pomme_in_position;

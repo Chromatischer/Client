@@ -26,6 +26,7 @@ use crate::shaderpack::directives::ShadowSettings;
 use crate::shaderpack::expr::Value;
 use crate::shaderpack::glsl::translate::{SamplerKind, UniformType};
 use crate::shaderpack::lower::{Draw, Lowered, PassProgram};
+use crate::shaderpack::noise::NoiseTexture;
 use crate::shaderpack::programs::Gbuffers;
 use crate::shaderpack::uniforms::CustomUniforms;
 use crate::shaderpack::{CompiledProgram, ShaderPack};
@@ -124,6 +125,9 @@ pub struct PackFrame {
     pub rain: f32,
     pub fog_color: Vec3,
     pub sky_color: Vec3,
+    /// The clouds' bottom: the attribute's default, 192.33, in a dimension
+    /// that sets none, clouds or not.
+    pub cloud_height: f32,
     pub fog: [f32; 2],
     pub near: f32,
     pub far: f32,
@@ -181,8 +185,8 @@ struct Sampled {
 struct Program {
     pipeline: rhi::backend::RenderPipeline,
     /// A second pipeline state: the sky's additive one for the sun, moon and
-    /// stars, or `gbuffers_entities_translucent`'s back-face culled one for
-    /// `entityTranslucentCull`.
+    /// stars, `gbuffers_entities_translucent`'s back-face culled one for
+    /// `entityTranslucentCull`, or terrain's for its cutout layer.
     variant: Option<rhi::backend::RenderPipeline>,
     layout: rhi::backend::PipelineLayout,
     uniform_layout: rhi::backend::BindGroupLayout,
@@ -334,12 +338,14 @@ impl Program {
 /// The samplers a program's textures are read through, and what stands in
 /// for what the graph doesn't have.
 struct StandIns {
-    noise: rhi::backend::Texture,
+    /// `noisetex`, if a program samples it.
+    noise: Option<rhi::backend::Texture>,
     /// 1×1: white color, and depth at the far plane for shadow maps.
     white: rhi::backend::Texture,
     far_depth: rhi::backend::Texture,
     nearest: rhi::backend::Sampler,
     linear: rhi::backend::Sampler,
+    linear_repeat: rhi::backend::Sampler,
     /// `linear` and `nearest` comparing, for `sampler2DShadow`s.
     shadow: rhi::backend::Sampler,
     shadow_nearest: rhi::backend::Sampler,
@@ -347,7 +353,11 @@ struct StandIns {
 }
 
 impl StandIns {
-    fn new(device: &rhi::backend::Device, lightmap: &Lightmap) -> Self {
+    fn new(
+        device: &rhi::backend::Device,
+        lightmap: &Lightmap,
+        noise: Option<&NoiseTexture>,
+    ) -> Self {
         let compare = |desc| {
             rhi::backend::create_sampler(
                 device,
@@ -358,11 +368,14 @@ impl StandIns {
             )
         };
         Self {
-            noise: create_noise(device),
+            noise: noise.map(|n| {
+                util::create_sampled_texture(device, "pack_noise", &n.pixels, n.width, n.height)
+            }),
             white: create_white(device),
             far_depth: create_far_depth(device),
             nearest: rhi::backend::create_sampler(device, &rhi::SamplerDesc::NEAREST),
             linear: rhi::backend::create_sampler(device, &rhi::SamplerDesc::LINEAR),
+            linear_repeat: rhi::backend::create_sampler(device, &rhi::SamplerDesc::LINEAR_REPEAT),
             shadow: compare(rhi::SamplerDesc::LINEAR),
             shadow_nearest: compare(rhi::SamplerDesc::NEAREST),
             lightmap: lightmap.texture(),
@@ -395,7 +408,10 @@ impl StandIns {
                     (view.texture, sampler)
                 }
                 (None, "lightmap") => self.lightmap,
-                (None, "noisetex") => (self.noise.handle(), self.linear),
+                (None, "noisetex") => {
+                    let noise = self.noise.as_ref().unwrap_or(&self.white);
+                    (noise.handle(), self.linear_repeat)
+                }
                 (None, _) if s.kind == SamplerKind::Tex2DShadow => {
                     (self.far_depth.handle(), self.shadow)
                 }
@@ -418,10 +434,20 @@ impl StandIns {
     }
 
     fn destroy(&mut self, device: &rhi::backend::Device) {
-        for texture in [&mut self.noise, &mut self.white, &mut self.far_depth] {
+        let noise = self.noise.as_mut();
+        for texture in [&mut self.white, &mut self.far_depth]
+            .into_iter()
+            .chain(noise)
+        {
             std::mem::take(texture).destroy(device);
         }
-        for sampler in [self.nearest, self.linear, self.shadow, self.shadow_nearest] {
+        for sampler in [
+            self.nearest,
+            self.linear,
+            self.linear_repeat,
+            self.shadow,
+            self.shadow_nearest,
+        ] {
             sampler.destroy(device);
         }
     }
@@ -515,6 +541,7 @@ pub struct PackPrograms {
     shadow_casters: ShadowCasters,
     horizon: bool,
     custom: CustomUniforms,
+    noise: Option<NoiseTexture>,
     last_step: String,
     /// Programs without their uniform buffers and sets yet.
     passes: Passes,
@@ -542,6 +569,7 @@ impl PackPrograms {
             shadow_casters: ShadowCasters::read(pack),
             horizon: pack.property_bool("sky", true),
             custom: pack.custom_uniforms.clone(),
+            noise: lowered.noise.clone(),
             last_step: last_step(&lowered.graph),
             passes: BTreeMap::new(),
         };
@@ -694,7 +722,7 @@ fn build(
     let desc = rhi::RenderPipelineDesc {
         // The pack draws in OpenGL's orientation, which Vulkan flips:
         // front faces wind the other way round. Iris draws the shadow
-        // pass unculled.
+        // pass unculled, and `gbuffers_water` drops its own back faces.
         cull_mode: match draw {
             Some(Draw::Terrain) => rhi::CullMode::Back,
             _ => rhi::CullMode::None,
@@ -717,6 +745,10 @@ fn build(
         depth_clamp: draw == Some(Draw::Sky),
         ..rhi::RenderPipelineDesc::new(&compiled.path, vertex, fragment, vertex_buffers)
     };
+    let cutout = program
+        .cutout
+        .as_ref()
+        .map(|c| bytemuck::cast_slice(&c.fragment));
     let variant = match draw {
         Some(Draw::Sky) => Some(rhi::RenderPipelineDesc {
             blend: Some(rhi::BlendState::OVERLAY),
@@ -726,7 +758,10 @@ fn build(
             cull_mode: rhi::CullMode::Back,
             ..desc
         }),
-        _ => None,
+        _ => cutout.map(|fragment_shader| rhi::RenderPipelineDesc {
+            fragment_shader,
+            ..desc
+        }),
     };
     let pipelines = rhi::backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
         .and_then(|pipeline| {
@@ -794,6 +829,7 @@ impl PackRenderer {
             shadow_casters,
             horizon,
             custom,
+            noise,
             last_step,
             mut passes,
         } = programs;
@@ -851,7 +887,7 @@ impl PackRenderer {
         }
         Self {
             passes,
-            stand_ins: StandIns::new(device, lightmap),
+            stand_ins: StandIns::new(device, lightmap, noise.as_ref()),
             generation: None,
             frame_buffers,
             shadow_frame_buffers,
@@ -1190,15 +1226,6 @@ fn create_white(device: &rhi::backend::Device) -> rhi::backend::Texture {
     util::create_sampled_texture(device, "pack_white", &[255; 4], 1, 1)
 }
 
-/// Iris's default `noisetex`: 256² of random RGB.
-fn create_noise(device: &rhi::backend::Device) -> rhi::backend::Texture {
-    let mut rng = fastrand::Rng::with_seed(0x5eed);
-    let pixels: Vec<u8> = (0..256 * 256 * 4)
-        .map(|i| if i % 4 == 3 { 255 } else { rng.u8(..) })
-        .collect();
-    util::create_sampled_texture(device, "pack_noise", &pixels, 256, 256)
-}
-
 /// The frame counters the time uniforms read.
 struct Timing {
     frame_counter: u32,
@@ -1325,6 +1352,7 @@ impl UniformValues {
         set("far", Value::Float(data.far));
         set("fogColor", Value::Vec3(data.fog_color));
         set("skyColor", Value::Vec3(data.sky_color));
+        set("cloudHeight", Value::Float(data.cloud_height));
         set("fogStart", Value::Float(data.fog[0]));
         set("fogEnd", Value::Float(data.fog[1]));
         set(
@@ -1442,6 +1470,7 @@ impl UniformValues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::environment::EnvAttributes;
 
     fn close(a: Vec3, b: Vec3) {
         assert!(a.abs_diff_eq(b, 1e-4), "{a} != {b}");
@@ -1458,6 +1487,58 @@ mod tests {
         assert!(!player.casts(PackShadow::Entity) && player.casts(PackShadow::Player));
         let none = casters(&[("shadowEntities", "false")]);
         assert!(!none.casts(PackShadow::Entity) && !none.casts(PackShadow::Player));
+    }
+
+    #[test]
+    fn cloud_height_is_the_dimensions() {
+        let cloud_height = |attributes: EnvAttributes| {
+            let data = PackFrame {
+                extent: rhi::Extent {
+                    width: 1,
+                    height: 1,
+                },
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                camera: DVec3::ZERO,
+                eye: Vec3::ZERO,
+                anchor: IVec3::ZERO,
+                day_time: 0,
+                sun_angle_degrees: 0.0,
+                moon_phase: 0,
+                rain: 0.0,
+                fog_color: Vec3::ZERO,
+                sky_color: Vec3::ZERO,
+                cloud_height: attributes.cloud_height,
+                fog: [0.0, 1.0],
+                near: 0.05,
+                far: 256.0,
+                eye_light: [0.0; 2],
+                eye_in_water: false,
+                screen_brightness: 0.5,
+                atlas_size: 1,
+                world: PackWorld::default(),
+            };
+            let previous = Previous {
+                view: data.view,
+                projection: data.projection,
+                camera: data.camera,
+            };
+            let shadow = shadow_matrices(&ShadowSettings::default(), 0.25, data.camera);
+            let timing = Timing {
+                frame_counter: 0,
+                time_counter: 0.0,
+                frame_time: 0.0,
+            };
+            UniformValues::new(&data, previous, shadow, 0.0, data.extent, timing, [0.0; 2])
+                .get("cloudHeight")
+        };
+        let default = EnvAttributes::default();
+        assert_eq!(cloud_height(default), Some(Value::Float(192.33)));
+        let raised = EnvAttributes {
+            cloud_height: 256.0,
+            ..default
+        };
+        assert_eq!(cloud_height(raised), Some(Value::Float(256.0)));
     }
 
     #[test]

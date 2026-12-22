@@ -12,10 +12,12 @@ naga = { version = "30.0.1", features = ["glsl-in", "wgsl-in", "spv-out"] }
 # The manifest, with the byte span of every value for diagnostics.
 toml_edit = "0.25"
 # Iris packs: their GLSL parsed and rewritten for Vulkan, their custom
-# uniforms' vector math and `random()`, and the zips they ship in.
+# uniforms' vector math and `random()`, their noise texture, and the zips
+# they ship in.
 fastrand = "2"
 glam = { workspace = true }
 glsl-lang = { version = "0.8.1", features = ["lexer-full"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 regex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

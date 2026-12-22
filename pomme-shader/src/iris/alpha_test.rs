@@ -28,6 +28,7 @@ impl AlphaTest {
     };
     pub const NON_ZERO: Self = Self::greater(0.0001);
     pub const ONE_TENTH: Self = Self::greater(0.1);
+    pub const HALF: Self = Self::greater(0.5);
 
     const fn greater(reference: f32) -> Self {
         Self {

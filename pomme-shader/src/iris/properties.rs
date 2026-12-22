@@ -174,6 +174,7 @@ pub fn condition(text: &str, macros: &BTreeMap<String, String>) -> bool {
     expr.eval(&mut Context {
         lookup: &|name| Some(Value::Int(i32::from(macros.contains_key(name)))),
         frame_time: 0.0,
+        int_division: true,
         smooth: &mut [],
         missing: Vec::new(),
     })
@@ -265,6 +266,8 @@ e = 1
         assert!(condition("BLOOM && !FOG", &macros));
         assert!(!condition("FOG || SHADOW_QUALITY > 0", &macros));
         assert!(condition("true", &macros));
+        // The C preprocessor's ints.
+        assert!(condition("7 / 2 == 3 && 7 / 0 == 0", &macros));
     }
 
     #[test]
