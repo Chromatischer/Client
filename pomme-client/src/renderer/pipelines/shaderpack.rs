@@ -124,6 +124,9 @@ pub struct PackFrame {
     pub rain: f32,
     pub fog_color: Vec3,
     pub sky_color: Vec3,
+    /// The clouds' bottom: the attribute's default, 192.33, in a dimension
+    /// that sets none, clouds or not.
+    pub cloud_height: f32,
     pub fog: [f32; 2],
     pub near: f32,
     pub far: f32,
@@ -1325,6 +1328,7 @@ impl UniformValues {
         set("far", Value::Float(data.far));
         set("fogColor", Value::Vec3(data.fog_color));
         set("skyColor", Value::Vec3(data.sky_color));
+        set("cloudHeight", Value::Float(data.cloud_height));
         set("fogStart", Value::Float(data.fog[0]));
         set("fogEnd", Value::Float(data.fog[1]));
         set(
@@ -1442,6 +1446,7 @@ impl UniformValues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::environment::EnvAttributes;
 
     fn close(a: Vec3, b: Vec3) {
         assert!(a.abs_diff_eq(b, 1e-4), "{a} != {b}");
@@ -1458,6 +1463,58 @@ mod tests {
         assert!(!player.casts(PackShadow::Entity) && player.casts(PackShadow::Player));
         let none = casters(&[("shadowEntities", "false")]);
         assert!(!none.casts(PackShadow::Entity) && !none.casts(PackShadow::Player));
+    }
+
+    #[test]
+    fn cloud_height_is_the_dimensions() {
+        let cloud_height = |attributes: EnvAttributes| {
+            let data = PackFrame {
+                extent: rhi::Extent {
+                    width: 1,
+                    height: 1,
+                },
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                camera: DVec3::ZERO,
+                eye: Vec3::ZERO,
+                anchor: IVec3::ZERO,
+                day_time: 0,
+                sun_angle_degrees: 0.0,
+                moon_phase: 0,
+                rain: 0.0,
+                fog_color: Vec3::ZERO,
+                sky_color: Vec3::ZERO,
+                cloud_height: attributes.cloud_height,
+                fog: [0.0, 1.0],
+                near: 0.05,
+                far: 256.0,
+                eye_light: [0.0; 2],
+                eye_in_water: false,
+                screen_brightness: 0.5,
+                atlas_size: 1,
+                world: PackWorld::default(),
+            };
+            let previous = Previous {
+                view: data.view,
+                projection: data.projection,
+                camera: data.camera,
+            };
+            let shadow = shadow_matrices(&ShadowSettings::default(), 0.25, data.camera);
+            let timing = Timing {
+                frame_counter: 0,
+                time_counter: 0.0,
+                frame_time: 0.0,
+            };
+            UniformValues::new(&data, previous, shadow, 0.0, data.extent, timing, [0.0; 2])
+                .get("cloudHeight")
+        };
+        let default = EnvAttributes::default();
+        assert_eq!(cloud_height(default), Some(Value::Float(192.33)));
+        let raised = EnvAttributes {
+            cloud_height: 256.0,
+            ..default
+        };
+        assert_eq!(cloud_height(raised), Some(Value::Float(256.0)));
     }
 
     #[test]

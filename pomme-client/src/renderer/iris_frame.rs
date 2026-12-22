@@ -69,6 +69,7 @@ impl VanillaFrame<'_, '_> {
                 rain: sky.rain(),
                 fog_color: sky.fog_color,
                 sky_color: attributes.sky_color,
+                cloud_height: attributes.cloud_height,
                 fog: [attributes.fog_start_distance, attributes.fog_end_distance],
                 near,
                 far,
