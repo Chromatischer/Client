@@ -715,6 +715,20 @@ mod tests {
         assert!(!names.iter().any(|n| n == "swapchain"));
     }
 
+    /// The view has no layers; what a pass copies out of one shows.
+    #[test]
+    fn a_depth_array_isnt_shown() {
+        let names = viewable(&pack("distant_cascades"));
+        assert!(names.iter().any(|v| v.name == "middle"));
+        assert!(!names.iter().any(|v| v.name == "shadow"));
+        with_frame("distant_cascades", |frame, images| {
+            let find = |request| resolve(&frame.graph, &frame.plan, &request, images, &NONE);
+            let refused = find(request("shadow", None)).expect_err("it has layers");
+            assert!(refused.starts_with("`shadow` has layers"), "{refused}");
+            assert!(find(request("middle", None)).is_ok());
+        });
+    }
+
     #[test]
     fn only_a_packs_passes_are_skipped() {
         with_frame("pomme_native", |frame, _| {

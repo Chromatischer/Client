@@ -894,6 +894,42 @@ fn the_geometry_fixture_pack_builds() {
     assert_eq!(translucent.depth.map(|d| d.load), Some(LoadOp::Keep));
 }
 
+/// The distant terrain fixture pack: three geometry passes into the layers
+/// of one depth array, one of which a pass samples alone before the last is
+/// drawn, then passes that sample the whole array.
+#[test]
+fn the_distant_fixture_pack_builds() {
+    use pomme_shader::classes::Class;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/ingame/fixtures/shaderpacks/distant_cascades");
+    let source = FolderSource::open(&path).expect("the fixture opens");
+    let pack = native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)));
+    let graph = &pack.graph;
+    let cascades = ["shadow_near", "shadow_middle", "shadow_far"];
+    for (layer, name) in (0..).zip(cascades) {
+        let pass = pass(graph, name);
+        let depth = pass.depth.as_ref().expect("a depth target");
+        assert_eq!(depth.target.layer, Some(layer), "{name}");
+        // Each layer has a first write of its own to clear it.
+        assert_eq!(depth.load, Some(Load::Clear(ClearValue::Depth(1.0))));
+        let PassKind::Geometry { draws } = &pass.kind else {
+            panic!("{name} is a geometry pass");
+        };
+        assert!(draws.iter().any(|d| d.class == Class::DistantOpaque));
+    }
+    let read = |name: &str| {
+        let access = pass(graph, name)
+            .reads
+            .iter()
+            .find(|a| graph.resource(a.resource).name == "shadow");
+        access.expect("it samples the array").layer
+    };
+    assert_eq!(read("copy_middle"), Some(1));
+    assert_eq!(read("light"), None);
+    assert_eq!(read("show"), None);
+    compile(graph).expect("the pack's graph compiles");
+}
+
 /// A pass over a layered depth array, which `lines` declare and `pass`
 /// draws and samples.
 fn layered(lines: &str, layer: &str, read: &str) -> String {
