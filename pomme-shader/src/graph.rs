@@ -256,21 +256,21 @@ impl Compiler<'_> {
     }
 
     /// What attachment `target` of pass `index` holds when the pass begins.
-    /// Without a declared load, a transient's first write of the
-    /// subresource discards and every other write keeps; so does a target
-    /// the pass reads through blending or a depth test.
+    /// Without a declared load, the first write of a subresource that
+    /// starts the frame undefined discards and every other write keeps; so
+    /// does a target the pass reads through blending or a depth test.
     fn load(&self, index: usize, target: Access, load: Option<Load>, reads: bool) -> LoadOp {
         match load {
             Some(Load::Keep) => LoadOp::Keep,
             Some(Load::Clear(value)) => LoadOp::Clear(value),
             None if reads => LoadOp::Keep,
             None => {
-                let transient = self
+                let undefined = self
                     .graph
                     .resources
                     .get(target.resource.0 as usize)
-                    .is_some_and(|r| r.lifetime == Lifetime::Transient);
-                if transient && !self.touched_before(index, target) {
+                    .is_some_and(|r| r.lifetime.starts_undefined());
+                if undefined && !self.touched_before(index, target) {
                     LoadOp::Discard
                 } else {
                     LoadOp::Keep
@@ -334,8 +334,9 @@ impl Compiler<'_> {
             });
         }
         for (i, w) in pass.writes.iter().enumerate() {
-            // As an attachment without a load: a transient's first write
-            // replaces the contents, later ones keep what they don't write.
+            // As an attachment without a load: the first write of a texture
+            // that starts undefined replaces the contents, later ones keep
+            // what they don't write.
             let load = self.load(index, *w, None, false);
             out.push(Touch {
                 access: *w,
@@ -394,6 +395,14 @@ impl Compiler<'_> {
             };
             let rname = r.name.clone();
             let d = texture(r).clone();
+            if t.write && matches!(r.lifetime, Lifetime::Previous(_)) {
+                self.error(
+                    "E0212",
+                    format!(
+                        "pass `{name}` writes `{rname}`, the last frame's, which passes only read"
+                    ),
+                );
+            }
             match t.slot {
                 Slot::Write(_) if !d.format.storage() => {
                     self.error(
@@ -588,14 +597,15 @@ impl Compiler<'_> {
         }
     }
 
-    /// E0207: transient subresources are written before they are read.
+    /// E0207: subresources that start the frame undefined are written before
+    /// they are read.
     fn check_initialization(&mut self, touches: &[Vec<Touch>]) {
         let mut written: Vec<Cell> = Vec::new();
         let mut reported: Vec<(usize, ResourceId)> = Vec::new();
         for (index, ts) in touches.iter().enumerate() {
             for t in ts {
                 let r = self.resource(t.access.resource);
-                if !t.read || r.lifetime != Lifetime::Transient {
+                if !t.read || !r.lifetime.starts_undefined() {
                     continue;
                 }
                 if self.cells(t.access).iter().all(|c| written.contains(c))
@@ -617,7 +627,12 @@ impl Compiler<'_> {
                     "E0207",
                     format!("pass `{name}` reads `{rname}` before any pass writes it this frame"),
                 )
-                .note(format!("`{rname}` is transient"));
+                .note(match r.lifetime {
+                    Lifetime::History { .. } => format!(
+                        "`{rname}` is this frame's; `{rname}.previous` holds the last frame's"
+                    ),
+                    _ => format!("`{rname}` is transient"),
+                });
                 diagnostic = match later {
                     Some(writer) => diagnostic
                         .note(format!("pass `{writer}` writes `{rname}` but runs later"))
@@ -713,6 +728,20 @@ pub fn compile_located(
                 "E0212",
                 format!(
                     "texture `{}` has format `swapchain`, which only engine images have",
+                    r.name
+                ),
+            );
+        }
+        if let Lifetime::Previous(of) = r.lifetime
+            && !graph
+                .resources
+                .get(of.0 as usize)
+                .is_some_and(|h| matches!(h.lifetime, Lifetime::History { .. }) && h.kind == r.kind)
+        {
+            c.error(
+                "E0107",
+                format!(
+                    "`{}` is the last frame of a resource that keeps none like it",
                     r.name
                 ),
             );

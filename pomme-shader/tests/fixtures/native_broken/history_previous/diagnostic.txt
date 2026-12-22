@@ -1,0 +1,6 @@
+error[E0107]: pass `draw` reads `light.previous`, but `light` keeps no last frame
+  --> pomme-shader.toml:19:10
+   |
+19 | reads = ["light.previous"]
+   |          ^^^^^^^^^^^^^^^^
+help: set `history = true` in `[resources.light]`

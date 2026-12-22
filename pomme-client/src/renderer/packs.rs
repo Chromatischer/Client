@@ -449,8 +449,8 @@ impl Packs {
     /// [`Self::take_drawing`] took, which is short of memory for its own:
     /// the pack under the class view's, the class view's, and those of the
     /// build an edited pack's new one takes over from. Each makes its again
-    /// if it draws again, and none has contents a later frame reads: a
-    /// native pack's textures last one frame.
+    /// if it draws again, and what it kept from frame to frame then starts
+    /// over, as in its first frame.
     pub fn free_textures(&mut self, device: &backend::Device) {
         let mut idle = self
             .natives_mut()
@@ -465,6 +465,14 @@ impl Packs {
         device.wait_idle();
         for graphs in idle {
             graphs.free_textures(device);
+        }
+    }
+
+    /// The world is gone, and the GPU done with it: what native packs kept
+    /// from frame to frame starts over.
+    pub fn reset(&mut self) {
+        for pack in self.natives_mut() {
+            pack.reset();
         }
     }
 

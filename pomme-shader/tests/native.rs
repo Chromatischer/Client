@@ -541,6 +541,135 @@ fn manifest_limits_and_ranges_are_checked() {
     assert_eq!(found, ["E0103", "E0703"]);
 }
 
+/// The history fixture pack: each history texture is two resources, the
+/// last frame's read under `<name>_previous`, its first write clears it, and
+/// the persistent texture keeps what a pass doesn't write.
+#[test]
+fn the_history_fixture_pack_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/ingame/fixtures/shaderpacks/pomme_history");
+    let source = FolderSource::open(&path).expect("the fixture opens");
+    let pack = native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)));
+    let graph = &pack.graph;
+    let resource = |name: &str| {
+        let index = graph.resources.iter().position(|r| r.name == name);
+        ResourceId(index.unwrap_or_else(|| panic!("no `{name}`")) as u32)
+    };
+    let distance = resource("distance");
+    let far = ClearValue::Color([-1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(
+        graph.resource(distance).lifetime,
+        Lifetime::History { clear: far }
+    );
+    let previous = resource("distance.previous");
+    assert_eq!(
+        graph.resource(previous).lifetime,
+        Lifetime::Previous(distance)
+    );
+    let accumulate = pass(graph, "accumulate");
+    assert_eq!(accumulate.reads[3], Access::whole(previous));
+    assert_eq!(accumulate.color[0].load, None);
+    assert_eq!(accumulate.color[1].load, Some(Load::Clear(far)));
+    assert!(matches!(
+        graph.resource(resource("strip")).lifetime,
+        Lifetime::Persistent { .. }
+    ));
+}
+
+/// Names that end in `.previous` but aren't a last frame say why: each case
+/// is an access, whether it writes, and its code, message and help.
+#[test]
+fn last_frames_that_do_not_exist_are_explained() {
+    let texture = |name: &str, keys: &str| {
+        format!(
+            "[resources.{name}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n{keys}\n"
+        )
+    };
+    let resources = texture("light", "history = true") + &texture("plain", "");
+    for (name, write, code, message, help) in [
+        (
+            "light.previous.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `light.previous.previous`, but `light` keeps only one last frame",
+            "read `light.previous`,",
+        ),
+        (
+            "pomme:scene.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `pomme:scene.previous`, but the engine's images keep no last frame",
+            "copy `pomme:scene` into",
+        ),
+        (
+            "plain.previous",
+            false,
+            "E0107",
+            "pass `draw` reads `plain.previous`, but `plain` keeps no last frame",
+            "set `history = true` in `[resources.plain]`",
+        ),
+        (
+            "plain.previous",
+            true,
+            "E0212",
+            "pass `draw` writes `plain.previous`, but a last frame is only read",
+            "write `plain`",
+        ),
+        (
+            "light.previous.previous",
+            true,
+            "E0212",
+            "pass `draw` writes `light.previous.previous`, but a last frame is only read",
+            "write `light`",
+        ),
+    ] {
+        let color = "color = [\"output\"]";
+        // The first read makes the scene a resource of the graph.
+        let accesses = if write {
+            format!("color = [\"{name}\"]")
+        } else {
+            format!("reads = [\"pomme:scene\", \"{name}\"]\n{color}")
+        };
+        let manifest = format!("{HEADER}{resources}{}", DRAW.replace(color, &accesses));
+        let source = memory(&[("pomme-shader.toml", &manifest), ("src/main.wgsl", OK)]);
+        let found = native::build(&source).expect_err(name);
+        assert_eq!(found[0].code, code, "{name}");
+        assert_eq!(found[0].message, message);
+        let rendered = native::render(&found, &source);
+        assert!(rendered.contains(&format!("help: {help}")), "{rendered}");
+    }
+}
+
+/// `pack::pass` has one item per name, last frames included.
+#[test]
+fn a_last_frame_shares_no_name() {
+    let texture = |name: &str, keys: &str| {
+        format!(
+            "[resources.{name}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n{keys}\n"
+        )
+    };
+    let other = texture("light_previous", "");
+    let kept = texture("light", "history = true");
+    assert_eq!(codes(&format!("{kept}{other}{DRAW}"), OK), ["E0108"]);
+    assert_eq!(codes(&format!("{other}{kept}{DRAW}"), OK), ["E0108"]);
+    // Without history there is no such item.
+    let plain = texture("light", "");
+    assert_eq!(codes(&format!("{plain}{other}{DRAW}"), OK), [""; 0]);
+}
+
+/// A history resource counts as the two textures it is.
+#[test]
+fn history_resources_count_twice() {
+    let many: String = (0..64)
+        .map(|i| {
+            format!(
+                "[resources.h{i}]\nkind = \"texture\"\nformat = \"r8unorm\"\nsize = [1, 1]\nhistory = true\n"
+            )
+        })
+        .collect();
+    assert_eq!(codes(&format!("{many}{DRAW}"), OK), ["E0703"]);
+}
+
 /// The geometry fixture pack: a depth-only geometry pass, geometry passes
 /// into a G-buffer, over the pack's depth and over `pomme:depth`, sampling
 /// the first's depth, then a full-screen pass over the results.

@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use pomme_shader::catalog::View;
 use pomme_shader::source::{FolderSource, PackSource};
 
 use super::clock::Moment;
@@ -21,6 +22,8 @@ pub fn is_native(path: &Path) -> bool {
 pub struct NativePack {
     pub name: String,
     graphs: PackGraphs,
+    /// The camera of the last frame it drew, if the next one follows it.
+    last_view: Option<View>,
 }
 
 impl NativePack {
@@ -38,6 +41,7 @@ impl NativePack {
         Ok(Self {
             name: format!("{} {}", pack.name, pack.version),
             graphs,
+            last_view: None,
         })
     }
 
@@ -73,13 +77,19 @@ impl NativePack {
 
     /// What this frame's shaders read: `in_flight` names the frame's
     /// uniform buffers, `size` the render and output size, `moment` the
-    /// time and `view` the camera.
+    /// time and `view` the camera, which this gives the last frame's too:
+    /// its own where the pack starts over, as its first frame does and the
+    /// next after its textures were freed.
     pub fn frame(
+        &mut self,
         in_flight: usize,
         size: [u32; 2],
         moment: Moment,
-        view: pomme_shader::catalog::View,
+        mut view: View,
     ) -> ShaderFrame {
+        let last = self.last_view.filter(|_| self.graphs.has_textures());
+        view.follow(last.as_ref());
+        self.last_view = Some(view);
         ShaderFrame {
             in_flight,
             screen: size,
@@ -89,6 +99,13 @@ impl NativePack {
             index: moment.index,
             view,
         }
+    }
+
+    /// The world the pack drew is gone, and the GPU done with it: what it
+    /// kept from frame to frame starts over.
+    pub fn reset(&mut self) {
+        self.graphs.reset();
+        self.last_view = None;
     }
 
     /// Whether the pack's textures can be made at frame size `size`.

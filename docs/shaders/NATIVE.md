@@ -21,9 +21,9 @@ particles again with the pack's own WGSL, into the pack's textures;
 drew and its depth, and write the pack's textures; and a **present** pass
 becomes the frame. The hand, outlines, post effects and the GUI then draw
 over it as they do without a pack. Pack options, shadow and hand views,
-the sky, items and history resources are part of the format but not run
-yet; a manifest that uses them is refused with `E0102`, `E0106` or `E0107`,
-saying what brings them.
+the sky and items are part of the format but not run yet; a manifest that
+uses them is refused with `E0102`, `E0106` or `E0107`, saying what brings
+them.
 
 ## Manifest
 
@@ -41,6 +41,8 @@ size = "screen / 2"          # "screen", "output", an expression, or [width, hei
 mips = 1                     # 1 to 16, or "full" for a fixed size; optional
 clear = [0.0, 0.0, 0.0, 0.0] # optional: the first pass drawing into it each
                              # frame clears it to this; a depth for depth32float
+history = true               # optional: keep the last frame's contents, read as
+                             # "bright.previous"; or persistent = true (see below)
 
 [programs.gbuffer]           # what geometry passes draw with
 module = "src/gbuffer.wgsl"
@@ -95,20 +97,65 @@ Formats: `r8unorm`, `rg8unorm`, `rgba8unorm`, `rgba16unorm`,
 writes only `rgba8unorm`, `rgba16float`, `r32float`, `rg32float` and
 `rgba32float`, which every device can store without extensions.
 
-Every resource is transient: undefined when the frame starts, kept while a
-later pass reads it. A target's first write in the frame clears it to its
-`clear`, or else discards what was there, except a geometry pass's, which
-may not cover it: that clears color to zero and depth to the far plane, 1.
-A later write keeps it.
+A resource is transient unless its declaration says otherwise: undefined
+when the frame starts, kept while a later pass reads it. A target's first
+write in the frame clears it to its `clear`, or else discards what was
+there, except a geometry pass's, which may not cover it: that clears color
+to zero and depth to the far plane, 1. A later write keeps it.
+
+### Resources carried between frames
+
+`history = true` keeps two textures that take turns. A pass writes the
+resource under its name, which is undefined until then as a transient is;
+a pass that reads `<name>.previous` samples what the last frame left in it,
+and imports it from `pack::pass` as `<name>_previous`. Nothing writes the
+last frame's. A mip no pass writes this frame holds something older.
+
+`persistent = true` keeps one texture. Every frame goes on from what the
+last left: a write keeps what it doesn't cover, and passes may read it
+before any writes it.
+
+Before the pack's first frame, both hold their `clear`, or else zero, or
+the far plane for `depth32float`. They start over from it:
+
+- when the pack is selected again, or an edit of it draws its first frame;
+- when the world changes: another dimension or server, or F3+A;
+- when the window changes size, also those of a fixed size;
+- when the pack draws again after its textures were freed to make room (see
+  below), as the last good build's may be while its next one is tried.
+
+The camera starts over with them. A pack that keeps a sample count in a
+history texture's alpha, or clears it to a value nothing else has, so needs
+no other sign that there is no history. A persistent texture's `clear` is
+only that: no pass clears it.
+
+`pomme::view` has the last frame's camera:
+
+```wgsl
+#import pomme::samplers::linear_clamp
+#import pomme::view::{view, unproject, reproject}
+#import pack::pass::{depth, light_previous}
+
+fn last(uv: vec2f, pixel: vec2i) -> vec4f {
+    // A still surface's place in the last frame.
+    let place = reproject(unproject(uv, textureLoad(depth, pixel, 0)));
+    return textureSampleLevel(light_previous, linear_clamp, place.xy, 0.0);
+}
+```
+
+A frame the pack doesn't draw, such as one under a main menu, isn't a last
+frame: history and the last camera stay as the pack's own last frame left
+them. `tests/ingame/fixtures/shaderpacks/pomme_history` accumulates a noisy
+image this way.
 
 `mips = "full"` needs a fixed size: on a texture sized by the frame, the
 chain's length changes with the window, and filling it needs `mips` passes,
 which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
-Limits: 128 resources, 128 passes and 128 programs, 16 reads (in a geometry
-pass, less the textures its classes sample themselves: one, their own
-texture, so 15) and 4 writes
+Limits: 128 resources, a history resource counting as two, 128 passes and
+128 programs, 16 reads (in a geometry pass, less the textures its classes
+sample themselves: one, their own texture, so 15) and 4 writes
 a pass, 32 `draw` selectors a geometry pass and 256 class draws in all
 geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
 at most 65,535 workgroups per axis a dispatch. A pass can't be named
@@ -210,7 +257,7 @@ The catalog:
 | `pomme::color` | `srgb_to_linear`, `linear_to_srgb`, `luminance` |
 | `pomme::fullscreen` | `Input`: `frag` (pixel centre) and `uv` ((0, 0) at the top left); not in geometry passes |
 | `pomme::pass` | `target_size()`: the pass's first target, or a compute pass's first write; not in geometry passes |
-| `pomme::view` | `view`: `view_projection` and its inverse, `eye`, `origin`, `near`, `far`; `unproject(uv, depth)`, a pixel's eye-relative position |
+| `pomme::view` | `view`: `view_projection` and its inverse, `eye`, `origin`, `near`, `far`, and since the last frame `previous_view_projection` and the eye's `motion`; `unproject(uv, depth)`, a pixel's eye-relative position; `reproject(position)`, where the last frame saw a still point, as uv and depth |
 | `pomme::geometry` | geometry passes only: `Vertex`, `Surface`, `project`, `sample_albedo`, `cutout`, the `CLASS_*`, `FLAG_FLUID`, `STATE_NONE` and `SPRITE_NONE` constants |
 
 Positions in geometry passes are eye-relative world space: a point's world
@@ -242,13 +289,17 @@ turns it on or off:
 - **A pass**: bypassed, it draws, dispatches or copies nothing. A texture it
   draws into then holds its clear or what earlier passes drew; one it
   writes or copies into holds what it last held, which is anything if it
-  never ran. With a resource shown, Right shows it as it stands after this
+  never ran. A history resource that nothing else writes so loses its
+  history: drawn into, it is its clear, or empty, from then on; written or copied
+  into, its two textures take turns with what they last held. With a resource shown, Right shows it as it stands after this
   pass, and Left as the present pass finds it. A render pass that several
   passes share is shown whole; the label names the pass it ends with.
 - **A resource**: shown in place of the frame the pack presents, texel by
   texel, values 0 to 1 as black to white. Left and Right change the mip,
   Page Up and Page Down the channel. A depth shows as distance from the
-  eye, white from 64 blocks. NaN and infinity show magenta.
+  eye, white from 64 blocks. NaN and infinity show magenta. A persistent
+  resource and the last frame of a history one, `<name>.previous`, show
+  what the last frame left also before any pass uses them.
 
 The class view, the passes and the resources are native packs' only: with an
 Iris pack drawing, the panel says so, a view asked for is refused, and the
@@ -267,8 +318,9 @@ pack's first frame, and again when the window changes size. A pack whose
 textures would not fit the GPU memory that is free is refused before they are
 made, where the driver reports its budget. When memory is short, the sets of
 packs that aren't drawing are freed first, such as that of the build an edit
-replaces, and made again if their pack draws again. The set of the pack that
-draws is never freed to make room.
+replaces, and made again if their pack draws again, without the contents a
+history or persistent resource held. The set of the pack that draws is never
+freed to make room. A history resource takes the memory of two textures.
 
 ## Diagnostics
 
@@ -287,7 +339,7 @@ draws is never freed to make room.
 | E0112 | a path leaves the pack |
 | E0207 | a pass reads a texture before any pass writes it this frame |
 | E0211 | a pass reads and writes the same mip of a texture |
-| E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image |
+| E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image or the last frame's texture |
 | E0214 | a mip is out of range; `pomme:depth` has only mip 0 |
 | E0215 | the color targets of one pass differ in size, or follow the frame with sizes written differently (`screen / 2` and `screen * 0.5`) |
 | E0217 | a pass samples the depth it tests |

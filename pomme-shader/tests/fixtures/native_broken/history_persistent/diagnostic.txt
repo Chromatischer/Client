@@ -1,0 +1,5 @@
+error[E0106]: a resource is `history` or `persistent`, not both: a history texture already keeps the last frame's contents
+  --> pomme-shader.toml:15:14
+   |
+15 | persistent = true
+   |              ^^^^

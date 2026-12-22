@@ -104,11 +104,35 @@ pub struct View {
     pub near: f32,
     pub origin: [i32; 3],
     pub far: f32,
+    /// [`Self::follow`] sets this and `motion`.
+    pub previous_view_projection: [f32; 16],
+    pub motion: [f32; 3],
 }
 
 impl View {
+    /// Fills in how the camera moved since `last`, the view of the last
+    /// frame drawn, or that it didn't if there is none.
+    pub fn follow(&mut self, last: Option<&Self>) {
+        let last = last.copied().unwrap_or(*self);
+        // Whole blocks first: `f32` can't hold far coordinates exactly.
+        self.motion = std::array::from_fn(|i| {
+            (i64::from(self.origin[i]) - i64::from(last.origin[i])) as f32
+                + (self.eye[i] - last.eye[i])
+        });
+        // The last matrix after a translation by `motion`, which takes
+        // positions relative to this eye to the last one's.
+        let m = last.view_projection;
+        self.previous_view_projection = m;
+        for row in 0..4 {
+            self.previous_view_projection[12 + row] = m[row] * self.motion[0]
+                + m[4 + row] * self.motion[1]
+                + m[8 + row] * self.motion[2]
+                + m[12 + row];
+        }
+    }
+
     /// Bytes of the uniform block.
-    pub const SIZE: usize = 160;
+    pub const SIZE: usize = 240;
 
     /// The uniform block's bytes.
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -121,7 +145,9 @@ impl View {
             .chain([&self.near])
             .map(|f| f.to_bits())
             .chain(self.origin.iter().map(|i| *i as u32))
-            .chain([self.far.to_bits()]);
+            .chain([self.far.to_bits()])
+            .chain(self.previous_view_projection.map(f32::to_bits))
+            .chain(self.motion.map(f32::to_bits));
         for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *chunk = word.to_le_bytes();
         }
@@ -210,17 +236,53 @@ mod tests {
                 ("eye", 128),
                 ("near", 140),
                 ("origin", 144),
-                ("far", 156)
+                ("far", 156),
+                ("previous_view_projection", 160),
+                ("motion", 224)
             ]
         );
         let bytes = View {
             origin: [-3, 0, 0],
             far: 2.0,
+            motion: [0.0, 0.0, 3.0],
             ..View::default()
         }
         .to_bytes();
         assert_eq!(bytes[144..148], (-3i32).to_le_bytes());
         assert_eq!(bytes[156..160], 2.0f32.to_le_bytes());
+        assert_eq!(bytes[232..236], 3.0f32.to_le_bytes());
+    }
+
+    /// A still point keeps its place in the last frame while the eye moves,
+    /// however far it is from the world's origin.
+    #[test]
+    fn the_last_view_follows_the_eye() {
+        // Clip space is eye space scaled, so clip positions are readable.
+        let mut m = [0.0; 16];
+        (m[0], m[5], m[10], m[15]) = (0.5, 0.25, 1.0, 1.0);
+        let last = View {
+            view_projection: m,
+            eye: [15.5, 0.0, 0.0],
+            origin: [30_000_000, 64, 0],
+            ..View::default()
+        };
+        let mut view = View {
+            eye: [0.25, 1.0, 0.0],
+            origin: [30_000_016, 64, 0],
+            ..last
+        };
+        view.follow(Some(&last));
+        assert_eq!(view.motion, [0.75, 1.0, 0.0]);
+        // The block 2 east of this eye was 2.75 east of the last.
+        let clip = |p: [f32; 3]| {
+            let m = view.previous_view_projection;
+            [0, 1].map(|row| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row])
+        };
+        assert_eq!(clip([2.0, -1.0, 0.0]), [2.75 * 0.5, 0.0]);
+
+        view.follow(None);
+        assert_eq!(view.motion, [0.0; 3]);
+        assert_eq!(view.previous_view_projection, view.view_projection);
     }
 
     /// `pomme::geometry`'s class constants are the classes' ids.

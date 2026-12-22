@@ -3,6 +3,12 @@
 //! by place among the graph's own textures: a buffer that keeps its
 //! contents has them whatever passes the last frame had.
 //!
+//! A history resource and its last frame are two textures of the same kind
+//! that change places after every frame that records: what one frame wrote
+//! as the resource, the next finds as its last frame. Every texture whose
+//! contents outlive the frame is cleared once it is made, so nothing reads
+//! what an evicted or resized one held.
+//!
 //! A texture outlives the frame even where its contents don't, so each mip's
 //! first barrier in a frame leaves the use the last frame left it in: that
 //! orders this frame's writes after the last frame's reads. Only a texture
@@ -10,10 +16,12 @@
 
 use pomme_shader::graph::{Use, exact_copy};
 use pomme_shader::ir::{
-    Format, FrameGraph, Lifetime, Mips, PassKind, Resource, ResourceId, ResourceKind, TextureDesc,
+    Access, ClearValue, Format, FrameGraph, Lifetime, Mips, PassKind, ResourceId, ResourceKind,
+    TextureDesc,
 };
 
 use super::plan::Plan;
+use super::texture_use;
 use crate::renderer::rhi::backend::{DeviceSpace, MemoryBudget};
 use crate::renderer::rhi::{self, backend};
 
@@ -22,8 +30,9 @@ struct Owned {
     texture: backend::Texture,
     format: backend::Format,
     size: [u32; 2],
-    /// It keeps its contents between frames.
-    kept: bool,
+    /// What it is cleared to once made, if it keeps its contents between
+    /// frames.
+    clear: Option<ClearValue>,
     /// The use the last frame left each mip in.
     uses: Vec<Use>,
 }
@@ -42,6 +51,10 @@ pub struct View {
 #[derive(Default)]
 pub struct Textures {
     owned: Vec<Owned>,
+    /// The places of each history resource and of its last frame.
+    history: Vec<(usize, usize)>,
+    /// Which of the two turns history resources take the next frame is.
+    turn: usize,
     /// The render and output sizes they were made for.
     made_for: Option<([u32; 2], [u32; 2])>,
     /// How many times they were made. A view made again can have a destroyed
@@ -64,6 +77,12 @@ impl Textures {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Which of its two textures each history resource is this frame, 0 or
+    /// 1: what names a view is good for one turn only.
+    pub fn turn(&self) -> usize {
+        self.turn
     }
 
     /// The whole of texture `index`.
@@ -134,10 +153,11 @@ impl Textures {
                 texture,
                 format: backend::texture_format(format),
                 size,
-                kept: kept(resource),
+                clear: kept(graph, ResourceId(index as u32)),
                 uses: vec![Use::Undefined; mips as usize],
             });
         }
+        self.history = history(graph);
         self.made_for = Some((screen, output));
         Ok(())
     }
@@ -179,7 +199,10 @@ impl Textures {
     /// Clears the textures just made whose contents the first frame may read
     /// as the last one's, as Iris clears every buffer it makes.
     pub fn clear_kept(&mut self, encoder: &backend::CommandEncoder) {
-        for o in self.owned.iter_mut().filter(|o| o.kept) {
+        for o in &mut self.owned {
+            let Some(clear) = o.clear else {
+                continue;
+            };
             if o.uses.iter().any(|u| *u != Use::Undefined) {
                 continue;
             }
@@ -188,27 +211,51 @@ impl Textures {
                 ..rhi::TextureRange::BASE
             };
             let texture = o.texture.handle();
+            let cleared = match clear {
+                ClearValue::Depth(_) => Use::DepthCopyDst,
+                ClearValue::Color(_) | ClearValue::EngineFog => Use::CopyDst,
+            };
             encoder.transition_textures(&[backend::TextureTransition {
                 range,
                 ..backend::TextureTransition::color(
                     texture,
                     rhi::TextureUse::Undefined,
-                    rhi::TextureUse::CopyDst,
+                    texture_use(cleared),
                 )
             }]);
-            encoder.clear_texture(texture, range, [0.0; 4]);
-            o.uses.fill(Use::CopyDst);
+            match clear {
+                ClearValue::Color(color) => encoder.clear_texture(texture, range, color),
+                ClearValue::Depth(depth) => encoder.clear_depth_range(texture, range, depth),
+                // No texture of a pack's is declared to clear to it.
+                ClearValue::EngineFog => encoder.clear_texture(texture, range, [0.0; 4]),
+            }
+            o.uses.fill(cleared);
         }
     }
 
     /// The frame `plan` was made for recorded: the next one starts where it
-    /// left the textures. `index` gives a resource's place among them.
+    /// left the textures, and what this one wrote of a history resource is
+    /// its last frame. `index` gives a resource's place among them.
     pub fn recorded(&mut self, plan: &Plan, index: &dyn Fn(ResourceId) -> Option<usize>) {
         for &(id, mip, usage) in &plan.owned_final {
             let owned = index(id).and_then(|i| self.owned.get_mut(i));
             if let Some(slot) = owned.and_then(|o| o.uses.get_mut(mip as usize)) {
                 *slot = usage;
             }
+        }
+        for &(current, last) in &self.history {
+            self.owned.swap(current, last);
+        }
+        if !self.history.is_empty() {
+            self.turn = 1 - self.turn;
+        }
+    }
+
+    /// Forgets what the textures keep between frames: the next frame clears
+    /// them as if just made. The GPU must be done with them.
+    pub fn reset(&mut self) {
+        for o in self.owned.iter_mut().filter(|o| o.clear.is_some()) {
+            o.uses.fill(Use::Undefined);
         }
     }
 
@@ -245,20 +292,60 @@ pub fn texture_format(format: Format) -> rhi::TextureFormat {
     }
 }
 
-/// Whether [`Textures::clear_kept`] clears a texture once it is made: a
-/// color one that keeps its contents between frames.
-fn kept(resource: &Resource) -> bool {
+/// What [`Textures::clear_kept`] clears texture `id` to once it is made, if
+/// it keeps its contents between frames. Iris clears no depth one.
+fn kept(graph: &FrameGraph, id: ResourceId) -> Option<ClearValue> {
+    let resource = graph.resource(id);
     let depth = matches!(&resource.kind, ResourceKind::Texture(d) if d.format.is_depth());
-    resource.lifetime == Lifetime::External && !depth
+    match resource.lifetime {
+        Lifetime::Transient => None,
+        Lifetime::External => (!depth).then_some(ClearValue::Color([0.0; 4])),
+        Lifetime::History { clear } | Lifetime::Persistent { clear } => Some(clear),
+        Lifetime::Previous(of) => match graph.resource(of).lifetime {
+            Lifetime::History { clear } => Some(clear),
+            // The compiler refuses the last frame of anything else.
+            _ => None,
+        },
+    }
 }
 
-/// What texture `id` is used for: by `graph`'s passes, and by the clear of
-/// one that keeps its contents.
+/// The places of `graph`'s history resources among its own textures, each
+/// with its last frame's.
+fn history(graph: &FrameGraph) -> Vec<(usize, usize)> {
+    let places = super::owned_places(graph);
+    (graph.resources.iter().zip(&places))
+        .filter_map(|(resource, last)| match resource.lifetime {
+            Lifetime::Previous(of) => Some((places[of.0 as usize]?, (*last)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The resources texture `id` is in turn: itself, and as a history
+/// resource or its last frame the other one.
+fn roles(graph: &FrameGraph, id: ResourceId) -> impl Iterator<Item = ResourceId> {
+    let other = match graph.resource(id).lifetime {
+        Lifetime::Previous(of) => Some(of),
+        _ => (0..graph.resources.len() as u32)
+            .map(ResourceId)
+            .find(|p| graph.resource(*p).lifetime == Lifetime::Previous(id)),
+    };
+    std::iter::once(id).chain(other)
+}
+
+/// What texture `id` is used for: by `graph`'s passes in each of its roles,
+/// and by the clear of one that keeps its contents.
 fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
     let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
-    if kept(graph.resource(id)) {
+    if kept(graph, id).is_some() {
         usage = usage | rhi::TextureUsages::COPY_DST;
     }
+    roles(graph, id).fold(usage, |usage, id| usage | pass_usages(graph, id))
+}
+
+/// What `graph`'s passes use resource `id` for.
+fn pass_usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
+    let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
     for pass in &graph.passes {
         let attached = pass
             .color
@@ -283,15 +370,16 @@ fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
     usage
 }
 
-/// Whether `graph` blits out of texture `id`, and into it: its copies that
-/// aren't exact.
+/// Whether `graph` blits out of texture `id`, and into it, in any of its
+/// roles: its copies that aren't exact.
 fn blits(graph: &FrameGraph, id: ResourceId) -> (bool, bool) {
     graph
         .passes
         .iter()
         .filter_map(|p| match p.kind {
             PassKind::Copy { from, to } if exact_copy(graph, from, to) != Some(true) => {
-                Some((from.resource == id, to.resource == id))
+                let is = |a: Access| roles(graph, id).any(|id| id == a.resource);
+                Some((is(from), is(to)))
             }
             _ => None,
         })
@@ -497,8 +585,10 @@ pub fn fits(
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::ir::{Access, Pass, Size};
+    use pomme_shader::graph::compile;
+    use pomme_shader::ir::{ColorTarget, DepthTarget, Load, Pass, Resource, Size};
 
+    use super::super::plan::{EngineMode, plan};
     use super::*;
 
     #[test]
@@ -547,6 +637,191 @@ mod tests {
             [(false, false), (false, false), (true, false), (false, true)]
         );
         assert!(usages(&graph, ResourceId(1)).contains(rhi::TextureUsages::COPY_DST));
+    }
+
+    const ZERO: ClearValue = ClearValue::Color([0.0; 4]);
+
+    fn resource(name: &str, format: Format, lifetime: Lifetime) -> Resource {
+        Resource {
+            name: name.to_owned(),
+            kind: ResourceKind::Texture(TextureDesc::screen(format)),
+            lifetime,
+        }
+    }
+
+    /// A pass drawing into the history texture over its last frame and the
+    /// persistent texture, after `first` engine images.
+    fn accumulating(first: u32) -> FrameGraph {
+        let id = |i| ResourceId(first + i);
+        let draw = |name: &str, reads: &[u32], target| Pass {
+            reads: reads.iter().map(|r| Access::whole(id(*r))).collect(),
+            color: vec![ColorTarget {
+                target: Access::base(id(target)),
+                load: None,
+                blends: false,
+            }],
+            ..Pass::engine(name)
+        };
+        let mut resources: Vec<_> = (0..first)
+            .map(|i| Resource {
+                name: format!("engine:{i}"),
+                kind: ResourceKind::Engine {
+                    name: i.to_string(),
+                    desc: TextureDesc::screen(Format::Rgba8Unorm),
+                },
+                lifetime: Lifetime::External,
+            })
+            .collect();
+        let color = Format::Rgba16Float;
+        resources.extend([
+            resource("light", color, Lifetime::History { clear: ZERO }),
+            resource("light.previous", color, Lifetime::Previous(id(0))),
+            resource("exposure", color, Lifetime::Persistent { clear: ZERO }),
+        ]);
+        FrameGraph {
+            resources,
+            passes: vec![
+                draw("accumulate", &[1, 2], 0),
+                draw("adapt", &[0], 2),
+                // One more read, so the frame doesn't end in the first's use.
+                draw("again", &[0], 2),
+            ],
+            ..FrameGraph::default()
+        }
+    }
+
+    /// The set as [`Textures::prepare`] and [`Textures::clear_kept`] leave
+    /// it for `graph`, without a GPU.
+    fn made(graph: &FrameGraph) -> Textures {
+        let owned = (0..graph.resources.len() as u32)
+            .map(ResourceId)
+            .filter(|id| matches!(graph.resource(*id).kind, ResourceKind::Texture(_)))
+            .map(|id| Owned {
+                texture: backend::Texture::default(),
+                format: backend::Format::default(),
+                size: [1, 1],
+                clear: kept(graph, id),
+                uses: vec![Use::CopyDst],
+            });
+        Textures {
+            owned: owned.collect(),
+            history: history(graph),
+            ..Textures::default()
+        }
+    }
+
+    /// Records a frame of `graph` over `textures`.
+    fn record(textures: &mut Textures, graph: &FrameGraph) {
+        let compiled = compile(graph).expect("the graph compiles");
+        let plan = plan(graph, &compiled, &|_| Some(EngineMode::Render)).expect("it plans");
+        let places = super::super::owned_places(graph);
+        textures.recorded(&plan, &|id| places[id.0 as usize]);
+    }
+
+    /// Each frame reads the texture the frame before wrote, in the use that
+    /// frame left it in, also when another shape's executor recorded it,
+    /// whose graph numbers its resources differently.
+    #[test]
+    fn history_changes_places_across_executors() {
+        let graphs = [accumulating(0), accumulating(2)];
+        let mut textures = made(&graphs[0]);
+        assert_eq!(textures.history, [(0, 1)]);
+        assert!(textures.owned.iter().all(|o| o.clear == Some(ZERO)));
+        let entries = |textures: &Textures| [0, 1, 2].map(|place| textures.entry(place, 0));
+        record(&mut textures, &graphs[0]);
+        assert_eq!(textures.turn(), 1);
+        // The next frame writes the texture this one read, and reads the one
+        // it wrote and then sampled.
+        assert_eq!(
+            entries(&textures),
+            [Use::ShaderRead, Use::ShaderRead, Use::ColorAttachment]
+        );
+        textures.owned[0].uses = vec![Use::CopyDst];
+        record(&mut textures, &graphs[1]);
+        assert_eq!(textures.turn(), 0);
+        assert_eq!(
+            entries(&textures),
+            [Use::ShaderRead, Use::ShaderRead, Use::ColorAttachment]
+        );
+    }
+
+    #[test]
+    fn a_reset_clears_every_kept_texture_again() {
+        let mut graph = accumulating(0);
+        graph.resources.push(resource(
+            "scratch",
+            Format::Rgba16Float,
+            Lifetime::Transient,
+        ));
+        let mut textures = made(&graph);
+        textures.reset();
+        let entries = [0, 1, 2, 3].map(|place| textures.entry(place, 0));
+        // The first three wait for a clear; the last has nothing to forget.
+        let [undefined, copied] = [Use::Undefined, Use::CopyDst];
+        assert_eq!(entries, [undefined, undefined, undefined, copied]);
+    }
+
+    /// Without a history texture the turn stays, so bind groups do too.
+    #[test]
+    fn a_persistent_texture_takes_no_turns() {
+        let mut graph = accumulating(0);
+        graph.passes.remove(0);
+        graph.passes[0].reads.clear();
+        graph.passes.truncate(1);
+        graph.resources[0].lifetime = Lifetime::Transient;
+        graph.resources[1].lifetime = Lifetime::Transient;
+        let mut textures = made(&graph);
+        assert_eq!(textures.owned[0].clear, None);
+        record(&mut textures, &graph);
+        assert_eq!(textures.turn(), 0);
+        assert_eq!(textures.entry(2, 0), Use::ColorAttachment);
+    }
+
+    /// Depth history changes places in the uses a depth texture has, starts
+    /// from its own clear, and may be drawn into and read in either place.
+    #[test]
+    fn depth_history_changes_places() {
+        let far = ClearValue::Depth(1.0);
+        let depth = |name, lifetime| resource(name, Format::Depth32Float, lifetime);
+        let graph = FrameGraph {
+            resources: vec![
+                depth("depth", Lifetime::History { clear: far }),
+                depth("depth.previous", Lifetime::Previous(ResourceId(0))),
+            ],
+            passes: vec![Pass {
+                reads: vec![Access::whole(ResourceId(1))],
+                depth: Some(DepthTarget {
+                    target: Access::base(ResourceId(0)),
+                    test: true,
+                    write: true,
+                    load: Some(Load::Clear(far)),
+                }),
+                ..Pass::engine("draw")
+            }],
+            ..FrameGraph::default()
+        };
+        for id in [ResourceId(0), ResourceId(1)] {
+            assert_eq!(kept(&graph, id), Some(far));
+            let usage = usages(&graph, id);
+            assert!(usage.contains(rhi::TextureUsages::RENDER_ATTACHMENT));
+            assert!(usage.contains(rhi::TextureUsages::COPY_DST));
+        }
+        let mut textures = made(&graph);
+        record(&mut textures, &graph);
+        assert_eq!(textures.entry(1, 0), Use::DepthAttachment);
+        assert_eq!(textures.entry(0, 0), Use::DepthRead);
+    }
+
+    /// A history resource's two textures both count towards the memory a
+    /// pack needs.
+    #[test]
+    fn history_counts_twice() {
+        let graph = accumulating(2);
+        assert_eq!(
+            texture_bytes(&graph, [10, 10], [10, 10]),
+            [10 * 10 * 8; 3],
+            "light, its last frame and exposure"
+        );
     }
 
     #[test]

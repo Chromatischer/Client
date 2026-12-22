@@ -4,7 +4,8 @@
 //!
 //! A resource is either the engine's own image, which it binds every frame,
 //! or a texture the graph owns, which the executor allocates; its
-//! [`Lifetime`] says whether its contents outlive the frame. A pass is
+//! [`Lifetime`] says whether its contents outlive the frame, and a history
+//! texture's last frame is a resource of its own. A pass is
 //! engine work run by name, which the engine records and the graph only
 //! knows the accesses of, or a shader pass, a copy, that the executor
 //! records itself from the graph's [`ShaderModule`]s. A geometry pass draws
@@ -43,7 +44,7 @@ pub struct Resource {
     pub lifetime: Lifetime,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ResourceKind {
     /// Allocated by whoever runs the graph.
     Texture(TextureDesc),
@@ -264,7 +265,7 @@ impl SizeExpr {
 }
 
 /// Whether a resource's contents outlive the frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lifetime {
     /// Undefined until a pass writes it this frame, and kept only while a
     /// later pass reads it, such as the frame's depth.
@@ -272,6 +273,23 @@ pub enum Lifetime {
     /// Kept after every pass that writes it: the engine uses it after the
     /// frame, as it presents the swapchain image.
     External,
+    /// Undefined until a pass writes it this frame, as [`Self::Transient`],
+    /// and kept for the next frame, which reads it as the resource's
+    /// [`Self::Previous`]. `clear` is what the frame before the first holds.
+    History { clear: ClearValue },
+    /// What the frame before left in this [`Self::History`] resource, which
+    /// has the same description. Passes only read it.
+    Previous(ResourceId),
+    /// One texture every frame reads and writes, `clear` before the first.
+    Persistent { clear: ClearValue },
+}
+
+impl Lifetime {
+    /// Whether each frame starts without contents, so a pass writes before
+    /// any reads and the first write replaces everything.
+    pub fn starts_undefined(self) -> bool {
+        matches!(self, Self::Transient | Self::History { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -491,8 +509,9 @@ impl Access {
 pub struct ColorTarget {
     /// `mip` and `layer` are always set.
     pub target: Access,
-    /// `None` lets the compiler decide: a transient's first write discards,
-    /// later ones keep.
+    /// `None` lets the compiler decide: the first write of a resource that
+    /// [starts undefined](Lifetime::starts_undefined) discards, later ones
+    /// keep.
     pub load: Option<Load>,
     /// The pass blends onto what is there, so it reads the target.
     pub blends: bool,

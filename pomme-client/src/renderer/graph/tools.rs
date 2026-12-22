@@ -192,7 +192,11 @@ impl Tools {
         frame: &ShaderFrame,
     ) -> Option<Target> {
         let request = self.view.clone()?;
-        let target = resolve(graph, plan, &request, images).and_then(|found| {
+        let entry = |image: ResourceId, mip| {
+            let (place, _) = images[image.0 as usize].owned?;
+            Some(textures.entry(place, mip))
+        };
+        let target = resolve(graph, plan, &request, images, &entry).and_then(|found| {
             let swapchain = swapchain_format(graph, images)?;
             let view = match &mut self.gpu {
                 Some(view) => view,
@@ -302,11 +306,14 @@ struct Found {
     shown: Shown,
 }
 
+/// Finds what `request` shows; `entry` gives the use a mip of a graph-owned
+/// texture starts the frame in.
 fn resolve(
     graph: &FrameGraph,
     plan: &Plan,
     request: &ViewRequest,
     images: &[Image],
+    entry: &dyn Fn(ResourceId, u32) -> Option<Use>,
 ) -> Result<Found, String> {
     let name = &request.resource;
     let index = graph
@@ -326,12 +333,18 @@ fn resolve(
         ));
     }
     let after = copy_after(plan, request.after.as_deref())?;
-    let current = use_after(plan, after, image, request.mip).ok_or_else(|| {
-        format!(
-            "nothing has written `{name}` yet after pass `{}`",
-            plan.passes[after].name
-        )
-    })?;
+    let current = use_after(plan, after, image, request.mip)
+        .or_else(|| {
+            // It holds the last frame's contents before any pass uses it.
+            let kept = !graph.resources[index].lifetime.starts_undefined();
+            kept.then(|| entry(image, request.mip)).flatten()
+        })
+        .ok_or_else(|| {
+            format!(
+                "nothing has written `{name}` yet after pass `{}`",
+                plan.passes[after].name
+            )
+        })?;
     Ok(Found {
         image,
         mip: request.mip,
@@ -674,6 +687,9 @@ mod tests {
         test(frame, &images);
     }
 
+    /// No texture kept from the frame before.
+    const NONE: fn(ResourceId, u32) -> Option<Use> = |_, _| None;
+
     fn request(resource: &str, after: Option<&str>) -> ViewRequest {
         ViewRequest {
             resource: resource.to_owned(),
@@ -719,7 +735,8 @@ mod tests {
     #[test]
     fn a_view_finds_the_use_its_resource_is_in() {
         with_frame("pomme_native", |frame, images| {
-            let find = |request: &ViewRequest| resolve(&frame.graph, &frame.plan, request, images);
+            let find =
+                |request: &ViewRequest| resolve(&frame.graph, &frame.plan, request, images, &NONE);
             let name = |at: usize| frame.plan.passes[at].name.as_str();
             // At the end `combine` has sampled the blur and drawn `final`.
             let blurred = find(&request("blurred", None)).expect("shown");
@@ -741,11 +758,30 @@ mod tests {
         });
     }
 
+    /// What outlives the frame shows before any pass uses it, in the use the
+    /// last frame left it in; this frame's history texture doesn't, whatever
+    /// is still in it.
+    #[test]
+    fn kept_contents_show_from_the_frames_start() {
+        with_frame("pomme_history", |frame, images| {
+            let entry = |_, _| Some(Use::ColorAttachment);
+            let find = |resource: &str| {
+                let request = request(resource, Some("noise"));
+                resolve(&frame.graph, &frame.plan, &request, images, &entry)
+            };
+            for name in ["average.previous", "strip"] {
+                let found = find(name).expect("shown");
+                assert_eq!(found.current, Use::ColorAttachment, "{name}");
+            }
+            assert!(find("average").is_err());
+        });
+    }
+
     #[test]
     fn a_view_after_a_shared_render_pass_waits_for_its_end() {
         with_frame("pomme_native", |frame, images| {
             let depth = request("pomme:depth", Some("sky"));
-            let depth = resolve(&frame.graph, &frame.plan, &depth, images).expect("shown");
+            let depth = resolve(&frame.graph, &frame.plan, &depth, images, &NONE).expect("shown");
             let after = &frame.plan.passes[depth.after];
             let group = |p: &super::super::plan::PassPlan| p.group.map(|(g, _)| g);
             let sky = frame.plan.passes.iter().find(|p| p.name == "sky");
@@ -775,11 +811,16 @@ mod tests {
     #[test]
     fn a_view_that_cant_show_says_why() {
         with_frame("pomme_native", |frame, images| {
-            let refused =
-                |request: ViewRequest| match resolve(&frame.graph, &frame.plan, &request, images) {
-                    Ok(_) => panic!("{request:?} shows"),
-                    Err(e) => e,
-                };
+            let refused = |request: ViewRequest| match resolve(
+                &frame.graph,
+                &frame.plan,
+                &request,
+                images,
+                &NONE,
+            ) {
+                Ok(_) => panic!("{request:?} shows"),
+                Err(e) => e,
+            };
             assert_eq!(
                 refused(request("no_such", None)),
                 "the frame has no resource `no_such`"
