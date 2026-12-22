@@ -220,7 +220,7 @@ impl OwnPass {
             .color
             .iter()
             .map(|&place| {
-                let view = textures.mip(place, 0)?;
+                let view = textures.part(place, Some(0), None)?;
                 Some(rhi::backend::ColorAttachment {
                     texture: view.texture,
                     format: view.format,
@@ -229,7 +229,7 @@ impl OwnPass {
                 })
             })
             .collect::<Option<_>>()?;
-        let depth = textures.mip(program.depth?, 0)?;
+        let depth = textures.part(program.depth?, Some(0), None)?;
         let [width, height] = depth.size;
         Some(Self {
             color,

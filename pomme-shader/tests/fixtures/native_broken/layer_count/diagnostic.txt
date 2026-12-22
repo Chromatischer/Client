@@ -1,0 +1,5 @@
+error[E0703]: resource `shadow` has 64 layers; at most 16 are allowed
+  --> pomme-shader.toml:11:10
+   |
+11 | layers = 64
+   |          ^^

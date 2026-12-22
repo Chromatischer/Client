@@ -722,6 +722,7 @@ mod tests {
         assert!(pass(&plan, "distant").transitions.contains(&Transition {
             image: depth,
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
@@ -729,18 +730,21 @@ mod tests {
         assert!(composite.transitions.contains(&Transition {
             image: depth,
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: id(&graph, DISTANT_COLOR),
             mip: None,
+            layer: None,
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: id(&graph, DISTANT_DEPTH),
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
@@ -885,6 +889,7 @@ mod tests {
             assert!(pass(&plan, "accumulate").transitions.contains(&Transition {
                 image: previous,
                 mip: None,
+                layer: None,
                 from: From::Entry,
                 to: Use::ShaderRead,
             }));
@@ -893,7 +898,7 @@ mod tests {
             assert!(
                 plan.owned_final
                     .iter()
-                    .any(|(r, _, usage)| (*r, *usage) == (strip, Use::ShaderRead))
+                    .any(|(part, usage)| (part.resource, *usage) == (strip, Use::ShaderRead))
             );
         }
     }
@@ -965,6 +970,7 @@ mod tests {
                 .contains(&Transition {
                     image: swapchain,
                     mip: None,
+                    layer: None,
                     from: From::Use(Use::ColorAttachment),
                     to: Use::CopySrc,
                 })
@@ -974,6 +980,7 @@ mod tests {
         assert!(pass(&plan, "hand").transitions.contains(&Transition {
             image: id(&graph, DEPTH),
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
@@ -1026,6 +1033,7 @@ mod tests {
         assert!(pass(&plan, "light").transitions.contains(&Transition {
             image: id(&graph, DEPTH),
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));

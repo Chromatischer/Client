@@ -1,0 +1,5 @@
+error[E0214]: pass `near` selects layer 3 of `shadow`, which has 3 layers
+  --> pomme-shader.toml:19:1
+   |
+19 | [[pass]]
+   | ^^^^^^^^

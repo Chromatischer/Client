@@ -1,15 +1,15 @@
 //! What the executor records for a compiled graph, worked out once per
 //! build and without a GPU: the transitions before each pass, which passes
 //! share a render pass, each render pass's attachments, and the use each
-//! graph-owned mip ends the frame in.
+//! graph-owned mip and layer ends the frame in.
 //!
 //! Engine images have one mip and one layer; graph-owned textures are 2D
-//! with one layer and any number of mips.
+//! with any number of mips, or 2D arrays of depth layers with one mip.
 
 use pomme_shader::graph::{self, CompiledGraph, LoadOp, StoreOp, Use};
 use pomme_shader::ir::{
     Access, ClearValue, Dimension, Dispatch, FrameGraph, Mips, PassKind, ResourceId, ResourceKind,
-    ShaderId,
+    ShaderId, TextureDesc,
 };
 
 /// How an engine pass records.
@@ -33,12 +33,14 @@ pub enum From {
     Entry,
 }
 
-/// An image, or one mip of it, moving to `to` before a pass.
+/// An image, or one mip or layer of it, moving to `to` before a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub image: ResourceId,
     /// One mip, or all of them.
     pub mip: Option<u32>,
+    /// One layer, or all of them.
+    pub layer: Option<u32>,
     pub from: From,
     pub to: Use,
 }
@@ -64,6 +66,7 @@ pub enum Color {
 pub struct Attachment<T> {
     pub image: ResourceId,
     pub mip: u32,
+    pub layer: u32,
     pub load: Load<T>,
     pub store: StoreOp,
 }
@@ -124,9 +127,9 @@ pub struct Plan {
     pub groups: Vec<Group>,
     /// Each engine image the frame touches and the use it leaves it in.
     pub engine_final: Vec<(ResourceId, Use)>,
-    /// Each mip of a graph-owned texture the frame touches and the use it
-    /// leaves it in, which the next frame starts from.
-    pub owned_final: Vec<(ResourceId, u32, Use)>,
+    /// Each mip and layer of a graph-owned texture the frame touches and the
+    /// use it leaves it in, which the next frame starts from.
+    pub owned_final: Vec<(Access, Use)>,
 }
 
 /// Whether `usage` writes outside a render pass, so nothing but a barrier
@@ -161,9 +164,9 @@ pub fn plan(
                     resource.name
                 ));
             }
-            ResourceKind::Texture(desc) if desc.dimension != Dimension::D2 || desc.layers != 1 => {
+            ResourceKind::Texture(desc) if !shape_fits(desc) => {
                 return Err(format!(
-                    "texture `{}` of graph `{}` must be 2D with one layer",
+                    "texture `{}` of graph `{}` must be 2D with one layer, or a 2D array of depth layers with one mip",
                     resource.name, graph.label
                 ));
             }
@@ -173,8 +176,8 @@ pub fn plan(
 
     let mut passes: Vec<PassPlan> = Vec::new();
     let mut groups: Vec<Group> = Vec::new();
-    // The open group and the mips it draws into.
-    let mut open: Option<(usize, Vec<(ResourceId, u32)>)> = None;
+    // The open group and the mips and layers it draws into.
+    let mut open: Option<(usize, Vec<Access>)> = None;
     for cp in &compiled.passes {
         let pass = &graph.passes[cp.pass];
         let name = &pass.name;
@@ -203,6 +206,15 @@ pub fn plan(
                 (step, EngineMode::Commands)
             }
             PassKind::Copy { from, to } => {
+                let array = |a: &Access| {
+                    let desc = graph::texture(graph.resource(a.resource));
+                    desc.dimension == Dimension::D2Array
+                };
+                // Only layer 0 would be copied. No front end lowers one:
+                // packs can't copy depth, and arrays are depth.
+                if array(from) || array(to) {
+                    return Err(format!("copy `{name}` names a layered texture"));
+                }
                 // The compiler refuses other copies of depth and of 32-bit
                 // float textures, which a blit can't filter.
                 let exact = graph::exact_copy(graph, *from, *to)
@@ -241,18 +253,14 @@ pub fn plan(
                 (from != From::Use(to) || unordered_write(to)).then_some(Transition {
                     image: b.subresource.resource,
                     mip: b.subresource.mip,
+                    layer: b.subresource.layer,
                     from,
                     to,
                 })
             })
             .collect();
 
-        let images: Vec<(ResourceId, u32)> = cp
-            .color
-            .iter()
-            .chain(&cp.depth)
-            .map(|a| (a.target.resource, a.target.mip.unwrap_or(0)))
-            .collect();
+        let images: Vec<Access> = cp.color.iter().chain(&cp.depth).map(|a| a.target).collect();
         let continues = mode == EngineMode::Render
             && transitions.is_empty()
             && open.as_ref().is_some_and(|(_, t)| *t == images)
@@ -315,7 +323,7 @@ pub fn plan(
         .final_cells
         .iter()
         .filter(|(access, _)| owned(access.resource))
-        .map(|(access, usage)| (access.resource, access.mip.unwrap_or(0), attached(*usage)))
+        .map(|(access, usage)| (*access, attached(*usage)))
         .collect();
     Ok(Plan {
         passes,
@@ -323,6 +331,15 @@ pub fn plan(
         engine_final,
         owned_final,
     })
+}
+
+/// Whether the executor makes textures like `desc`.
+fn shape_fits(desc: &TextureDesc) -> bool {
+    match desc.dimension {
+        Dimension::D2 => desc.layers == 1,
+        Dimension::D2Array => desc.format.is_depth() && desc.mips == Mips::Count(1),
+        Dimension::Cube => false,
+    }
 }
 
 /// A color attachment's clear; a discarded one clears to anything.
@@ -354,6 +371,7 @@ fn attachment<T>(
     Ok(Attachment {
         image: ops.target.resource,
         mip: ops.target.mip.unwrap_or(0),
+        layer: ops.target.layer.unwrap_or(0),
         load: load(ops.load)
             .ok_or_else(|| format!("pass `{pass}` clears an attachment to the wrong kind"))?,
         store: ops.store,
@@ -363,9 +381,7 @@ fn attachment<T>(
 #[cfg(test)]
 mod tests {
     use pomme_shader::graph::compile;
-    use pomme_shader::ir::{
-        Access, ColorTarget, DepthTarget, Format, Lifetime, Pass, Resource, TextureDesc,
-    };
+    use pomme_shader::ir::{ColorTarget, DepthTarget, Format, Lifetime, Pass, Resource};
 
     use super::*;
 
@@ -516,12 +532,14 @@ mod tests {
         assert!(distant.transitions.contains(&Transition {
             image: ResourceId(1),
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthAttachment),
             to: Use::DepthRead,
         }));
         assert!(distant.transitions.contains(&Transition {
             image: ResourceId(2),
             mip: None,
+            layer: None,
             from: From::Entry,
             to: Use::ColorAttachment,
         }));
@@ -530,12 +548,14 @@ mod tests {
         assert!(composite.transitions.contains(&Transition {
             image: ResourceId(1),
             mip: None,
+            layer: None,
             from: From::Use(Use::DepthRead),
             to: Use::DepthAttachment,
         }));
         assert!(composite.transitions.contains(&Transition {
             image: ResourceId(2),
             mip: None,
+            layer: None,
             from: From::Use(Use::ColorAttachment),
             to: Use::ShaderRead,
         }));
@@ -563,6 +583,7 @@ mod tests {
             [Transition {
                 image: ResourceId(2),
                 mip: None,
+                layer: None,
                 from: From::Entry,
                 to: Use::ShaderRead,
             }]
@@ -597,6 +618,7 @@ mod tests {
             [Transition {
                 image: ResourceId(1),
                 mip: None,
+                layer: None,
                 from: From::Use(Use::DepthAttachment),
                 to: Use::DepthRead,
             }]
@@ -666,12 +688,14 @@ mod tests {
         assert!(shrink.contains(&Transition {
             image: ResourceId(0),
             mip: Some(0),
+            layer: None,
             from: From::Use(Use::ColorAttachment),
             to: Use::CopySrc,
         }));
         assert!(shrink.contains(&Transition {
             image: ResourceId(0),
             mip: Some(1),
+            layer: None,
             from: From::Entry,
             to: Use::CopyDst,
         }));
@@ -679,6 +703,7 @@ mod tests {
         assert!(combine.contains(&Transition {
             image: ResourceId(0),
             mip: Some(1),
+            layer: None,
             from: From::Use(Use::CopyDst),
             to: Use::ShaderRead,
         }));
@@ -692,9 +717,9 @@ mod tests {
         assert_eq!(
             plan.owned_final,
             [
-                (ResourceId(0), 0, Use::ShaderRead),
-                (ResourceId(0), 1, Use::ShaderRead),
-                (ResourceId(1), 0, Use::ColorAttachment),
+                (mip(0), Use::ShaderRead),
+                (mip(1), Use::ShaderRead),
+                (Access::base(ResourceId(1)), Use::ColorAttachment),
             ]
         );
         assert!(plan.engine_final.is_empty());
@@ -736,24 +761,120 @@ mod tests {
             plan.passes[pass].transitions.contains(&Transition {
                 image: ResourceId(image),
                 mip: None,
+                layer: None,
                 from: From::Use(usage),
                 to: usage,
             })
         };
         assert!(moved(1, 0, Use::StorageWrite));
         assert!(moved(3, 1, Use::CopyDst));
-        assert!(plan.owned_final.contains(&(ResourceId(1), 0, Use::CopyDst)));
+        let copied = (Access::base(ResourceId(1)), Use::CopyDst);
+        assert!(plan.owned_final.contains(&copied));
+    }
+
+    fn array(format: Format) -> Resource {
+        Resource {
+            name: "cascades".to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                dimension: Dimension::D2Array,
+                layers: 3,
+                ..TextureDesc::screen(format)
+            }),
+            lifetime: Lifetime::Transient,
+        }
+    }
+
+    /// Each layer of a depth array is its own attachment: passes into two
+    /// layers don't share a render pass, a pass can sample a layer while
+    /// another is still undrawn, and only the layers that moved move back
+    /// when the whole array is sampled.
+    #[test]
+    fn depth_layers_move_on_their_own() {
+        let layer = |layer: u32| Access {
+            layer: Some(layer),
+            ..Access::base(ResourceId(0))
+        };
+        let cascade = |name: &str, at: u32, load| Pass {
+            depth: Some(DepthTarget {
+                target: layer(at),
+                ..depth(0, true, load)
+            }),
+            ..Pass::engine(name)
+        };
+        let graph = FrameGraph {
+            resources: vec![array(Format::Depth32Float), owned("out", 1)],
+            passes: vec![
+                cascade("near", 0, CLEAR_DEPTH),
+                cascade("near_again", 0, KEEP),
+                cascade("middle", 1, CLEAR_DEPTH),
+                Pass {
+                    reads: vec![Access {
+                        mip: None,
+                        ..layer(0)
+                    }],
+                    color: vec![color(1, None)],
+                    ..cascade("far", 2, CLEAR_DEPTH)
+                },
+                Pass {
+                    reads: vec![Access::whole(ResourceId(0))],
+                    color: vec![color(1, None)],
+                    ..fullscreen("light")
+                },
+            ],
+            ..FrameGraph::default()
+        };
+        let plan = planned(&graph);
+        assert_eq!(opens(&plan), [true, false, true, true, true]);
+        let layers: Vec<Option<u32>> = plan
+            .groups
+            .iter()
+            .map(|g| g.depth.map(|d| d.layer))
+            .collect();
+        assert_eq!(layers, [Some(0), Some(1), Some(2), None]);
+        assert!(plan.groups[..3].iter().all(
+            |g| g.depth.map(|d| (d.load, d.store)) == Some((Load::Clear(1.0), StoreOp::Store))
+        ));
+        let moved = |pass: usize| -> Vec<Transition> {
+            plan.passes[pass]
+                .transitions
+                .iter()
+                .copied()
+                .filter(|t| t.image == ResourceId(0))
+                .collect()
+        };
+        let step = |layer: u32, from, to| Transition {
+            image: ResourceId(0),
+            mip: Some(0),
+            layer: Some(layer),
+            from,
+            to,
+        };
+        assert_eq!(moved(0), [step(0, From::Entry, Use::DepthAttachment)]);
+        assert_eq!(moved(1), []);
+        assert_eq!(moved(2), [step(1, From::Entry, Use::DepthAttachment)]);
+        let far = moved(3);
+        assert_eq!(far.len(), 2);
+        assert!(far.contains(&step(2, From::Entry, Use::DepthAttachment)));
+        let written = From::Use(Use::DepthAttachment);
+        assert!(far.contains(&step(0, written, Use::DepthRead)));
+        // Layer 0 is sampled already.
+        assert_eq!(
+            moved(4),
+            [
+                step(1, written, Use::DepthRead),
+                step(2, written, Use::DepthRead)
+            ]
+        );
+        assert_eq!(
+            plan.owned_final[..3],
+            [0, 1, 2].map(|l| (layer(l), Use::DepthRead))
+        );
     }
 
     #[test]
-    fn a_layered_graph_owned_texture_is_refused() {
-        let mut array = owned("cascades", 1);
-        if let ResourceKind::Texture(desc) = &mut array.kind {
-            desc.dimension = pomme_shader::ir::Dimension::D2Array;
-            desc.layers = 4;
-        }
+    fn only_depth_arrays_are_made() {
         let graph = FrameGraph {
-            resources: vec![array],
+            resources: vec![array(Format::Rgba16Float)],
             passes: vec![Pass {
                 color: vec![color(0, None)],
                 ..fullscreen("draw")
@@ -761,8 +882,37 @@ mod tests {
             ..FrameGraph::default()
         };
         let compiled = compile(&graph).expect("the graph compiles");
-        let error = plan(&graph, &compiled, &modes).expect_err("only 2D textures plan");
+        let error = plan(&graph, &compiled, &modes).expect_err("a color array");
         assert!(error.contains("cascades"));
+    }
+
+    #[test]
+    fn layered_textures_dont_copy() {
+        let base = |id| Access::base(ResourceId(id));
+        let layer = Access {
+            layer: Some(1),
+            ..base(0)
+        };
+        for (from, to) in [(layer, base(1)), (base(1), layer)] {
+            let mut resources = vec![array(Format::Depth32Float), array(Format::Depth32Float)];
+            if let ResourceKind::Texture(desc) = &mut resources[1].kind {
+                (desc.dimension, desc.layers) = (Dimension::D2, 1);
+            }
+            resources
+                .iter_mut()
+                .for_each(|r| r.lifetime = Lifetime::External);
+            let graph = FrameGraph {
+                resources,
+                passes: vec![Pass {
+                    kind: PassKind::Copy { from, to },
+                    ..Pass::engine("keep")
+                }],
+                ..FrameGraph::default()
+            };
+            let compiled = compile(&graph).expect("the graph compiles");
+            let error = plan(&graph, &compiled, &modes).expect_err("a layer's copy");
+            assert!(error.contains("`keep`"), "{error}");
+        }
     }
 
     /// Depth, and textures of one format and size, copy texel for texel,

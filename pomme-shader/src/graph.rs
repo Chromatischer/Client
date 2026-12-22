@@ -623,9 +623,26 @@ impl Compiler<'_> {
                             .any(|w| w.write && w.access.resource == t.access.resource)
                     })
                     .map(|i| self.graph.passes[i + index + 1].name.clone());
+                let missing: Vec<String> = self
+                    .cells(t.access)
+                    .iter()
+                    .filter(|c| c.mip == 0 && !written.contains(c))
+                    .map(|c| c.layer.to_string())
+                    .collect();
+                let layers = layer_count(texture(r)) as usize;
+                // Some layers of an array are written, others not.
+                let part = if layers > 1 && !missing.is_empty() && missing.len() < layers {
+                    format!(
+                        "layer{} {} of `{rname}`",
+                        if missing.len() == 1 { "" } else { "s" },
+                        missing.join(", ")
+                    )
+                } else {
+                    format!("`{rname}`")
+                };
                 let mut diagnostic = Diagnostic::new(
                     "E0207",
-                    format!("pass `{name}` reads `{rname}` before any pass writes it this frame"),
+                    format!("pass `{name}` reads {part} before any pass writes it this frame"),
                 )
                 .note(match r.lifetime {
                     Lifetime::History { .. } => format!(

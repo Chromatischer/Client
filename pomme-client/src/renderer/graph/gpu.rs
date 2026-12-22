@@ -288,10 +288,9 @@ impl Gpu {
         }
         self.turn = textures.turn();
         let engine_format = |id| view(id).map(|(_, format)| format);
-        let view = |a: Access| match (owned(a.resource), a.mip) {
-            (Some(index), Some(mip)) => textures.mip(index, mip).map(|v| v.texture),
-            (Some(index), None) => textures.view(index).map(|v| v.texture),
-            (None, _) => view(a.resource).map(|(texture, _)| texture),
+        let view = |a: Access| match owned(a.resource) {
+            Some(index) => textures.part(index, a.mip, a.layer).map(|v| v.texture),
+            None => view(a.resource).map(|(texture, _)| texture),
         };
         // A pipeline made for other formats, as a pack's worker makes them
         // for the swapchain's when the pack is selected, is made again.

@@ -8,12 +8,13 @@
 //! into holds what it last held. The view copies the resource into an
 //! image of its own between two passes, moving the one mip it samples out
 //! of the use the plan left it in and back, and draws that image where the
-//! present pass would draw the pack's.
+//! present pass would draw the pack's. It samples a 2D texture, so an array
+//! isn't shown.
 
 use std::collections::BTreeSet;
 
 use pomme_shader::graph::Use;
-use pomme_shader::ir::{FrameGraph, Resource, ResourceId, ResourceKind};
+use pomme_shader::ir::{Dimension, FrameGraph, Resource, ResourceId, ResourceKind};
 
 use super::gpu::ShaderFrame;
 use super::plan::{Plan, Step};
@@ -193,8 +194,8 @@ impl Tools {
     ) -> Option<Target> {
         let request = self.view.clone()?;
         let entry = |image: ResourceId, mip| {
-            let (place, _) = images[image.0 as usize].owned?;
-            Some(textures.entry(place, mip))
+            let (place, ..) = images[image.0 as usize].owned?;
+            Some(textures.entry(place, mip, 0))
         };
         let target = resolve(graph, plan, &request, images, &entry).and_then(|found| {
             let swapchain = swapchain_format(graph, images)?;
@@ -270,12 +271,12 @@ pub fn bypassable(pack: &FrameGraph) -> Vec<String> {
 /// The resources of `pack`, a pack's own graph, that a view can show.
 pub fn viewable(pack: &FrameGraph) -> Vec<Viewable> {
     let owned = pack.resources.iter().filter_map(|r| match &r.kind {
-        ResourceKind::Texture(desc) => Some(Viewable {
+        ResourceKind::Texture(desc) if desc.dimension == Dimension::D2 => Some(Viewable {
             name: r.name.clone(),
             // A full chain has a fixed size, whatever the frame's.
             mips: mip_count(desc.mips, desc.size.resolve([1, 1], [1, 1])),
         }),
-        ResourceKind::Engine { .. } => None,
+        ResourceKind::Texture(_) | ResourceKind::Engine { .. } => None,
     });
     let depth = Viewable {
         name: pomme_shader::native::DEPTH.to_owned(),
@@ -324,8 +325,13 @@ fn resolve(
     let image = ResourceId(index as u32);
     let (ResourceKind::Texture(desc) | ResourceKind::Engine { desc, .. }) =
         &graph.resources[index].kind;
+    if desc.dimension != Dimension::D2 {
+        return Err(format!(
+            "`{name}` has layers, which the view can't show; draw one with a pass that reads it"
+        ));
+    }
     // An engine image has one.
-    let mips = images[index].owned.map_or(1, |(_, mips)| mips);
+    let mips = images[index].owned.map_or(1, |(_, mips, _)| mips);
     if request.mip >= mips {
         return Err(format!(
             "`{name}` has no mip {}; it has {mips}",
@@ -502,7 +508,7 @@ impl ViewGpu {
                 ],
             )
         };
-        let view = super::mip_view(images, textures, found.image, found.mip);
+        let view = super::part_view(images, textures, found.image, found.mip, 0);
         let groups = [group(view), group(image.texture.handle())];
         // The frame that used the slot's last groups is done.
         let old = self.groups[frame.in_flight].replace(groups);
@@ -680,7 +686,7 @@ mod tests {
                     current: Use::Undefined,
                     exit: None,
                     clear: None,
-                    owned: place.map(|p| (p, mip_count(desc.mips, [width, height]))),
+                    owned: place.map(|p| (p, mip_count(desc.mips, [width, height]), desc.layers)),
                 }
             })
             .collect();

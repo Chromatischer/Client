@@ -64,6 +64,9 @@ const MAX_WRITES: usize = 4;
 const VOXEL_STEP: i64 = 64;
 const MAX_VOXEL_AXIS: i64 = 512;
 const MAX_VOXELS: u32 = 64 << 20;
+/// The most layers a depth texture array may have; every Vulkan device makes
+/// at least 256.
+const MAX_LAYERS: u32 = 16;
 /// Tokens in one size expression. This bounds the expression tree's depth,
 /// nested parentheses or a long flat product alike, so parsing, evaluating
 /// or dropping it can't overflow the stack.
@@ -181,11 +184,12 @@ fn read(source: &dyn PackSource, diagnostics: &mut Vec<Diagnostic>) -> Option<Pa
     })
 }
 
-/// A resource reference: a name, or a table naming one mip.
+/// A resource reference: a name, or a table naming one mip or layer.
 #[derive(Clone, Debug)]
 struct AccessDecl {
     resource: Spanned<String>,
     mip: Option<Spanned<i64>>,
+    layer: Option<Spanned<i64>>,
     span: Range<usize>,
 }
 
@@ -194,6 +198,8 @@ struct ResourceDecl {
     name: Spanned<String>,
     format: Spanned<Format>,
     size: Spanned<Size>,
+    dimension: Dimension,
+    layers: u32,
     mips: Mips,
     /// What the first pass to draw into it each frame clears it to; for a
     /// carried texture, also what it holds before the first frame.
@@ -633,8 +639,10 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
             &t,
             &[
                 "kind",
+                "dimension",
                 "format",
                 "size",
+                "layers",
                 "mips",
                 "clear",
                 "history",
@@ -697,6 +705,7 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
                 }
             }),
         };
+        let shape = read_layers(r, &t, format.as_ref().map(|f| f.value), mips);
         let clear = match (t.get("clear"), &format) {
             (Some(n), Some(format)) => read_clear(r, n, &t.span, format.value).map(Some),
             _ => Some(None),
@@ -714,11 +723,15 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
             (_, Some(p)) if p.value => Carry::Persistent,
             _ => Carry::Nothing,
         };
-        if let (Some(format), Some(size), Some(mips), Some(clear)) = (format, size, mips, clear) {
+        if let (Some(format), Some(size), Some((dimension, layers)), Some(mips), Some(clear)) =
+            (format, size, shape, mips, clear)
+        {
             out.push(ResourceDecl {
                 name,
                 format,
                 size,
+                dimension,
+                layers,
                 mips,
                 clear,
                 carry,
@@ -726,6 +739,75 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
         }
     }
     out
+}
+
+/// A resource's `dimension` and `layers`: a 2D texture, or a `2d_array` of
+/// depth layers with one mip.
+fn read_layers(
+    r: &mut Reader,
+    t: &Tbl,
+    format: Option<Format>,
+    mips: Option<Mips>,
+) -> Option<(Dimension, u32)> {
+    let dimension = match t.get("dimension") {
+        Some(n) => r.choice(
+            n,
+            &t.span,
+            "dimension",
+            &[("2d", Dimension::D2), ("2d_array", Dimension::D2Array)],
+        )?,
+        None => Spanned::new(Dimension::D2, t.span.clone()),
+    };
+    let layers = match t.get("layers") {
+        Some(n) => Some(r.integer(n, &t.span, "layers")?),
+        None => None,
+    };
+    if dimension.value == Dimension::D2 {
+        return match layers {
+            None => Some((Dimension::D2, 1)),
+            Some(layers) => {
+                r.invalid(
+                    &layers.span,
+                    "`layers` applies to `dimension = \"2d_array\"`",
+                );
+                None
+            }
+        };
+    }
+    if format.is_some_and(|f| !f.is_depth()) {
+        r.invalid(
+            &dimension.span,
+            "a `2d_array` needs `format = \"depth32float\"`; this engine doesn't make color arrays yet",
+        );
+        return None;
+    }
+    if mips.is_some_and(|m| m != Mips::Count(1)) {
+        r.invalid(&dimension.span, "a `2d_array` has one mip");
+        return None;
+    }
+    let Some(layers) = layers else {
+        return Some((Dimension::D2Array, 1));
+    };
+    match u32::try_from(layers.value) {
+        Ok(count @ 1..=MAX_LAYERS) => Some((Dimension::D2Array, count)),
+        Ok(count) if count > 0 => {
+            r.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!(
+                        "{} has {count} layers; at most {MAX_LAYERS} are allowed",
+                        t.name
+                    ),
+                )
+                .at(r.span(layers.span)),
+            );
+            None
+        }
+        _ => {
+            r.invalid(&layers.span, &format!("`layers` must be 1 to {MAX_LAYERS}"));
+            None
+        }
+    }
 }
 
 /// A resource's `clear`: `[r, g, b, a]` for a color format, a depth for
@@ -1002,33 +1084,39 @@ fn read_access(
         return Some(AccessDecl {
             resource,
             mip: None,
+            layer: None,
             span,
         });
     }
     let t = r.table(node, format!("an entry of `{what}`"), fallback)?;
-    later_keys(r, &t, &["resource", "mip"]);
+    later_keys(r, &t, &["resource", "mip", "layer"]);
     let resource = r
         .required(&t, "resource")
         .and_then(|n| r.string(n, &span, "resource"))?;
-    let mip = t.get("mip").and_then(|n| r.integer(n, &span, "mip"));
-    if let Some(mip) = &mip
-        && !(0..16).contains(&mip.value)
-    {
-        r.push(
-            Diagnostic::new(
-                "E0214",
-                format!(
-                    "mip {} is out of range: a texture has at most 16",
-                    mip.value
-                ),
-            )
-            .at(r.span(mip.span.clone())),
-        );
-        return None;
-    }
+    let mut index = |key: &str, most: i64| -> Option<Option<Spanned<i64>>> {
+        let Some(value) = t.get(key).and_then(|n| r.integer(n, &span, key)) else {
+            return Some(None);
+        };
+        if !(0..most).contains(&value.value) {
+            r.push(
+                Diagnostic::new(
+                    "E0214",
+                    format!(
+                        "{key} {} is out of range: a texture has at most {most}",
+                        value.value
+                    ),
+                )
+                .at(r.span(value.span.clone())),
+            );
+            return None;
+        }
+        Some(Some(value))
+    };
+    let (mip, layer) = (index("mip", 16)?, index("layer", i64::from(MAX_LAYERS))?);
     Some(AccessDecl {
         resource,
         mip,
+        layer,
         span,
     })
 }
@@ -1314,8 +1402,8 @@ struct Lowering<'a> {
     locations: Vec<Option<Span>>,
     /// The full-screen vertex stage, compiled once.
     vertex: Option<ShaderId>,
-    /// The mips passes so far write, for the first write's clear.
-    written: BTreeSet<(ResourceId, u32)>,
+    /// The mips and layers passes so far write, for the first write's clear.
+    written: BTreeSet<(ResourceId, u32, u32)>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -1340,9 +1428,9 @@ impl Lowering<'_> {
         for r in &self.manifest.resources {
             let kind = ResourceKind::Texture(TextureDesc {
                 format: r.format.value,
-                dimension: Dimension::D2,
+                dimension: r.dimension,
                 size: r.size.value.clone(),
-                layers: 1,
+                layers: r.layers,
                 mips: r.mips,
             });
             let name = r.name.value.clone();
@@ -1470,14 +1558,17 @@ impl Lowering<'_> {
             None if write => Some(0),
             None => None,
         };
+        let array =
+            texture(&self.graph.resources[resource.0 as usize]).dimension == Dimension::D2Array;
+        let layer = match &access.layer {
+            Some(l) => Some(l.value as u32),
+            None if write || mip.is_some() && !array => Some(0),
+            None => None,
+        };
         Some(Access {
             resource,
             mip,
-            layer: if write || mip.is_some() {
-                Some(0)
-            } else {
-                None
-            },
+            layer,
         })
     }
 
@@ -1607,7 +1698,7 @@ impl Lowering<'_> {
                 };
                 let from = self.resolve(from, decl, false).map(|a| Access {
                     mip: a.mip.or(Some(0)),
-                    layer: Some(0),
+                    layer: a.layer.or(Some(0)),
                     ..a
                 });
                 let (Some(from), Some(to)) = (from, self.resolve(to, decl, true)) else {
@@ -1654,7 +1745,7 @@ impl Lowering<'_> {
                 };
                 let source = Access {
                     mip: source.mip.or(Some(0)),
-                    layer: Some(0),
+                    layer: source.layer.or(Some(0)),
                     ..source
                 };
                 if texture(&self.graph.resources[source.resource.0 as usize])
@@ -1802,11 +1893,14 @@ impl Lowering<'_> {
         self.locations.push(Some(self.span(&decl.span)));
     }
 
-    /// Marks a write of `access`'s mip, saying whether it is the first this
-    /// frame.
+    /// Marks a write of `access`'s mip and layer, saying whether it is the
+    /// first this frame.
     fn first_write(&mut self, access: Access) -> bool {
-        self.written
-            .insert((access.resource, access.mip.unwrap_or(0)))
+        self.written.insert((
+            access.resource,
+            access.mip.unwrap_or(0),
+            access.layer.unwrap_or(0),
+        ))
     }
 
     /// What attachment `target` holds when its pass begins: the first write
@@ -1843,17 +1937,22 @@ impl Lowering<'_> {
     /// A geometry pass's `depth`: a depth texture of the pack, which its
     /// classes test and write, or `pomme:depth`, which they only test.
     fn depth_target(&mut self, d: &AccessDecl, decl: &PassDecl) -> Option<DepthTarget> {
-        match d.resource.value.as_str() {
-            DEPTH if d.mip.as_ref().is_some_and(|m| m.value != 0) => {
-                let span = d.mip.as_ref().map(|m| m.span.clone())?;
+        let part = [(&d.mip, "mip"), (&d.layer, "layer")]
+            .into_iter()
+            .find_map(|(part, what)| Some((part.as_ref().filter(|p| p.value != 0)?, what)));
+        match (d.resource.value.as_str(), part) {
+            (DEPTH, Some((part, what))) => {
                 self.err(
                     "E0214",
-                    format!("`{DEPTH}` has one mip; pass `{}` tests mip 0", decl.label()),
-                    &span,
+                    format!(
+                        "`{DEPTH}` has one {what}; pass `{}` tests {what} 0",
+                        decl.label()
+                    ),
+                    &part.span,
                 );
                 None
             }
-            DEPTH => Some(DepthTarget {
+            (DEPTH, None) => Some(DepthTarget {
                 target: Access::base(self.engine(ENGINE_DEPTH, Format::Depth32Float)),
                 test: true,
                 write: false,
@@ -2339,8 +2438,13 @@ impl Lowering<'_> {
                 ok = false;
                 continue;
             }
-            let format = texture(r).format;
+            let desc = texture(r);
+            let format = desc.format;
+            let array = desc.dimension == Dimension::D2Array && access.layer.is_none();
             let ty = match (mode, format) {
+                (Mode::Sampled, Format::Depth32Float) if array => {
+                    "texture_depth_2d_array".to_owned()
+                }
                 (Mode::Sampled, Format::Depth32Float) => "texture_depth_2d".to_owned(),
                 (Mode::Sampled, _) => "texture_2d<f32>".to_owned(),
                 (Mode::Storage, f) if f.storage() => {

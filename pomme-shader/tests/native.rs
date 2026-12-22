@@ -893,6 +893,150 @@ fn the_geometry_fixture_pack_builds() {
     assert_eq!(translucent.depth.map(|d| d.load), Some(LoadOp::Keep));
 }
 
+/// A pass over a layered depth array, which `lines` declare and `pass`
+/// draws and samples.
+fn layered(lines: &str, layer: &str, read: &str) -> String {
+    format!(
+        r#"
+[resources.shadow]
+kind = "texture"
+format = "depth32float"
+size = 64
+{lines}
+
+[resources.output]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.cast]
+module = "src/main.wgsl"
+surface = "caster"
+
+[[pass]]
+name = "cast"
+kind = "geometry"
+program = "cast"
+draw = ["*.opaque"]
+depth = {{ resource = "shadow"{layer} }}
+
+[[pass]]
+name = "draw"
+kind = "fullscreen"
+module = "src/draw.wgsl"
+entry = "main"
+reads = [{read}]
+color = ["output"]
+
+[[pass]]
+kind = "present"
+source = "output"
+"#
+    )
+}
+
+fn layered_codes(manifest: &str, sample: &str) -> Vec<&'static str> {
+    let read = if sample.contains("shadow_previous") {
+        "shadow_previous"
+    } else {
+        "shadow"
+    };
+    let draw = format!(
+        "#import pack::pass::{read}\n@fragment fn main() -> @location(0) vec4f {{\n    return vec4f({sample});\n}}\n"
+    );
+    let source = memory(&[
+        ("pomme-shader.toml", &format!("{HEADER}{manifest}")),
+        (
+            "src/main.wgsl",
+            "#import pomme::geometry::Surface\nfn caster(s: Surface) {}\n",
+        ),
+        ("src/draw.wgsl", &draw),
+    ]);
+    match native::build(&source) {
+        Ok(_) => Vec::new(),
+        Err(d) => {
+            eprintln!("{}", native::render(&d, &source));
+            d.iter().map(|d| d.code).collect()
+        }
+    }
+}
+
+/// A read of a whole array is a `texture_depth_2d_array`, one of a layer a
+/// `texture_depth_2d`; layers are declared, bounded and written before
+/// they're read.
+#[test]
+fn depth_layers_are_declared_and_checked() {
+    const ARRAY: &str = "dimension = \"2d_array\"\nlayers = 2";
+    const WHOLE: &str = "\"shadow\"";
+    const ONE: &str = "{ resource = \"shadow\", layer = 1 }";
+    const LOAD_ARRAY: &str = "textureLoad(shadow, vec2i(0), 1, 0)";
+    const LOAD: &str = "textureLoad(shadow, vec2i(0), 0)";
+    let check = |lines: &str, layer: &str, read: &str, sample: &str| {
+        layered_codes(&layered(lines, layer, read), sample)
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(check(ARRAY, ", layer = 1", ONE, LOAD), none);
+    let single = "dimension = \"2d_array\"";
+    assert_eq!(check(single, "", WHOLE, LOAD_ARRAY), none);
+    // One layer drawn while another is sampled, but not while it is.
+    let both = |drawn: &str| {
+        let next = format!(
+            "[[pass]]\nname = \"next\"\nkind = \"geometry\"\nprogram = \"cast\"\ndraw = [\"*.cutout\"]\nreads = [{{ resource = \"shadow\", layer = 0 }}]\ndepth = {{ resource = \"shadow\", layer = {drawn} }}\n\n[[pass]]\nname = \"draw\""
+        );
+        layered(ARRAY, "", WHOLE).replace("[[pass]]\nname = \"draw\"", &next)
+    };
+    assert_eq!(layered_codes(&both("1"), LOAD_ARRAY), none);
+    // Then nothing writes layer 1, which is a second finding.
+    assert_eq!(layered_codes(&both("0"), LOAD_ARRAY), ["E0211", "E0207"]);
+    // The wrong kind of texture for the read.
+    assert_eq!(check(single, "", WHOLE, LOAD), ["E0301"]);
+    // The whole array, or a layer, that no pass drew.
+    assert_eq!(check(ARRAY, ", layer = 1", WHOLE, LOAD_ARRAY), ["E0207"]);
+    assert_eq!(check(ARRAY, "", ONE, LOAD), ["E0207"]);
+    // Layers past the array's, or of a texture without any.
+    assert_eq!(check(ARRAY, ", layer = 2", WHOLE, LOAD_ARRAY), ["E0214"]);
+    assert_eq!(check("", ", layer = 1", WHOLE, LOAD), ["E0214"]);
+    assert_eq!(check(ARRAY, ", layer = -1", WHOLE, LOAD_ARRAY), ["E0214"]);
+    // What an array may be.
+    for (lines, code) in [
+        ("layers = 2", "E0106"),
+        ("dimension = \"2d_array\"\nlayers = 0", "E0106"),
+        ("dimension = \"2d_array\"\nlayers = 17", "E0703"),
+        ("dimension = \"2d_array\"\nlayers = 4294967298", "E0106"),
+        ("dimension = \"2d_array\"\nlayers = 2\nmips = 2", "E0106"),
+        ("dimension = \"cube\"", "E0106"),
+    ] {
+        assert_eq!(check(lines, "", WHOLE, LOAD_ARRAY), [code], "{lines}");
+    }
+    let color = layered(ARRAY, "", WHOLE).replace("depth32float", "r32float");
+    assert_eq!(layered_codes(&color, LOAD_ARRAY), ["E0106"]);
+}
+
+/// A layered depth texture is kept between frames as any other: its last
+/// frame has the same layers, read whole or one at a time, and a layer that
+/// no pass drew this frame may be read of what is kept.
+#[test]
+fn depth_layers_are_kept_between_frames() {
+    let kept = |key: &str| format!("dimension = \"2d_array\"\nlayers = 2\n{key} = true");
+    let previous = |layer: &str, sample: &str| {
+        let read = format!("{{ resource = \"shadow.previous\"{layer} }}");
+        layered_codes(
+            &layered(&kept("history"), ", layer = 1", &read),
+            &sample.replace("shadow", "shadow_previous"),
+        )
+    };
+    let none: [&str; 0] = [];
+    let whole = "textureLoad(shadow, vec2i(0), 1, 0)";
+    let one = "textureLoad(shadow, vec2i(0), 0)";
+    assert_eq!(previous("", whole), none);
+    assert_eq!(previous(", layer = 0", one), none);
+    assert_eq!(previous(", layer = 2", one), ["E0214"]);
+    // This frame's own layers are still written before they're read.
+    let codes = |key: &str| layered_codes(&layered(&kept(key), "", "\"shadow\""), whole);
+    assert_eq!(codes("history"), ["E0207"]);
+    assert_eq!(codes("persistent"), none);
+}
+
 /// A program's class keys put other functions in place of its own for
 /// that class, and a geometry program can't import the full-screen input.
 #[test]
