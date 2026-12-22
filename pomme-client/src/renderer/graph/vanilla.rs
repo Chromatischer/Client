@@ -522,11 +522,11 @@ impl PackGraphs {
         Some((executor, &mut self.textures))
     }
 
-    /// Whether the device can use the pack's textures as the pack does.
-    /// Check it before making pipelines that draw into them, which would
-    /// fail outright.
-    pub fn check_formats(&self, device: &backend::Device) -> Result<(), String> {
-        textures::check_formats(device, &self.pack)
+    /// Whether the device can use the pack's textures as the pack does, and
+    /// make its fixed-size ones. Check it before making pipelines that draw
+    /// into them, which would fail outright.
+    pub fn check_textures(&self, device: &backend::Device) -> Result<(), String> {
+        textures::check(device, &self.pack)
     }
 
     /// Whether the pack's textures can be made at frame size `size`.

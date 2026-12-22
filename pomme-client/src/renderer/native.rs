@@ -53,7 +53,7 @@ impl NativePack {
         swapchain: backend::Format,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        self.graphs.check_formats(device)?;
+        self.graphs.check_textures(device)?;
         let engine = |name: &str| super::frame::engine_format(name, swapchain);
         self.graphs.make_pipelines(device, cache, &engine, cancel)
     }

@@ -219,7 +219,9 @@ pub fn plan(
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
             return Err(format!("pass `{name}` draws without targets"));
         }
-        if cp.color.len() > crate::renderer::rhi::MAX_COLOR_TARGETS {
+        // A pass on the encoder opens its own render passes, each over some
+        // of the targets, as the sky's two programs do.
+        if mode == EngineMode::Render && cp.color.len() > crate::renderer::rhi::MAX_COLOR_TARGETS {
             return Err(format!(
                 "pass `{name}` has more color targets than a render pass can"
             ));
@@ -824,6 +826,36 @@ mod tests {
                 Use::CopyDst
             ]
         );
+    }
+
+    /// A pass on the encoder can declare more targets than one render pass
+    /// has, as the sky's two programs can together; a drawing one can't.
+    #[test]
+    fn only_a_render_pass_bounds_its_targets() {
+        let count = crate::renderer::rhi::MAX_COLOR_TARGETS as u32 + 2;
+        let graph = |name: &str| FrameGraph {
+            resources: (0..count)
+                .map(|i| {
+                    engine(
+                        &format!("colortex{i}"),
+                        Format::Rgba8Unorm,
+                        Lifetime::External,
+                    )
+                })
+                .collect(),
+            passes: vec![Pass {
+                color: (0..count).map(|i| color(i, None)).collect(),
+                ..Pass::engine(name)
+            }],
+            ..FrameGraph::default()
+        };
+        let sky = planned(&graph("uploads"));
+        assert_eq!(sky.passes[0].mode, EngineMode::Commands);
+        assert_eq!(sky.passes[0].transitions.len(), count as usize);
+        let drawn = graph("terrain");
+        let compiled = compile(&drawn).expect("the graph compiles");
+        let error = plan(&drawn, &compiled, &modes).expect_err("too many targets");
+        assert!(error.contains("terrain"), "{error}");
     }
 
     /// A clear to the fog color stays one, for the engine to give each

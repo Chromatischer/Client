@@ -507,3 +507,59 @@ fn a_mip_and_a_half_size_texture_differ() {
     assert_eq!(exact_copy(&graph, mip(0), mip(0)), Some(true));
     assert_eq!(exact_copy(&graph, half, Access::base(ResourceId(9))), None);
 }
+
+/// Sizes that agree at common resolutions and not at every one don't copy
+/// exactly, which would copy past the smaller one; fixed sizes compare as
+/// they are, mips too.
+#[test]
+fn sizes_that_only_nearly_match_are_no_exact_copy() {
+    let sized = |name: &str, size: Size, mips: u32| {
+        texture(
+            name,
+            TextureDesc {
+                size,
+                mips: Mips::Count(mips),
+                ..TextureDesc::screen(Format::Rgba16Float)
+            },
+        )
+    };
+    let scaled = |by: f64| {
+        let axis = |e| SizeExpr::Mul(Box::new(e), Box::new(SizeExpr::Const(by)));
+        Size {
+            width: axis(SizeExpr::ScreenWidth),
+            height: axis(SizeExpr::ScreenHeight),
+        }
+    };
+    assert_eq!(
+        scaled(0.9997).resolve([2560, 1440], [1, 1]),
+        Size::screen().resolve([2560, 1440], [1, 1])
+    );
+    assert_ne!(
+        scaled(0.9997).resolve([3840, 2160], [1, 1]),
+        Size::screen().resolve([3840, 2160], [1, 1])
+    );
+    let graph = FrameGraph {
+        resources: vec![
+            sized("scene", Size::screen(), 1),
+            sized("nearly", scaled(0.9997), 1),
+            sized("nearly_too", scaled(0.9997), 1),
+            sized("tiny", scaled(0.00039), 1),
+            sized("one", Size::fixed(1, 1), 1),
+            sized("wide", Size::fixed(64, 64), 2),
+            sized("small", Size::fixed(32, 32), 1),
+        ],
+        ..FrameGraph::default()
+    };
+    let base = |id| Access::base(ResourceId(id));
+    let exact = |from, to| exact_copy(&graph, from, to);
+    assert_eq!(exact(base(0), base(1)), Some(false));
+    assert_eq!(exact(base(1), base(0)), Some(false));
+    assert_eq!(exact(base(1), base(2)), Some(true));
+    assert_eq!(exact(base(3), base(4)), Some(false));
+    let wide = |mip| Access {
+        mip: Some(mip),
+        ..base(5)
+    };
+    assert_eq!(exact(wide(1), base(6)), Some(true));
+    assert_eq!(exact(wide(0), base(6)), Some(false));
+}

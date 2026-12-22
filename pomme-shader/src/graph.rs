@@ -121,10 +121,6 @@ const PROBES: [([u32; 2], [u32; 2]); 4] = [
     ([1366, 768], [1366, 768]),
 ];
 
-/// A frame size whose halves tell a mip, which rounds down, from a texture
-/// sized by the frame, which rounds up: only a blit copies between those.
-const ODD_PROBE: ([u32; 2], [u32; 2]) = ([1367, 769], [1921, 1081]);
-
 /// The description of a resource.
 pub fn texture(r: &Resource) -> &TextureDesc {
     match &r.kind {
@@ -137,20 +133,25 @@ fn is_depth(r: &Resource) -> bool {
 }
 
 /// Whether copying mip `from` into mip `to` is exact: one mip into another
-/// of the same format and size, texel for texel, with no filtering. `None`
-/// if `graph` lacks either.
+/// of the same format and size, texel for texel, with no filtering. Sizes
+/// that follow the frame count as the same only if they are written the
+/// same, for the same mip: others can agree at one frame size and differ at
+/// the next, and an exact copy between them would leave the smaller one.
+/// `None` if `graph` lacks either.
 pub fn exact_copy(graph: &FrameGraph, from: Access, to: Access) -> Option<bool> {
     let get = |a: Access| graph.resources.get(a.resource.0 as usize).map(texture);
     let (a, b) = (get(from)?, get(to)?);
-    let extent = |d: &TextureDesc, mip: Option<u32>| -> Vec<[u32; 2]> {
-        let shrink = |v: u32| v.checked_shr(mip.unwrap_or(0)).unwrap_or(0).max(1);
-        PROBES
-            .iter()
-            .chain([&ODD_PROBE])
-            .map(|(screen, output)| d.size.resolve(*screen, *output).map(shrink))
-            .collect()
+    let (from, to) = (from.mip.unwrap_or(0), to.mip.unwrap_or(0));
+    let same_size = if a.size.is_dynamic() || b.size.is_dynamic() {
+        a.size == b.size && from == to
+    } else {
+        let extent = |d: &TextureDesc, mip: u32| {
+            let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
+            d.size.resolve([1, 1], [1, 1]).map(shrink)
+        };
+        extent(a, from) == extent(b, to)
     };
-    Some(a.format == b.format && extent(a, from.mip) == extent(b, to.mip))
+    Some(a.format == b.format && same_size)
 }
 
 /// The mips the compiler tracks for `d`, at least one.

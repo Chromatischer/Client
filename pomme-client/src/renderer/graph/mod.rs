@@ -269,6 +269,7 @@ impl Executor {
             };
             bound.push(image);
         }
+        check_copies(plan, graph, bound)?;
         if let (Some(gpu), Some(frame)) = (gpu.as_mut(), &frame) {
             let engine = |id: ResourceId| {
                 let image = bound.get(id.0 as usize)?;
@@ -445,6 +446,34 @@ fn begin(
             extent: rhi::Extent { width, height },
         },
     )
+}
+
+/// Whether the ends of each exact copy of `plan` have one size this frame.
+/// The planner only calls a copy exact if they always do, but a wrong one
+/// would write outside its target.
+fn check_copies(plan: &Plan, graph: &FrameGraph, bound: &[Image]) -> Result<(), String> {
+    for pass in &plan.passes {
+        let Step::Copy {
+            from,
+            to,
+            exact: true,
+        } = &pass.step
+        else {
+            continue;
+        };
+        let size = |a: &Access| mip_extent(bound, a.resource, a.mip.unwrap_or(0));
+        let ([w, h], [to_w, to_h]) = (size(from), size(to));
+        if [w, h] != [to_w, to_h] {
+            let name = |a: &Access| &graph.resource(a.resource).name;
+            return Err(format!(
+                "copy `{}` of `{}` ({w}×{h}) into `{}` ({to_w}×{to_h}) isn't exact",
+                pass.name,
+                name(from),
+                name(to)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Copies mip `from` into mip `to`: texel for texel if `exact`, else as a
@@ -662,5 +691,46 @@ mod tests {
         assert!(needs_barrier(Use::StorageWrite, Use::StorageWrite, false));
         assert!(needs_barrier(Use::CopyDst, Use::CopyDst, false));
         assert!(needs_barrier(Use::DepthAttachment, Use::DepthRead, false));
+    }
+
+    /// An exact copy whose ends differ in size this frame fails instead of
+    /// writing outside its target.
+    #[test]
+    fn an_exact_copy_checks_its_sizes() {
+        use pomme_shader::ir::{Format, Lifetime, Pass, PassKind, Resource, TextureDesc};
+        let texture = |name: &str| Resource {
+            name: name.to_owned(),
+            kind: ResourceKind::Texture(TextureDesc::screen(Format::Rgba8Unorm)),
+            lifetime: Lifetime::External,
+        };
+        let graph = FrameGraph {
+            resources: vec![texture("a"), texture("b")],
+            passes: vec![Pass {
+                kind: PassKind::Copy {
+                    from: Access::base(ResourceId(0)),
+                    to: Access::base(ResourceId(1)),
+                },
+                ..Pass::engine("keep")
+            }],
+            ..FrameGraph::default()
+        };
+        let compiled = compiler::compile(&graph).expect("the graph compiles");
+        let plan = plan::plan(&graph, &compiled, &|_| None).expect("the graph plans");
+        let image = |width| Image {
+            texture: backend::TextureHandle::default(),
+            format: backend::texture_format(rhi::TextureFormat::Rgba8Unorm),
+            extent: rhi::Extent {
+                width,
+                height: 2160,
+            },
+            current: Use::Undefined,
+            exit: None,
+            clear: None,
+            owned: None,
+        };
+        assert_eq!(check_copies(&plan, &graph, &[image(3840); 2]), Ok(()));
+        let error =
+            check_copies(&plan, &graph, &[image(3840), image(3839)]).expect_err("the sizes differ");
+        assert!(error.contains("`keep`"), "{error}");
     }
 }

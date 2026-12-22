@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 use pomme_shader::graph::texture;
-use pomme_shader::ir::{ResourceId, ResourceKind};
+use pomme_shader::ir::{FrameGraph, PassKind, ResourceId, ResourceKind};
 
 use crate::renderer::chunk::atlas::TextureAtlas;
 use crate::renderer::geometry::Source;
@@ -373,6 +373,7 @@ impl StandIns {
     /// Iris's names what the engine binds. `None` if `textures` lacks one.
     fn bindings(
         &self,
+        device: &rhi::backend::Device,
         program: &Program,
         textures: &Textures,
     ) -> Option<Vec<(u32, rhi::backend::BindingResource)>> {
@@ -382,12 +383,16 @@ impl StandIns {
         for (s, sampled) in interface.iter().zip(&program.samplers) {
             let (texture, sampler) = match (sampled, s.name.as_str()) {
                 (Some(sampled), _) => {
-                    let sampler = if sampled.nearest {
+                    let view = textures.view(sampled.place)?;
+                    // Not every device filters 32-bit float textures and
+                    // depth, but a comparing sampler always can.
+                    let filters = s.kind == SamplerKind::Tex2DShadow || device.filters(view.format);
+                    let sampler = if sampled.nearest || !filters {
                         self.nearest
                     } else {
                         self.linear
                     };
-                    (textures.view(sampled.place)?.texture, sampler)
+                    (view.texture, sampler)
                 }
                 (None, "lightmap") => self.lightmap,
                 (None, "noisetex") => (self.noise.handle(), self.linear),
@@ -456,6 +461,9 @@ pub struct PackRenderer {
     started: std::time::Instant,
     last_prepare: Option<std::time::Instant>,
     custom: CustomUniforms,
+    /// What [`crate::renderer::graph::Hooks::pass_recorded`] calls the last
+    /// pass of the pack's frame.
+    pub last_step: String,
     /// `eyeBrightnessSmooth`, eased toward `eyeBrightness`.
     eye_brightness_smooth: Option<[f32; 2]>,
 }
@@ -507,6 +515,7 @@ pub struct PackPrograms {
     shadow_casters: ShadowCasters,
     horizon: bool,
     custom: CustomUniforms,
+    last_step: String,
     /// Programs without their uniform buffers and sets yet.
     passes: Passes,
 }
@@ -533,6 +542,7 @@ impl PackPrograms {
             shadow_casters: ShadowCasters::read(pack),
             horizon: pack.property_bool("sky", true),
             custom: pack.custom_uniforms.clone(),
+            last_step: last_step(&lowered.graph),
             passes: BTreeMap::new(),
         };
         match this.build_passes(device, cache, lowered, cancel) {
@@ -598,6 +608,18 @@ impl PackPrograms {
         destroy_passes(device, &mut self.passes);
         self.layouts.destroy(device);
     }
+}
+
+/// The name `graph`'s last pass records under: `final`'s engine pass, or a
+/// copy that takes a flipped buffer back after it.
+fn last_step(graph: &FrameGraph) -> String {
+    graph
+        .passes
+        .last()
+        .map_or_else(String::new, |p| match &p.kind {
+            PassKind::Engine { name } => name.clone(),
+            _ => p.name.clone(),
+        })
 }
 
 /// `program`'s pipelines and layouts for a pass that draws `draw`, or one
@@ -772,6 +794,7 @@ impl PackRenderer {
             shadow_casters,
             horizon,
             custom,
+            last_step,
             mut passes,
         } = programs;
         let empty_group = device.create_bind_group(layouts.empty, &[]);
@@ -849,6 +872,7 @@ impl PackRenderer {
             started: std::time::Instant::now(),
             last_prepare: None,
             custom,
+            last_step,
             eye_brightness_smooth: None,
         }
     }
@@ -872,7 +896,7 @@ impl PackRenderer {
                 let lacks = || format!("pass `{name}` names a texture the graph lacks");
                 let bindings = self
                     .stand_ins
-                    .bindings(program, textures)
+                    .bindings(device, program, textures)
                     .ok_or_else(lacks)?;
                 program.sampler_set =
                     Some(device.create_bind_group(program.sampler_layout, &bindings));

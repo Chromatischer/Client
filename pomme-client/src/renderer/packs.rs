@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::graph::textures::texture_format;
 use super::graph::vanilla::PackGraphs;
 use super::native::NativePack;
 use super::pack_cache::CacheFile;
@@ -30,7 +31,7 @@ use super::pipelines::shaderpack::{CANCELLED, PackPrograms, PackRenderer};
 use super::rhi::backend;
 use crate::shaderpack::ShaderPack;
 use crate::shaderpack::block_ids::PackBlockIds;
-use crate::shaderpack::lower::{self, Lowered};
+use crate::shaderpack::lower::{self, Limits, Lowered};
 
 /// How long a build may run before it counts as failed. Nothing waits for
 /// it, so this only reports a pack that never finishes: a translator or
@@ -438,7 +439,7 @@ impl Packs {
                         .and_then(|files| {
                             let lowered = lower_iris(&files, &dimension, &device, cancel)?;
                             let graphs = PackGraphs::iris(lowered.graph.clone())?;
-                            graphs.check_formats(&device)?;
+                            graphs.check_textures(&device)?;
                             Ok((files, lowered, graphs))
                         });
                 let (built, mut stats) = match lowered {
@@ -776,7 +777,12 @@ fn lower_iris(
     device: &backend::Device,
     cancel: &AtomicBool,
 ) -> Result<Lowered, String> {
-    let lowered = lower::lower_for(pack, dimension, device.max_texture_size, cancel);
+    let limits = Limits {
+        texture_size: &|format| device.max_texture_size_for(texture_format(format)),
+        // Set 3 has one more, a geometry program's albedo.
+        samplers: device.max_samplers.saturating_sub(1),
+    };
+    let lowered = lower::lower_for(pack, dimension, limits, cancel);
     if cancel.load(Ordering::Relaxed) {
         return Err(CANCELLED.to_owned());
     }

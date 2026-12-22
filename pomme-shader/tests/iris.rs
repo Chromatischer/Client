@@ -7,7 +7,7 @@ use pomme_shader::describe::describe;
 use pomme_shader::graph::{LoadOp, StoreOp, Use};
 use pomme_shader::ir::*;
 use pomme_shader::iris::ShaderPack;
-use pomme_shader::iris::lower::{Draw, FINAL, Lowered, lower, lower_for, render};
+use pomme_shader::iris::lower::{Draw, FINAL, Limits, Lowered, lower, lower_for, render};
 use pomme_shader::iris::programs::Gbuffers;
 
 const OVERWORLD: &str = "minecraft:overworld";
@@ -324,7 +324,15 @@ fn shadow_casters_and_maps_follow_the_pack() {
             .collect()
     };
     let all = pack("casters", &files(""));
-    let limited = lower_for(&all, OVERWORLD, 2048, &AtomicBool::new(false))
+    // The smallest of the shadow maps' formats bounds them all.
+    let limits = Limits {
+        texture_size: &|f| match f {
+            Format::Depth32Float => 8192,
+            _ => 2048,
+        },
+        ..Limits::NONE
+    };
+    let limited = lower_for(&all, OVERWORLD, limits, &AtomicBool::new(false))
         .unwrap_or_else(|d| panic!("{}", render(&d, &all)));
     assert_eq!(
         cast(&limited),
@@ -375,7 +383,7 @@ fn shadow_casters_and_maps_follow_the_pack() {
             ("iris:shadow_water", "shadow"),
         ])
     );
-    assert!(lower_for(&all, OVERWORLD, 2048, &AtomicBool::new(true)).is_err());
+    assert!(lower_for(&all, OVERWORLD, limits, &AtomicBool::new(true)).is_err());
 }
 
 /// Each full-screen pass writes the copies it doesn't read; a buffer that
@@ -671,6 +679,38 @@ fn draw_buffers_are_bounded() {
         ],
         "{}",
         render(&findings, &pack)
+    );
+}
+
+/// A program with more samplers than the device binds is E1303, declared
+/// ones counted.
+#[test]
+fn samplers_are_bounded_by_the_device() {
+    let names: Vec<String> = (0..20).map(|i| format!("extra{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let pack = pack(
+        "samplers",
+        &[
+            ("composite.vsh", VERTEX),
+            ("composite.fsh", &full_screen(&names, "0")),
+        ],
+    );
+    let lower = |samplers| {
+        let limits = Limits {
+            samplers,
+            ..Limits::NONE
+        };
+        lower_for(&pack, OVERWORLD, limits, &AtomicBool::new(false))
+    };
+    lower(20).unwrap_or_else(|d| panic!("{}", render(&d, &pack)));
+    let findings = lower(19).expect_err("too many samplers");
+    let messages: Vec<String> = findings
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect();
+    assert_eq!(
+        messages,
+        ["E1303: `composite` has 20 samplers; this GPU binds at most 19"]
     );
 }
 

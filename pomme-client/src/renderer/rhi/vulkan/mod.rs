@@ -80,6 +80,9 @@ pub struct Device {
     pub max_texture_array_layers: u32,
     /// The widest 2D texture, in texels.
     pub max_texture_size: u32,
+    /// The most sampled textures, each with its sampler, a shader stage
+    /// reads and a bind group can hold.
+    pub max_samplers: u32,
     /// The largest single memory allocation, in bytes.
     max_memory_allocation_size: u64,
     depth_clamp: bool,
@@ -205,16 +208,27 @@ impl Device {
             .collect();
         let properties = physical_device.get_properties();
         // `VkPhysicalDeviceMaintenance3Properties` is core in 1.1; an older
-        // device leaves allocations bounded only by the texture size.
-        let max_memory_allocation_size = if properties.api_version >= vk::API_VERSION_1_1 {
-            let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
-            physical_device.get_properties2(
-                &mut vk::PhysicalDeviceProperties2::default().next(&mut maintenance3),
-            );
-            maintenance3.max_memory_allocation_size
-        } else {
-            u64::MAX
-        };
+        // device leaves allocations bounded only by the texture size, and
+        // bind groups by their stages.
+        let (max_memory_allocation_size, max_group_descriptors) =
+            if properties.api_version >= vk::API_VERSION_1_1 {
+                let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+                physical_device.get_properties2(
+                    &mut vk::PhysicalDeviceProperties2::default().next(&mut maintenance3),
+                );
+                (
+                    maintenance3.max_memory_allocation_size,
+                    maintenance3.max_per_set_descriptors,
+                )
+            } else {
+                (u64::MAX, u32::MAX)
+            };
+        let limits = &properties.limits;
+        let max_samplers = limits
+            .max_per_stage_descriptor_sampled_images
+            .min(limits.max_per_stage_descriptor_samplers)
+            .min(max_group_descriptors / 2)
+            .min(DESCRIPTORS_PER_POOL);
         let identity = DeviceIdentity {
             vendor_id: properties.vendor_id,
             device_id: properties.device_id,
@@ -232,6 +246,7 @@ impl Device {
             discrete: properties.device_type == vk::PhysicalDeviceType::DiscreteGpu,
             max_texture_array_layers: properties.limits.max_image_array_layers,
             max_texture_size: properties.limits.max_image_dimension2_d,
+            max_samplers,
             max_memory_allocation_size,
             depth_clamp: physical_device.get_features().depth_clamp == vk::TRUE,
             independent_blend: physical_device.get_features().independent_blend == vk::TRUE,
@@ -352,6 +367,15 @@ impl Device {
         self.physical_device
             .get_format_properties(texture_format(format))
             .optimal_tiling_features
+    }
+
+    /// Whether a sampler can filter optimally tiled `format` textures
+    /// linearly. One that compares depth always can.
+    pub fn filters(&self, format: vk::Format) -> bool {
+        self.physical_device
+            .get_format_properties(format)
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SampledImageFilterLinear)
     }
 
     /// Whether optimally tiled `format` color attachments can blend.

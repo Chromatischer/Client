@@ -807,10 +807,11 @@ impl Hooks for VanillaFrame<'_, '_> {
     }
 
     /// A native pack's passes count toward one `native` stamp, after its
-    /// present pass, and an Iris pack's toward one `pack`, after its final.
+    /// present pass, and an Iris pack's toward one `pack`, after its last.
     fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str, engine: bool) {
+        let iris = self.iris.as_ref();
         let stamp = match engine {
-            true if name == crate::shaderpack::lower::FINAL => Some("pack"),
+            _ if iris.is_some_and(|i| i.pack.last_step == name) => Some("pack"),
             true => VanillaPass::from_name(name).and_then(stamp),
             false => (name == "present").then_some("native"),
         };

@@ -10,7 +10,7 @@
 
 use pomme_shader::graph::{Use, exact_copy};
 use pomme_shader::ir::{
-    Format, FrameGraph, Lifetime, Mips, PassKind, ResourceId, ResourceKind, TextureDesc,
+    Format, FrameGraph, Lifetime, Mips, PassKind, Resource, ResourceId, ResourceKind, TextureDesc,
 };
 
 use super::plan::Plan;
@@ -107,11 +107,7 @@ impl Textures {
             };
             let (size, mips) = sized(device, &resource.name, desc, screen, output)?;
             supported(device, graph, index)?;
-            let kept = resource.lifetime == Lifetime::External && !desc.format.is_depth();
-            let mut usage = usages(graph, ResourceId(index as u32));
-            if kept {
-                usage = usage | rhi::TextureUsages::COPY_DST;
-            }
+            let usage = usages(graph, ResourceId(index as u32));
             let format = texture_format(desc.format);
             let texture = backend::Texture::try_new(
                 device,
@@ -124,7 +120,7 @@ impl Textures {
                 texture,
                 format: backend::texture_format(format),
                 size,
-                kept,
+                kept: kept(resource),
                 uses: vec![Use::Undefined; mips as usize],
             });
         }
@@ -201,9 +197,20 @@ pub fn texture_format(format: Format) -> rhi::TextureFormat {
     }
 }
 
-/// What `graph`'s passes use texture `id` for.
+/// Whether [`Textures::clear_kept`] clears a texture once it is made: a
+/// color one that keeps its contents between frames.
+fn kept(resource: &Resource) -> bool {
+    let depth = matches!(&resource.kind, ResourceKind::Texture(d) if d.format.is_depth());
+    resource.lifetime == Lifetime::External && !depth
+}
+
+/// What texture `id` is used for: by `graph`'s passes, and by the clear of
+/// one that keeps its contents.
 fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
     let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
+    if kept(graph.resource(id)) {
+        usage = usage | rhi::TextureUsages::COPY_DST;
+    }
     for pass in &graph.passes {
         let attached = pass
             .color
@@ -307,16 +314,24 @@ fn supported(device: &backend::Device, graph: &FrameGraph, index: usize) -> Resu
 }
 
 /// Whether the device can use every texture `graph` owns as it does, so
-/// render passes and pipelines for them can be made.
-pub fn check_formats(device: &backend::Device, graph: &FrameGraph) -> Result<(), String> {
-    (0..graph.resources.len()).try_for_each(|index| supported(device, graph, index))
+/// render passes and pipelines for them can be made, and make those of a
+/// fixed size.
+pub fn check(device: &backend::Device, graph: &FrameGraph) -> Result<(), String> {
+    for (index, resource) in graph.resources.iter().enumerate() {
+        supported(device, graph, index)?;
+        if let ResourceKind::Texture(desc) = &resource.kind
+            && !desc.size.is_dynamic()
+        {
+            sized(device, &resource.name, desc, [1, 1], [1, 1])?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether every texture `graph` sizes by the frame can be made at render
 /// size `screen` and output size `output`: a tiny window can leave too few
-/// texels for a texture's mips. A fixed-size texture that can't be made
-/// never will be, so it isn't deferred here: making it fails and the pack
-/// unloads.
+/// texels for a texture's mips. [`check`] refused a pack with a fixed-size
+/// one that can't be, which no frame size changes.
 pub fn fits(
     device: &backend::Device,
     graph: &FrameGraph,
@@ -333,7 +348,7 @@ pub fn fits(
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::ir::{Access, Pass, Resource};
+    use pomme_shader::ir::{Access, Pass};
 
     use super::*;
 

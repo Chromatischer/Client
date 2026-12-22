@@ -41,6 +41,7 @@
 //! | E1201 | an Iris program's GLSL doesn't parse |
 //! | E1203 | an Iris program uses GLSL Pomme can't translate |
 //! | E1302 | an Iris program draws into a buffer Pomme doesn't have |
+//! | E1303 | an Iris program has more samplers than the device binds |
 //! | W1310 | an Iris program samples a texture its pass draws into |
 //! | W1503 | an Iris feature the renderer doesn't draw yet is ignored |
 //! | E1601 | naga rejects an Iris program's translated GLSL |
@@ -50,8 +51,8 @@
 //! E01xx are the manifest, E02xx the graph, E03xx WGSL modules, E04xx shaders
 //! against their passes and E07xx limits. `docs/shaders/NATIVE.md` explains
 //! each for pack authors. E1xxx are Iris packs (`crate::iris::lower`): E10xx
-//! loading, E11xx includes, E12xx GLSL, E13xx targets, E15xx features and
-//! E16xx naga. `W` codes are warnings, which don't reject a pack.
+//! loading, E11xx includes, E12xx GLSL, E13xx targets and samplers, E15xx
+//! features and E16xx naga. `W` codes are warnings, which don't reject a pack.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};

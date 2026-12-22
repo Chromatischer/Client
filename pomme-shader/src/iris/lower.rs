@@ -108,25 +108,40 @@ pub struct SampledResource {
     pub nearest: bool,
 }
 
+/// What the device a pack is lowered for can do.
+#[derive(Clone, Copy)]
+pub struct Limits<'a> {
+    /// The widest texture of a format; shadow maps shrink to it.
+    pub texture_size: &'a dyn Fn(Format) -> u32,
+    /// The most samplers a program can have.
+    pub samplers: u32,
+}
+
+impl Limits<'static> {
+    pub const NONE: Self = Self {
+        texture_size: &|_| u32::MAX,
+        samplers: u32::MAX,
+    };
+}
+
 /// The final pass, whatever its program's path.
 pub const FINAL: &str = "iris:final";
 
 /// Lowers `pack`'s frame in `dimension` (e.g. `minecraft:overworld`), or says
 /// everything wrong with it, warnings included, sorted by place in the pack.
 pub fn lower(pack: &ShaderPack, dimension: &str) -> Result<Lowered, Vec<Diagnostic>> {
-    lower_for(pack, dimension, u32::MAX, &AtomicBool::new(false))
+    lower_for(pack, dimension, Limits::NONE, &AtomicBool::new(false))
 }
 
-/// [`lower`] for a device whose textures are at most `max_texture_size`
-/// wide, which shadow maps shrink to. It stops early, with no findings that
-/// mean anything, once `cancel` is set.
+/// [`lower`] for a device with `limits`. It stops early, with no findings
+/// that mean anything, once `cancel` is set.
 pub fn lower_for(
     pack: &ShaderPack,
     dimension: &str,
-    max_texture_size: u32,
+    limits: Limits<'_>,
     cancel: &AtomicBool,
 ) -> Result<Lowered, Vec<Diagnostic>> {
-    let mut l = Lowering::new(pack, dimension, max_texture_size, cancel);
+    let mut l = Lowering::new(pack, dimension, limits, cancel);
     let programs = l.programs();
     if l.cancelled() {
         return Err(Vec::new());
@@ -409,7 +424,7 @@ type CompiledKey = (String, Geometry, AlphaTest, Option<Arc<CompiledProgram>>);
 struct Lowering<'a> {
     pack: &'a ShaderPack,
     dimension: &'a str,
-    max_texture_size: u32,
+    limits: Limits<'a>,
     cancel: &'a AtomicBool,
     diagnostics: Vec<Diagnostic>,
     graph: FrameGraph,
@@ -440,13 +455,13 @@ impl<'a> Lowering<'a> {
     fn new(
         pack: &'a ShaderPack,
         dimension: &'a str,
-        max_texture_size: u32,
+        limits: Limits<'a>,
         cancel: &'a AtomicBool,
     ) -> Self {
         Self {
             pack,
             dimension,
-            max_texture_size,
+            limits,
             cancel,
             diagnostics: Vec::new(),
             passes: Vec::new(),
@@ -582,6 +597,7 @@ impl<'a> Lowering<'a> {
         let span = file_start(&format!("shaders/{}.fsh", text.path));
         let compiled = self.compiled(&text, geometry, alpha)?;
         let buffers = self.checked_buffers(&compiled, &span, targets);
+        self.check_samplers(&compiled, &span);
         Some(Program {
             compiled,
             fills: Vec::new(),
@@ -680,6 +696,21 @@ impl<'a> Lowering<'a> {
             }
         }
         out
+    }
+
+    /// E1303 for more samplers than the device binds, sampled or only
+    /// declared: the program's bind group has them all.
+    fn check_samplers(&mut self, compiled: &CompiledProgram, span: &Span) {
+        let (count, most) = (compiled.interface.samplers.len(), self.limits.samplers);
+        if count as u64 > u64::from(most) {
+            let path = &compiled.path;
+            let d = Diagnostic::new(
+                "E1303",
+                format!("`{path}` has {count} samplers; this GPU binds at most {most}"),
+            )
+            .at(span.clone());
+            self.once(format!("E1303 {path}"), d);
+        }
     }
 
     /// A program that doesn't read, translate or compile, once per program
@@ -926,15 +957,27 @@ impl<'a> Lowering<'a> {
         self.depth = ["depthtex0", "depthtex1"]
             .map(|n| self.texture(n, Format::Depth32Float, Size::screen(), Lifetime::Transient));
         if programs.shadow() {
-            let side = settings.shadow.resolution.clamp(1, self.max_texture_size);
+            let colors: Vec<(u8, String, Format)> = used_shadow
+                .into_iter()
+                .map(|i| {
+                    let name = format!("shadowcolor{i}");
+                    let format = self.format(settings.shadowcolor.formats.get(&i), &name);
+                    (i, name, format)
+                })
+                .collect();
+            // One pass draws into them all, so the format whose textures
+            // are the smallest bounds the rest.
+            let widest = colors
+                .iter()
+                .map(|(.., format)| (self.limits.texture_size)(*format))
+                .fold((self.limits.texture_size)(Format::Depth32Float), u32::min);
+            let side = settings.shadow.resolution.clamp(1, widest.max(1));
             let size = Size::fixed(side, side);
             self.shadow_depth =
                 Some(["shadowtex0", "shadowtex1"].map(|n| {
                     self.texture(n, Format::Depth32Float, size.clone(), Lifetime::Transient)
                 }));
-            for i in used_shadow {
-                let name = format!("shadowcolor{i}");
-                let format = self.format(settings.shadowcolor.formats.get(&i), &name);
+            for (i, name, format) in colors {
                 let lifetime =
                     Clear::of(&settings.shadowcolor, i, Clear::Color([1.0; 4])).lifetime();
                 let id = self.texture(&name, format, size.clone(), lifetime);
