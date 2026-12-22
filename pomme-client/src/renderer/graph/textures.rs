@@ -14,7 +14,7 @@ use pomme_shader::ir::{
 };
 
 use super::plan::Plan;
-use crate::renderer::rhi::backend::DeviceSpace;
+use crate::renderer::rhi::backend::{DeviceSpace, MemoryBudget};
 use crate::renderer::rhi::{self, backend};
 
 /// One texture.
@@ -47,9 +47,21 @@ pub struct Textures {
     /// How many times they were made. A view made again can have a destroyed
     /// one's handle, so what names a view is good for one generation only.
     generation: u64,
+    /// Whether they are refused, unmade, if the free GPU memory doesn't fit
+    /// them.
+    within_budget: bool,
 }
 
 impl Textures {
+    /// Textures refused if the free GPU memory doesn't fit them. The
+    /// default's are tried, and refused only if the driver can't make them.
+    pub fn within_budget() -> Self {
+        Self {
+            within_budget: true,
+            ..Self::default()
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -102,9 +114,7 @@ impl Textures {
             device.wait_idle();
         }
         self.clear(device);
-        // Checked ahead, since a texture past the budget may be made all
-        // the same and slow every frame down, or lose the device.
-        has_memory(device, graph, screen, output)?;
+        self.check_budget(graph, screen, output, free_memory(device))?;
         for (index, resource) in graph.resources.iter().enumerate() {
             let ResourceKind::Texture(desc) = &resource.kind else {
                 continue;
@@ -132,6 +142,22 @@ impl Textures {
         Ok(())
     }
 
+    /// Whether `graph`'s textures may be made with `memory` free. Checked
+    /// ahead, since a texture past the budget may be made all the same and
+    /// slow every frame down, or lose the device.
+    pub(super) fn check_budget(
+        &self,
+        graph: &FrameGraph,
+        screen: [u32; 2],
+        output: [u32; 2],
+        memory: Option<(MemoryBudget, DeviceSpace)>,
+    ) -> Result<(), String> {
+        if !self.within_budget {
+            return Ok(());
+        }
+        has_memory(graph, screen, output, memory)
+    }
+
     /// Whether a frame of render size `screen` and output size `output` has
     /// `graph`'s textures to make and the free GPU memory doesn't fit them.
     pub fn short_of_memory(
@@ -142,7 +168,7 @@ impl Textures {
         output: [u32; 2],
     ) -> bool {
         self.made_for != Some((screen, output))
-            && has_memory(device, graph, screen, output).is_err()
+            && has_memory(graph, screen, output, free_memory(device)).is_err()
     }
 
     /// Whether no texture is made.
@@ -326,20 +352,26 @@ fn new_memory(mut textures: Vec<u64>, mut space: DeviceSpace) -> u64 {
     new
 }
 
-/// Whether the textures `graph` owns can be made at render size `screen`
-/// and output size `output` with the GPU memory that is free now; always
-/// where the driver reports no budget.
+/// The GPU memory budget now, and what the allocator holds of it unused;
+/// `None` where the driver reports no budget.
+fn free_memory(device: &backend::Device) -> Option<(MemoryBudget, DeviceSpace)> {
+    let budget = device.memory_budget(rhi::MemoryLocation::Device)?;
+    Some((budget, device.texture_space()))
+}
+
+/// Whether the textures `graph` owns fit in `memory` at render size `screen`
+/// and output size `output`; always where the driver reports no budget.
 fn has_memory(
-    device: &backend::Device,
     graph: &FrameGraph,
     screen: [u32; 2],
     output: [u32; 2],
+    memory: Option<(MemoryBudget, DeviceSpace)>,
 ) -> Result<(), String> {
-    let Some(budget) = device.memory_budget(rhi::MemoryLocation::Device) else {
+    let Some((budget, space)) = memory else {
         return Ok(());
     };
     let textures = texture_bytes(graph, screen, output);
-    let bytes = new_memory(textures, device.texture_space());
+    let bytes = new_memory(textures, space);
     fits_budget(bytes, budget.budget, budget.usage)
 }
 
