@@ -2769,7 +2769,8 @@ fn emit_fluid(
                     _ => flowing_region,
                 };
                 // TODO: vanilla also draws the side's back face, except with
-                // the overlay.
+                // the overlay. Iris packs draw this one from both sides
+                // (`iris::prelude`) until then.
                 uvs = fluid_side_uvs(top0, top3);
                 for p in &mut positions {
                     p[axis] = plane;

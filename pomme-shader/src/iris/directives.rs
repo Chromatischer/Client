@@ -52,6 +52,9 @@ pub struct TargetSettings {
     pub colortex: BufferSettings,
     pub shadowcolor: BufferSettings,
     pub shadow: ShadowSettings,
+    /// `noiseTextureResolution`: `noisetex`'s width and height in a pack
+    /// without its own.
+    pub noise_resolution: Option<u32>,
 }
 
 /// One family of buffers' settings, keyed by index.
@@ -156,6 +159,9 @@ impl TargetSettings {
             }
         }
         for caps in SCALAR.captures_iter(source) {
+            if &caps[1] == "noiseTextureResolution" {
+                self.noise_resolution = caps[2].parse().ok().or(self.noise_resolution);
+            }
             self.shadow.read(&caps[1], &caps[2]);
         }
         for caps in CLEAR_COLOR.captures_iter(source) {

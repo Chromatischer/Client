@@ -6,9 +6,9 @@ use std::sync::atomic::AtomicBool;
 use pomme_shader::describe::describe;
 use pomme_shader::graph::{LoadOp, StoreOp, Use};
 use pomme_shader::ir::*;
-use pomme_shader::iris::ShaderPack;
 use pomme_shader::iris::lower::{Draw, FINAL, Limits, Lowered, lower, lower_for, render};
 use pomme_shader::iris::programs::Gbuffers;
+use pomme_shader::iris::{CompiledProgram, ShaderPack};
 
 const OVERWORLD: &str = "minecraft:overworld";
 
@@ -307,6 +307,103 @@ fn one_program_can_fill_both_skies() {
     );
 }
 
+/// Water's top is a quad each way and its sides one, so each is shaded once
+/// from either side; the shadow pass culls nothing.
+#[test]
+fn water_drops_its_back_faces_but_for_fluid_sides() {
+    let pack = pack(
+        "water",
+        &[
+            ("gbuffers_water.vsh", VERTEX),
+            ("gbuffers_water.fsh", &full_screen(&[], "0")),
+            ("gbuffers_terrain.vsh", VERTEX),
+            ("gbuffers_terrain.fsh", &full_screen(&[], "0")),
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", &full_screen(&[], "0")),
+            ("final.vsh", VERTEX),
+            ("final.fsh", &full_screen(&["colortex0", "shadowtex0"], "0")),
+        ],
+    );
+    let lowered = lowered(&pack);
+    let program = |draw: Draw| {
+        let pass = lowered.passes.iter().find(|p| p.draw == Some(draw));
+        &pass.unwrap().programs[0].compiled.interface
+    };
+    let water = program(Draw::Water);
+    assert!(water.vertex.contains("flat out int pomme_two_sided;"));
+    assert!(
+        water
+            .vertex
+            .contains("pomme_two_sided = int(pomme_fluid && ")
+    );
+    let main = water.fragment.rsplit("void main()").next().unwrap();
+    let discard = main.find("if (pomme_two_sided == 0 && !gl_FrontFacing) discard;");
+    assert!(discard.unwrap() < main.find("pack_main();").unwrap());
+    for draw in [Draw::Terrain, Draw::ShadowTerrain, Draw::ShadowWater] {
+        let other = program(draw);
+        assert!(!other.vertex.contains("pomme_two_sided"), "{draw:?}");
+        assert!(!other.fragment.contains("gl_FrontFacing"), "{draw:?}");
+    }
+}
+
+/// Terrain's cutout layer has holes, its solid layer no `discard`, and a
+/// pack's own alpha test is both layers'.
+#[test]
+fn terrain_layers_are_alpha_tested_apart() {
+    const FRAGMENT: &str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+    let last = full_screen(&["colortex0", "shadowtex0"], "0");
+    let files = |properties| {
+        [
+            ("gbuffers_water.vsh", VERTEX),
+            ("gbuffers_water.fsh", FRAGMENT),
+            ("gbuffers_terrain.vsh", VERTEX),
+            ("gbuffers_terrain.fsh", FRAGMENT),
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", FRAGMENT),
+            ("final.vsh", VERTEX),
+            ("final.fsh", last.as_str()),
+            ("shaders.properties", properties),
+        ]
+    };
+    let tests = |pack: &ShaderPack, draw: Draw| -> (String, Option<String>) {
+        let lowered = lowered(pack);
+        let pass = lowered.passes.iter().find(|p| p.draw == Some(draw));
+        let program = &pass.unwrap().programs[0];
+        let test = |c: &CompiledProgram| {
+            let (_, test) = c
+                .interface
+                .fragment
+                .split_once("pomme_alpha_test() {")
+                .unwrap();
+            test.split_once('}').unwrap().0.trim().to_owned()
+        };
+        if let Some(cutout) = &program.cutout {
+            assert_eq!(cutout.vertex, program.compiled.vertex);
+            assert_eq!(cutout.sampled, program.compiled.sampled);
+        }
+        (test(&program.compiled), program.cutout.as_deref().map(test))
+    };
+    let greater = |alpha: &str| format!("if (!(pomme_FragData0.a > {alpha})) discard;");
+
+    let defaults = pack("alpha-defaults", &files(""));
+    for draw in [Draw::Terrain, Draw::ShadowTerrain] {
+        assert_eq!(
+            tests(&defaults, draw),
+            (String::new(), Some(greater("0.5"))),
+            "{draw:?}"
+        );
+    }
+    assert_eq!(tests(&defaults, Draw::Water), (greater("0.0001"), None));
+    assert_eq!(tests(&defaults, Draw::ShadowWater), (greater("0.1"), None));
+
+    let own = pack(
+        "alpha-own",
+        &files("alphaTest.gbuffers_terrain = GREATER 0.3\nalphaTest.shadow = off\n"),
+    );
+    assert_eq!(tests(&own, Draw::Terrain), (greater("0.3"), None));
+    assert_eq!(tests(&own, Draw::ShadowTerrain), (String::new(), None));
+}
+
 /// Entities and block entities cast through their own shadow programs, or
 /// `shadow`, unless the pack turns their shadows off; shadow maps are no
 /// wider than the device's textures, and sampled as the pack says.
@@ -556,6 +653,62 @@ fn findings_are_coded_and_placed() {
     let rendered = render(&findings, &pack);
     assert!(rendered.contains("warning[W1503]: `texture.composite.colortex5` is ignored"));
     assert!(rendered.contains("1 | texture.composite.colortex5 = noise.png"));
+}
+
+/// `noisetex` is the pack's image at its size, else random texels at
+/// `noiseTextureResolution`; an image that can't be used is W1504.
+#[test]
+fn noise_comes_from_the_pack() {
+    let noise = |name: &str, fragment: String, path: &str, files: &[(&str, &[u8])]| {
+        let properties = format!("texture.noise = {path}\n");
+        let pack = pack(
+            name,
+            &[
+                ("composite.vsh", VERTEX),
+                ("composite.fsh", &fragment),
+                (
+                    "shaders.properties",
+                    if path.is_empty() { "" } else { &properties },
+                ),
+            ],
+        );
+        for (path, bytes) in files {
+            std::fs::write(pack.root.join("shaders").join(path), bytes).unwrap();
+        }
+        let lowered = lowered(&pack);
+        let codes: Vec<&str> = lowered.warnings.iter().map(|w| w.code).collect();
+        (lowered.noise, codes)
+    };
+    let sampling = || full_screen(&["noisetex"], "0");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 4]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png: &[u8] = &png.into_inner();
+
+    for path in ["noise.png", "/noise.png"] {
+        let (own, codes) = noise("noise-own", sampling(), path, &[("noise.png", png)]);
+        let own = own.unwrap();
+        assert_eq!((own.width, own.height), (3, 2));
+        assert_eq!(own.pixels[..4], [1, 2, 3, 4]);
+        assert_eq!(codes, [""; 0]);
+    }
+
+    let resolution = format!("{}const int noiseTextureResolution = 64;\n", sampling());
+    let (random, codes) = noise("noise-random", resolution, "", &[]);
+    assert_eq!(random.unwrap().width, 64);
+    assert_eq!(codes, [""; 0]);
+
+    for path in ["missing.png", "../../secret.png", "broken.png"] {
+        let files: &[(&str, &[u8])] = &[("broken.png", &png[..20])];
+        let (random, codes) = noise("noise-bad", sampling(), path, files);
+        assert_eq!(random.unwrap().width, 256, "{path}");
+        assert_eq!(codes, ["W1504"], "{path}");
+    }
+
+    let (unread, codes) = noise("noise-unread", full_screen(&[], "0"), "missing.png", &[]);
+    assert_eq!(unread, None);
+    assert_eq!(codes, [""; 0]);
 }
 
 /// A kept buffer left flipped by a program that may discard is copied back,

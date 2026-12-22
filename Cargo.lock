@@ -4275,6 +4275,7 @@ dependencies = [
  "fastrand",
  "glam",
  "glsl-lang",
+ "image",
  "naga",
  "regex",
  "thiserror 2.0.21",

@@ -102,6 +102,9 @@ pub struct Context<'a> {
     pub lines: &'a [Value],
     /// Seconds since the last evaluation, for `smooth`.
     pub frame_time: f32,
+    /// Whether `/` divides two ints as C does, for `#if` lines. Iris has no
+    /// int division for custom uniforms: they divide as floats.
+    pub int_division: bool,
     /// Each `smooth` call's value, by slot; `None` before its first frame.
     pub smooth: &'a mut [Option<f32>],
     /// Names `lookup` didn't know, which read as zero.
@@ -189,14 +192,16 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, cx: &mut Context) -> Value {
         _ => {}
     }
     let (a, b) = (a.eval(cx), b.eval(cx));
-    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+    if let (Value::Int(x), Value::Int(y)) = (a, b)
+        && (op != BinOp::Div || cx.int_division)
+    {
         return match op {
             BinOp::Add => Value::Int(x.wrapping_add(y)),
             BinOp::Sub => Value::Int(x.wrapping_sub(y)),
             BinOp::Mul => Value::Int(x.wrapping_mul(y)),
             BinOp::Div => Value::Int(x.checked_div(y).unwrap_or(0)),
             BinOp::Rem => Value::Int(x.checked_rem(y).unwrap_or(0)),
-            _ => compare(op, x as f32, y as f32),
+            _ => compare(op, x, y),
         };
     }
     let f: fn(f32, f32) -> f32 = match op {
@@ -231,7 +236,7 @@ fn componentwise(args: &[Value], f: impl Fn(&[f32]) -> f32) -> Value {
     Value::from_components(out.into(), len)
 }
 
-fn compare(op: BinOp, x: f32, y: f32) -> Value {
+fn compare<T: PartialOrd>(op: BinOp, x: T, y: T) -> Value {
     Value::Bool(match op {
         BinOp::Eq => x == y,
         BinOp::Ne => x != y,
@@ -608,6 +613,7 @@ mod tests {
             lookup: &lookup,
             lines: &[],
             frame_time: 0.05,
+            int_division: false,
             smooth: &mut smooth,
             missing: Vec::new(),
         })
@@ -621,11 +627,37 @@ mod tests {
     fn arithmetic_and_precedence() {
         assert_eq!(eval("1 + 2 * 3"), Value::Int(7));
         assert_eq!(eval("(1 + 2) * 3"), Value::Int(9));
-        assert_eq!(eval("7 / 2"), Value::Int(3));
-        assert_eq!(eval("7 / 2.0"), Value::Float(3.5));
         assert_eq!(eval("-7 % 3"), Value::Int(-1));
         assert_eq!(eval("2 - -1"), Value::Int(3));
         assert_eq!(eval("1 < 2 && !(3 == 4) || 0"), Value::Bool(true));
+    }
+
+    #[test]
+    fn ints_divide_as_floats_and_stay_ints_otherwise() {
+        assert_eq!(eval("7 / 2"), Value::Float(3.5));
+        assert_eq!(eval("7 / 2.0"), Value::Float(3.5));
+        assert_eq!(eval("7 / 2 * 2"), Value::Float(7.0));
+        assert_eq!(eval("7 + 2"), Value::Int(9));
+        assert_eq!(eval("7 - 2.0"), Value::Float(5.0));
+        assert_eq!(eval("7 % 2"), Value::Int(1));
+        assert_eq!(eval("7 % 2.5"), Value::Float(2.0));
+        // Java's ints wrap, and only turn into floats beside one.
+        assert_eq!(eval("2147483647 + 1"), Value::Int(i32::MIN));
+        assert_eq!(eval("16777217 == 16777216"), Value::Bool(false));
+        assert_eq!(eval("16777217 > 16777216"), Value::Bool(true));
+        assert_eq!(eval("16777217 == 16777216.0"), Value::Bool(true));
+        let noon = [("worldTime", Value::Int(6000))];
+        assert_eq!(eval_with("worldTime / 24000", &noon), Value::Float(0.25));
+    }
+
+    #[test]
+    fn dividing_by_zero_gives_a_value() {
+        assert_eq!(eval("1 / 0"), Value::Float(f32::INFINITY));
+        assert_eq!(eval("-1 / 0"), Value::Float(f32::NEG_INFINITY));
+        assert!(eval("0 / 0").as_f32().is_nan());
+        // Java throws here.
+        assert_eq!(eval("1 % 0"), Value::Int(0));
+        assert_eq!(eval("(-2147483647 - 1) % -1"), Value::Int(0));
     }
 
     #[test]
@@ -688,6 +720,7 @@ mod tests {
                     lookup: &lookup,
                     lines: &[],
                     frame_time,
+                    int_division: false,
                     smooth: &mut state,
                     missing: Vec::new(),
                 })

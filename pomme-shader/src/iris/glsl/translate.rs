@@ -45,6 +45,8 @@ pub struct Prelude<'a> {
     /// The pack attributes this geometry feeds, as GLSL expressions; the
     /// rest read their defaults.
     pub attributes: &'a [(&'a str, &'a str)],
+    /// Flat `int`s the vertex `main` sets for the fragment one.
+    pub flags: &'a [&'a str],
 }
 
 /// A loose uniform the pack declared, at its std140 offset in the block.
@@ -294,7 +296,11 @@ pub fn translate(
     let mut fragment = parse(ShaderStage::Fragment, source.fragment)?;
     let mut vertex_globals = lift_globals(ShaderStage::Vertex, &mut vertex)?;
     let mut fragment_globals = lift_globals(ShaderStage::Fragment, &mut fragment)?;
-    for varying in builtin_varyings(source) {
+    let flags = vertex_prelude.flags.iter().map(|name| Decl {
+        is_int: true,
+        ..builtin_varying(name, "int", 1)
+    });
+    for varying in builtin_varyings(source).into_iter().chain(flags) {
         vertex_globals.varyings.push(varying.clone());
         fragment_globals.varyings.push(varying);
     }
@@ -847,14 +853,9 @@ fn array_len(spec: &ast::ArraySpecifier) -> Option<u32> {
     }
 }
 
-/// The built-in varyings OpenGL passes between the stages that `source`
-/// uses: the vertex `gl_FrontColor` the fragment reads as `gl_Color`,
-/// `gl_TexCoord[]` and `gl_FogFragCoord`.
-fn builtin_varyings(source: ProgramSource) -> Vec<Decl> {
-    static TEX_COORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\bgl_TexCoord\s*\[\s*(\d+)\s*\]").expect("static regex")
-    });
-    let varying = |name: &str, ty: &str, count: u32| Decl {
+/// A varying the pack doesn't declare, an array of more than one `count`.
+fn builtin_varying(name: &str, ty: &str, count: u32) -> Decl {
+    Decl {
         name: name.to_owned(),
         ty: ty.to_owned(),
         array: if count > 1 {
@@ -866,10 +867,19 @@ fn builtin_varyings(source: ProgramSource) -> Vec<Decl> {
         is_int: false,
         uniform: None,
         count,
-    };
+    }
+}
+
+/// The built-in varyings OpenGL passes between the stages that `source`
+/// uses: the vertex `gl_FrontColor` the fragment reads as `gl_Color`,
+/// `gl_TexCoord[]` and `gl_FogFragCoord`.
+fn builtin_varyings(source: ProgramSource) -> Vec<Decl> {
+    static TEX_COORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\bgl_TexCoord\s*\[\s*(\d+)\s*\]").expect("static regex")
+    });
     let mut varyings = Vec::new();
     if source.vertex.contains("gl_FrontColor") || source.fragment.contains("gl_Color") {
-        varyings.push(varying("pomme_FrontColor", "vec4", 1));
+        varyings.push(builtin_varying("pomme_FrontColor", "vec4", 1));
     }
     let tex_coords = [source.vertex, source.fragment]
         .iter()
@@ -879,10 +889,10 @@ fn builtin_varyings(source: ProgramSource) -> Vec<Decl> {
     if let Some(last) = tex_coords {
         // One past the highest index used, and at least two so it stays an
         // array.
-        varyings.push(varying("pomme_TexCoord", "vec4", (last + 1).max(2)));
+        varyings.push(builtin_varying("pomme_TexCoord", "vec4", (last + 1).max(2)));
     }
     if source.vertex.contains("gl_FogFragCoord") || source.fragment.contains("gl_FogFragCoord") {
-        varyings.push(varying("pomme_FogFragCoord", "float", 1));
+        varyings.push(builtin_varying("pomme_FogFragCoord", "float", 1));
     }
     varyings
 }
@@ -1198,11 +1208,13 @@ mod tests {
                 vec4 pomme_ftransform() { return pomme_ProjectionMatrix * pomme_ModelViewMatrix * pomme_Vertex; }\n",
         main: "void main() { pomme_attributes(); pack_main(); }\n",
         attributes: &[],
+        flags: &[],
     };
     const FS_PRELUDE: Prelude = Prelude {
         decls: "",
         main: "void main() { pack_main(); pomme_alpha_test(); }\n",
         attributes: &[],
+        flags: &[],
     };
 
     fn translated(vs: &str, fs: &str) -> Translated {

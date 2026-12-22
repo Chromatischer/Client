@@ -84,6 +84,7 @@ impl VanillaFrame<'_, '_> {
                 rain: sky.rain(),
                 fog_color: sky.fog_color,
                 sky_color: attributes.sky_color,
+                cloud_height: attributes.cloud_height,
                 fog: [attributes.fog_start_distance, attributes.fog_end_distance],
                 near,
                 far,
@@ -220,6 +221,11 @@ impl VanillaFrame<'_, '_> {
                     _ => OPAQUE,
                 };
                 for &layer in layers {
+                    if layer == Layer::Cutout
+                        && let Some(cutout) = &binding.variant
+                    {
+                        render.set_pipeline(cutout);
+                    }
                     r.terrain()
                         .draw(render, frame, layer, view, Some(TERRAIN_RECORDS_SET));
                 }

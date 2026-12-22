@@ -42,6 +42,7 @@ use super::directives::{
 use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
 use super::include::IncludeError;
+use super::noise::{DEFAULT_SIDE, NoiseTexture};
 use super::optimize::{self, CLEAR};
 use super::prelude::Geometry;
 use super::programs::{Gbuffers, Stage};
@@ -75,6 +76,8 @@ pub struct Lowered {
     /// The pack's shadow settings, with a shadow pass or not: the sun's path
     /// tilts by one.
     pub shadow: ShadowSettings,
+    /// What `noisetex` reads, if a program samples it.
+    pub noise: Option<NoiseTexture>,
 }
 
 /// What one engine pass of the graph draws with.
@@ -94,6 +97,9 @@ pub struct ProgramPass {
 pub struct PassProgram {
     /// Shared by the passes that draw with the same program.
     pub compiled: Arc<CompiledProgram>,
+    /// The program with the alpha test of terrain's cutout layer, unless the
+    /// solid layer's, in `compiled`, is the same.
+    pub cutout: Option<Arc<CompiledProgram>>,
     /// The `gbuffers_*` programs of its pass it stands for: both of the
     /// sky's if the pack has one program for them.
     pub fills: Vec<Gbuffers>,
@@ -153,6 +159,7 @@ pub fn lower_for(
     }
     l.warn_ignored(&programs);
     l.resources(&programs);
+    let noise = l.noise(&programs);
     l.frame(&programs);
     let mut spans = std::mem::take(&mut l.spans);
     optimize::optimize(&mut l.graph, &mut l.passes, &mut spans);
@@ -175,6 +182,7 @@ pub fn lower_for(
             warnings: findings,
             passes: l.passes,
             shadow: l.settings.shadow,
+            noise,
         }),
         _ => Err(findings),
     }
@@ -304,13 +312,20 @@ impl Draw {
         }
     }
 
-    /// Iris's alpha test for the vanilla render type it draws.
+    /// Iris's alpha test (`ShaderKey`) for the vanilla render type it draws,
+    /// the solid layer's for terrain.
     fn alpha_test(self) -> AlphaTest {
         match self {
             Self::ShadowTerrain | Self::Terrain | Self::Sky => AlphaTest::OFF,
-            Self::EntityEyes => AlphaTest::NON_ZERO,
+            Self::EntityEyes | Self::Water => AlphaTest::NON_ZERO,
             _ => AlphaTest::ONE_TENTH,
         }
+    }
+
+    /// [`Draw::alpha_test`] for terrain's cutout layer, a program of its own
+    /// so that the solid layer keeps its early depth writes.
+    fn cutout_alpha_test(self) -> Option<AlphaTest> {
+        (self.cast() == Self::Terrain).then_some(AlphaTest::HALF)
     }
 
     /// Whether it writes the depth it tests: the sky and eyes don't.
@@ -337,6 +352,7 @@ impl Draw {
 /// point.
 struct Program {
     compiled: Arc<CompiledProgram>,
+    cutout: Option<Arc<CompiledProgram>>,
     fills: Vec<Gbuffers>,
     span: Span,
     /// Its draw buffers, checked: the directive's, else one per
@@ -522,17 +538,25 @@ impl<'a> Lowering<'a> {
                 } else {
                     self.found(pack.gbuffers(self.dimension, gbuffers))
                 };
-                let geometry = super::gbuffers_geometry(gbuffers);
+                let geometry = match draw {
+                    Draw::ShadowWater => Geometry::ShadowWater,
+                    _ => super::gbuffers_geometry(gbuffers),
+                };
                 let targets = if draw.shadow() {
                     Targets::Shadowcolor
                 } else {
                     Targets::Colortex
                 };
-                let compiled =
-                    text.and_then(|t| self.compile(t, geometry, draw.alpha_test(), targets));
-                let Some(mut p) = compiled else {
+                let Some(text) = text else {
                     continue;
                 };
+                let cutout = draw
+                    .cutout_alpha_test()
+                    .and_then(|alpha| self.compiled(&text, geometry, alpha));
+                let Some(mut p) = self.compile(text, geometry, draw.alpha_test(), targets) else {
+                    continue;
+                };
+                p.cutout = cutout.filter(|c| !Arc::ptr_eq(c, &p.compiled));
                 match list
                     .iter_mut()
                     .find(|q: &&mut Program| q.path() == p.path())
@@ -608,6 +632,7 @@ impl<'a> Lowering<'a> {
         self.check_samplers(&compiled, &span);
         Some(Program {
             compiled,
+            cutout: None,
             fills: Vec::new(),
             span,
             buffers,
@@ -622,6 +647,7 @@ impl<'a> Lowering<'a> {
         geometry: Geometry,
         alpha: AlphaTest,
     ) -> Option<Arc<CompiledProgram>> {
+        let alpha = text.alpha_test.unwrap_or(alpha);
         let known = self
             .compiled
             .iter()
@@ -842,10 +868,9 @@ impl<'a> Lowering<'a> {
             .pack
             .properties()
             .map(|(k, _)| k)
-            .filter(|k| {
-                IGNORED_PROPERTIES
-                    .iter()
-                    .any(|(prefix, _)| k.starts_with(prefix))
+            .filter(|&k| {
+                let ignored = |(prefix, _): &(&str, _)| k.starts_with(prefix);
+                k != NOISE_PROPERTY && IGNORED_PROPERTIES.iter().any(ignored)
             })
             .map(str::to_owned)
             .collect();
@@ -1001,6 +1026,40 @@ impl<'a> Lowering<'a> {
             lifetime: Lifetime::External,
         });
         self.swapchain = ResourceId(self.graph.resources.len() as u32 - 1);
+    }
+
+    /// What `noisetex` reads, if a program samples it: the pack's image, or
+    /// random texels, with W1504 for an image that can't be used.
+    fn noise(&mut self, programs: &Programs) -> Option<NoiseTexture> {
+        programs.all().find(|(_, p)| {
+            let samplers = &p.compiled.interface.samplers;
+            samplers
+                .iter()
+                .any(|s| s.name == "noisetex" && p.compiled.sampled.contains(&s.binding))
+        })?;
+        if let Some(path) = self.pack.property(NOISE_PROPERTY) {
+            match self.noise_image(path) {
+                Ok(noise) => return Some(noise),
+                Err(error) => {
+                    let span = self.property_lines().remove(NOISE_PROPERTY);
+                    let message = format!("`{NOISE_PROPERTY}` is random texels instead: {error}");
+                    self.diagnostics
+                        .push(Diagnostic::new("W1504", message).at(span));
+                }
+            }
+        }
+        let side = self.settings.noise_resolution.unwrap_or(DEFAULT_SIDE);
+        Some(NoiseTexture::random(side))
+    }
+
+    fn noise_image(&self, path: &str) -> Result<NoiseTexture, String> {
+        // Iris takes the pack's `shaders/` as the root of a leading slash.
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let bytes = self
+            .pack
+            .read_binary(path)
+            .ok_or_else(|| format!("the pack has no file `{path}` it can read"))?;
+        NoiseTexture::decode(&bytes).map_err(|e| format!("`{path}`: {e}"))
     }
 
     /// The format of Iris's `<buffer>Format = name`, as the renderer makes
@@ -1320,6 +1379,7 @@ impl<'a> Lowering<'a> {
             }
             drawn.push(PassProgram {
                 compiled: Arc::clone(&p.compiled),
+                cutout: p.cutout.clone(),
                 fills: p.fills.clone(),
                 color: p.buffers.iter().filter_map(|&b| target(self, b)).collect(),
                 depth: depth.as_ref().map(|d| d.target.resource),
@@ -1439,6 +1499,7 @@ impl<'a> Lowering<'a> {
             draw: None,
             programs: vec![PassProgram {
                 compiled: Arc::clone(&p.compiled),
+                cutout: None,
                 fills: Vec::new(),
                 color: color.iter().map(|c| c.target.resource).collect(),
                 depth: None,
@@ -1504,6 +1565,8 @@ fn is_program_name(name: &str) -> bool {
 
 /// `shaders.properties` keys the renderer doesn't read yet, by prefix, and
 /// what follows from that.
+const NOISE_PROPERTY: &str = "texture.noise";
+
 const IGNORED_PROPERTIES: [(&str, &str); 7] = [
     ("texture.", "custom textures read white"),
     ("flip.", "buffers flip only when a pass writes them"),

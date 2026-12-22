@@ -1,5 +1,6 @@
 //! A pack's `shaders/` tree, read from a folder or straight out of its zip.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -94,17 +95,33 @@ impl PackSource {
 
     /// The file at `path`, relative to `shaders/` with `/` separators.
     pub fn read(&self, path: &str) -> Option<String> {
-        let bytes = match self {
+        let bytes = self.bytes(path)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn bytes(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        match self {
             Self::Dir(root) => {
                 let path = root.join(inside(path)?);
                 if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
                     return None;
                 }
-                std::fs::read(path).ok()?
+                std::fs::read(path).ok().map(Cow::Owned)
             }
-            Self::Zip(files) => files.get(path)?.clone(),
-        };
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+            Self::Zip(files) => files.get(path).map(|b| Cow::Borrowed(&b[..])),
+        }
+    }
+
+    /// The binary file at `path`, as [`PackSource::read`] finds it, unless a
+    /// symlink takes it out of the pack.
+    pub fn read_binary(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        if let Self::Dir(root) = self {
+            let real = std::fs::canonicalize(root.join(inside(path)?)).ok()?;
+            if !real.starts_with(std::fs::canonicalize(root).ok()?) {
+                return None;
+            }
+        }
+        self.bytes(path)
     }
 
     /// Every file's path, relative to `shaders/`, sorted.
@@ -204,6 +221,23 @@ mod tests {
         let files = PackSource::open(&root).unwrap().files();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(files, ["final.fsh"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_files_stay_inside_the_pack() {
+        let root = std::env::temp_dir().join(format!("pomme_pack_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("shaders")).unwrap();
+        std::fs::write(root.join("outside.png"), "x").unwrap();
+        std::fs::write(root.join("shaders/own.png"), "x").unwrap();
+        std::os::unix::fs::symlink("own.png", root.join("shaders/alias.png")).unwrap();
+        std::os::unix::fs::symlink("../outside.png", root.join("shaders/link.png")).unwrap();
+        let source = PackSource::open(&root).unwrap();
+        let read = ["own.png", "alias.png", "link.png", "../outside.png"]
+            .map(|path| source.read_binary(path).is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(read, [true, true, false, false]);
     }
 
     #[test]
