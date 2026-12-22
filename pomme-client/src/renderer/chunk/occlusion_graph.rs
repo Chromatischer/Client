@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, Sender};
 use glam::DVec3;
 
 use super::buffer::column_is_near;
+use super::rock_light::{self, Light};
 use crate::position::ChunkPos;
 
 /// The six block faces, ordinals matching vanilla `Direction`
@@ -73,17 +74,34 @@ impl Face {
 
 /// Symmetric 6x6 face-to-face connectivity (36 bits): bit `a*6+b` set means a
 /// sightline crosses the section between faces `a` and `b`. A fully-empty
-/// section connects all faces; a fully-solid one connects none.
-#[derive(Clone, Copy, Default)]
+/// section connects all faces; a fully-solid one connects none. The next bit
+/// tells whether the section holds an opaque block at all.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisibilitySet(u64);
 
 impl VisibilitySet {
+    const HOLDS_OPAQUE: u64 = 1 << 36;
+
     pub const fn none() -> Self {
         VisibilitySet(0)
     }
 
     pub const fn all() -> Self {
         VisibilitySet((1u64 << 36) - 1)
+    }
+
+    /// Of a section nothing is known about: see-through, though it may hold
+    /// anything.
+    pub const fn unknown() -> Self {
+        Self::all().holding_opaque()
+    }
+
+    const fn holding_opaque(self) -> Self {
+        Self(self.0 | Self::HOLDS_OPAQUE)
+    }
+
+    pub const fn holds_opaque(self) -> bool {
+        self.0 & Self::HOLDS_OPAQUE != 0
     }
 
     /// Whether a sightline crosses the section between faces `a` and `b`.
@@ -150,14 +168,17 @@ pub fn compute_visibility(opaque: impl Fn(usize, usize, usize) -> bool) -> Visib
     }
     // VisGraph.resolve() short-circuits: sparse fill => every face connected,
     // fully solid => none.
-    if opaque_count < 256 {
+    if opaque_count == 0 {
         return VisibilitySet::all();
     }
+    if opaque_count < 256 {
+        return VisibilitySet::all().holding_opaque();
+    }
     if opaque_count == 4096 {
-        return VisibilitySet::none();
+        return VisibilitySet::none().holding_opaque();
     }
 
-    let mut vis = VisibilitySet::none();
+    let mut vis = VisibilitySet::none().holding_opaque();
     let mut stack: Vec<usize> = Vec::new();
     for z in 0..16usize {
         for y in 0..16usize {
@@ -455,7 +476,7 @@ pub fn section_mask(n: i32) -> u32 {
 
 /// Conservative AABB-vs-frustum test (the dominant-corner max-dot used by
 /// `cull.comp`): true unless the box is fully behind some plane.
-pub(crate) fn aabb_in_frustum(mn: &[f32; 3], mx: &[f32; 3], planes: &[[f32; 4]; 6]) -> bool {
+pub(crate) fn aabb_in_frustum(mn: &[f32; 3], mx: &[f32; 3], planes: &[[f32; 4]]) -> bool {
     for p in planes {
         let d = p[0] * if p[0] >= 0.0 { mx[0] } else { mn[0] }
             + p[1] * if p[1] >= 0.0 { mx[1] } else { mn[1] }
@@ -500,6 +521,8 @@ pub struct Walk {
     pub section_count: i32,
     /// Whether occluded sections are left out of what the renderer draws.
     pub occlusion: bool,
+    /// The light of a shader pack's shadow pass.
+    pub light: Option<Light>,
 }
 
 /// A walk's outcome, per loaded column.
@@ -510,6 +533,9 @@ pub struct Visibility {
     pub draw: Arc<HashMap<ChunkPos, u32>>,
     /// The in-frustum columns with a visible section, and their masks.
     pub in_view: HashMap<ChunkPos, u32>,
+    /// The sections [`Walk::light`] may reach through rock, no column's
+    /// without a light.
+    pub lit_through: Arc<HashMap<ChunkPos, u32>>,
 }
 
 impl Walk {
@@ -569,6 +595,9 @@ impl Walk {
             }
             masks.insert(pos, mask);
         }
+        let lit_through = self.light.map(|light| {
+            rock_light::compute(section_vis, columns, &light, self.min_y, self.section_count)
+        });
         let draw = if self.occlusion {
             Arc::new(masks)
         } else {
@@ -578,6 +607,7 @@ impl Walk {
             generation: self.generation,
             draw,
             in_view,
+            lit_through: Arc::new(lit_through.unwrap_or_default()),
         }
     }
 }
@@ -757,6 +787,7 @@ mod tests {
             min_y: 0,
             section_count: 8,
             occlusion: true,
+            light: None,
         }
     }
 

@@ -223,9 +223,71 @@ pub struct SectionMesh {
     /// Number of leading `indices` that belong to the solid (no-discard) pass;
     /// the rest are cutout (discard) geometry.
     pub solid_index_count: u32,
+    /// How many of the solid then of the cutout indices each facing has, in
+    /// which order they lie.
+    pub facing_index_counts: [[u32; FACINGS]; 2],
     /// Translucent indices into the same `vertices`, drawn in a separate
     /// blended pass after opaque geometry.
     pub translucent_indices: Vec<u32>,
+}
+
+/// How many ways [`facing`] tells quads apart.
+pub const FACINGS: usize = 7;
+
+/// Which way `quad` faces, for the cull to leave out quads the eye is behind
+/// before they reach a vertex shader: 0..3 toward -Z, -Y and -X, 4..7 toward
+/// +X, +Y and +Z, and 3 any other way. Whatever one side of each axis a
+/// section is seen from, the facings to draw then lie in three runs at most.
+fn facing(quad: &[TerrainVertex]) -> usize {
+    const ANY: usize = 3;
+    let at = |i: usize| quad[i % 4].position;
+    let Some(axis) = (0..3).find(|&k| quad.iter().all(|v| v.position[k] == at(0)[k])) else {
+        return ANY;
+    };
+    // Each corner's turn, positive counter-clockwise seen from the axis's
+    // far end: front faces wind that way.
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let mut turns = (0..4).map(|i| {
+        let (a, b, c) = (at(i), at(i + 1), at(i + 2));
+        (b[u] - a[u]) * (c[v] - b[v]) - (b[v] - a[v]) * (c[u] - b[u])
+    });
+    if turns.clone().all(|turn| turn > 0.0) {
+        ANY + 1 + axis
+    } else if turns.all(|turn| turn < 0.0) {
+        ANY - 1 - axis
+    } else {
+        ANY
+    }
+}
+
+/// Appends `indices`, six to a quad of `vertices`, to `sorted` with the quads
+/// in the order of their [`facing`]s, returning each one's index count.
+fn sort_by_facing(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+    sorted: &mut Vec<u32>,
+) -> [u32; FACINGS] {
+    let (quads, rest) = indices.as_chunks::<6>();
+    debug_assert!(rest.is_empty(), "terrain indices come in quads");
+    let facings: Vec<u8> = quads
+        .iter()
+        .map(|quad| {
+            let first = quad[0] as usize & !3;
+            facing(&vertices[first..first + 4]) as u8
+        })
+        .collect();
+    let mut counts = [0; FACINGS];
+    for &facing in &facings {
+        counts[facing as usize] += 1;
+    }
+    let present = (0..FACINGS).filter(|&wanted| counts[wanted] != 0);
+    for wanted in present {
+        let of_facing = quads.iter().zip(&facings);
+        for (quad, _) in of_facing.filter(|(_, facing)| **facing as usize == wanted) {
+            sorted.extend_from_slice(quad);
+        }
+    }
+    counts.map(|quads| quads * 6)
 }
 
 impl SectionMesh {
@@ -249,7 +311,8 @@ struct MeshSink {
 
 impl MeshSink {
     /// The finished section, sized exactly, with cutout indices after solid
-    /// (recording the split), the section-local AABB from the float positions
+    /// (recording the split) and each by facing, the section-local AABB from
+    /// the float positions
     /// and the vertices quantized so upload is a plain memcpy; `None` if it
     /// drew nothing. Leaves the sink empty for the next section.
     fn finish(&mut self, section_index: i32) -> Option<SectionMesh> {
@@ -257,8 +320,8 @@ impl MeshSink {
             (!self.solid.is_empty() || !self.cutout.is_empty() || !self.translucent.is_empty())
                 .then(|| {
                     let mut indices = Vec::with_capacity(self.solid.len() + self.cutout.len());
-                    indices.extend_from_slice(&self.solid);
-                    indices.extend_from_slice(&self.cutout);
+                    let facing_index_counts = [&self.solid, &self.cutout]
+                        .map(|layer| sort_by_facing(&self.vertices, layer, &mut indices));
                     let (vertices, records) = pack_quads(&self.vertices);
                     SectionMesh {
                         section_index,
@@ -267,6 +330,7 @@ impl MeshSink {
                         aabb: section_aabb(&self.vertices),
                         indices,
                         solid_index_count: self.solid.len() as u32,
+                        facing_index_counts,
                         translucent_indices: self.translucent.clone(),
                     }
                 });
@@ -3099,6 +3163,70 @@ mod fluid_height_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod facing_tests {
+    use super::*;
+
+    fn quad(sink: &mut MeshSink, positions: &[[f32; 3]; 4], opaque: bool) {
+        let region = AtlasRegion {
+            opaque,
+            ..AtlasRegion::UNIT
+        };
+        let light = [VertexLight::flat(1.0, LightLevels::new(15, 0)); 4];
+        let uvs = [[0.0; 2]; 4];
+        emit_face(
+            sink,
+            [3.0, 7.0, 1.0],
+            positions,
+            None,
+            &uvs,
+            light,
+            region,
+            0,
+        );
+    }
+
+    #[test]
+    fn faces_are_told_apart_by_where_they_point() {
+        for dir in &CUBE_FACE_DIRS {
+            let mut sink = MeshSink::default();
+            let (positions, _) = cube_face_geometry(*dir);
+            quad(&mut sink, &positions, true);
+            let [x, y, z] = dir.offset();
+            let toward = (x + 2 * y + 3 * z).clamp(-3, 3);
+            assert_eq!(facing(&sink.vertices) as i32, 3 + toward, "{dir:?}");
+            // Leant over, it's seen from more than one side of an axis.
+            let mut leant = positions;
+            leant[0] = leant[0].map(|c| c * 0.9 + 0.05);
+            let mut sink = MeshSink::default();
+            quad(&mut sink, &leant, true);
+            assert_eq!(facing(&sink.vertices), 3, "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_sections_indices_lie_by_layer_then_facing() {
+        let mut sink = MeshSink::default();
+        for opaque in [true, false, true] {
+            for dir in &CUBE_FACE_DIRS {
+                quad(&mut sink, &cube_face_geometry(*dir).0, opaque);
+            }
+        }
+        let section = sink.finish(0).unwrap();
+        assert_eq!(section.solid_index_count, 72);
+        assert_eq!(
+            section.facing_index_counts,
+            [[12, 12, 12, 0, 12, 12, 12], [6, 6, 6, 0, 6, 6, 6]]
+        );
+        let mut quads: Vec<u32> = section.indices.iter().map(|i| i / 4).collect();
+        quads.dedup();
+        assert_eq!(quads.len(), 18);
+        // Each layer's quads of one facing keep their order.
+        let solid: Vec<_> = quads[..12].as_chunks::<2>().0.to_vec();
+        assert!(solid.iter().all(|[a, b]| a + 12 == *b));
     }
 }
 

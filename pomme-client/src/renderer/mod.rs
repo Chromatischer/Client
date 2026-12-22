@@ -50,6 +50,7 @@ use chunk::buffer::{ChunkBufferStore, Layer, View};
 use chunk::mesh_source::MeshSource;
 use chunk::mesher::ChunkMeshData;
 use chunk::moving_blocks::{MovingBlockBuffers, MovingBlockRender};
+use chunk::rock_light::Light;
 use glam::{Mat4, Vec3, dvec3};
 use pipelines::block_entity::BlockEntityPipeline;
 pub use pipelines::block_entity::{BlockEntityList, BlockEntityRenderInfo};
@@ -1394,12 +1395,24 @@ impl Renderer {
     /// Push the CPU visibility graph's per-column visible-section masks to the
     /// chunk buffer store, which omits occluded sections from the GPU cull,
     /// and to the distant bounds, which follow what it draws.
-    pub fn set_chunk_visibility(&mut self, vis: Arc<HashMap<ChunkPos, u32>>) {
+    pub fn set_chunk_visibility(
+        &mut self,
+        vis: Arc<HashMap<ChunkPos, u32>>,
+        lit_through: Arc<HashMap<ChunkPos, u32>>,
+    ) {
         if let Some(distant) = &mut self.distant {
             distant.buffers.set_visibility(&self.ctx.device, &vis);
         }
         self.chunk_visibility = vis.clone();
-        self.chunk_buffers.set_chunk_visibility(vis);
+        self.chunk_buffers.set_chunk_visibility(vis, lit_through);
+    }
+
+    /// The light an Iris pack's shadow pass last drew from.
+    pub fn shadow_light(&self) -> Option<Light> {
+        match self.packs.active() {
+            Some(packs::Active::Iris(pack)) => pack.renderer.shadow_light(),
+            _ => None,
+        }
     }
 
     /// Arm a vanilla F2 screenshot; captured on the next presented frame.

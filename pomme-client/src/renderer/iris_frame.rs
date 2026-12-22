@@ -3,12 +3,12 @@
 //! ([`crate::shaderpack::lower`]) draws. The executor has cleared, copied
 //! and opened render passes by then; the sky alone opens its own.
 
+use super::chunk::casters::Casters;
 use super::frame::VanillaFrame;
 use super::graph::Target;
 use super::pipelines::entity_renderer::{DrawTarget, PackLayer};
-use super::pipelines::shaderpack::{PackFrame, PackRenderer, TERRAIN_RECORDS_SET};
+use super::pipelines::shaderpack::{PackFrame, PackRenderer, TERRAIN_RECORDS_SET, shadow_casters};
 use super::{Layer, RenderMode, View, entity_cull_distance, rhi};
-use crate::renderer::camera::Camera;
 use crate::shaderpack::lower::Draw;
 use crate::shaderpack::optimize::CLEAR;
 
@@ -18,16 +18,16 @@ const TRANSLUCENT: &[Layer] = &[Layer::Translucent];
 /// An Iris pack drawing the frame.
 pub(super) struct IrisFrame<'a> {
     pub pack: &'a mut PackRenderer,
-    /// The shadow view's frustum, once [`VanillaFrame::prepare_iris`] culled
-    /// with it, if the pack has a shadow pass.
-    shadow_planes: Option<[[f32; 4]; 6]>,
+    /// What the shadow pass draws, once [`VanillaFrame::prepare_iris`] culled
+    /// the chunks for it, if the pack has one.
+    casters: Option<Casters>,
 }
 
 impl<'a> IrisFrame<'a> {
     pub fn new(pack: &'a mut PackRenderer) -> Self {
         Self {
             pack,
-            shadow_planes: None,
+            casters: None,
         }
     }
 }
@@ -85,17 +85,17 @@ impl VanillaFrame<'_, '_> {
         );
         r.moving_block_buffers
             .upload(&r.ctx.device, self.frame, moving_blocks);
-        iris.shadow_planes = iris.pack.shadow_view_projection().map(|shadow| {
-            let planes = Camera::planes_from_view_projection(shadow);
+        iris.casters = iris.pack.shadow_light().map(|light| {
+            let casters = shadow_casters(&light, &r.camera.frustum_planes());
             r.chunk_buffers.dispatch_shadow_cull(
                 &r.ctx.device,
                 encoder,
                 self.frame,
-                &planes,
+                &casters,
                 anchor,
                 eye,
             );
-            planes
+            casters
         });
     }
 
@@ -208,7 +208,7 @@ impl VanillaFrame<'_, '_> {
                 }
             }
             Draw::ShadowEntities => {
-                let Some(planes) = &iris.shadow_planes else {
+                let Some(casters) = &iris.casters else {
                     return;
                 };
                 let eye = r.camera_render_position();
@@ -217,7 +217,7 @@ impl VanillaFrame<'_, '_> {
                     render,
                     frame,
                     entities,
-                    planes,
+                    &casters.planes,
                     anchor,
                     eye,
                     entity_cull_distance(*render_distance),

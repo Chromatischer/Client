@@ -12,7 +12,10 @@ use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 use pomme_shader::graph::texture;
 use pomme_shader::ir::{FrameGraph, PassKind, ResourceId, ResourceKind};
 
+use crate::renderer::camera::Camera;
 use crate::renderer::chunk::atlas::TextureAtlas;
+use crate::renderer::chunk::casters::{self, Casters};
+use crate::renderer::chunk::rock_light::Light;
 use crate::renderer::geometry::Source;
 use crate::renderer::graph::owned_places;
 use crate::renderer::graph::textures::{Textures, texture_format};
@@ -466,9 +469,9 @@ pub struct PackRenderer {
     pub shadow_casters: ShadowCasters,
     /// Iris's `sky` directive: whether the sky starts with the horizon.
     pub horizon: bool,
-    /// The shadow view's projection times model-view, from the last
-    /// [`Self::prepare`].
-    shadow_view_projection: Mat4,
+    /// What the last [`Self::prepare`] had the shadow pass draw from, if the
+    /// pack has one.
+    shadow_light: Option<Light>,
     previous: Option<Previous>,
     frame_counter: u32,
     started: std::time::Instant,
@@ -881,7 +884,7 @@ impl PackRenderer {
             shadow_settings,
             shadow_casters,
             horizon,
-            shadow_view_projection: Mat4::IDENTITY,
+            shadow_light: None,
             previous: None,
             frame_counter: 0,
             started: std::time::Instant::now(),
@@ -938,10 +941,10 @@ impl PackRenderer {
         self.shadow_settings.sun_path_rotation
     }
 
-    /// The shadow view's projection times model-view, or `None` if the pack
-    /// has no shadow pass.
-    pub fn shadow_view_projection(&self) -> Option<Mat4> {
-        (!self.shadow_frame_buffers.is_empty()).then_some(self.shadow_view_projection)
+    /// The light the last shadow pass drew from, `None` if the pack has no
+    /// shadow pass.
+    pub fn shadow_light(&self) -> Option<Light> {
+        self.shadow_light
     }
 
     /// Fills the frame's uniforms for every program.
@@ -975,7 +978,12 @@ impl PackRenderer {
             shadow_angle(data.sun_angle_degrees),
             data.camera,
         );
-        self.shadow_view_projection = shadow.projection * shadow.model_view;
+        self.shadow_light = (!self.shadow_frame_buffers.is_empty()).then(|| Light {
+            // The shadow view looks away from the light.
+            toward: shadow.model_view.row(2).truncate().normalize(),
+            planes: Camera::planes_from_view_projection(shadow.projection * shadow.model_view),
+            eye: data.camera,
+        });
         if let Some(buffer) = self.shadow_frame_buffers.get_mut(frame) {
             buffer.write(bytemuck::bytes_of(&frame_uniform(
                 shadow.model_view,
@@ -1143,6 +1151,21 @@ fn create_frame_buffers(device: &rhi::backend::Device) -> Vec<rhi::backend::Buff
 struct ShadowMatrices {
     model_view: Mat4,
     projection: Mat4,
+}
+
+/// How far around the camera's view the shadow maps have every shadow, in
+/// blocks: what a pack may look up beside the point it shades, to soften a
+/// shadow's edge or keep one off its caster.
+const SHADOW_MARGIN: f32 = 4.0;
+
+/// What a shadow pass has to draw from `light`: what is in its view and casts
+/// into the camera's, inside the planes `view`.
+pub fn shadow_casters(light: &Light, view: &[[f32; 4]; 6]) -> Casters {
+    let into_view = casters::planes(view, light.toward, SHADOW_MARGIN);
+    Casters {
+        toward: light.toward,
+        planes: light.planes.into_iter().chain(into_view).collect(),
+    }
 }
 
 /// Iris's `shadowAngle`: the sun's angle by day, the moon's by night, as a

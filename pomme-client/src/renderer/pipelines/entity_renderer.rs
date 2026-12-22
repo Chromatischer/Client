@@ -4142,7 +4142,7 @@ impl EntityRenderer {
         pass: &mut rhi::backend::RenderPassEncoder,
         frame: usize,
         entities: &[EntityRenderInfo],
-        frustum: &[[f32; 4]; 6],
+        frustum: &[[f32; 4]],
         anchor: glam::DVec3,
         eye: glam::DVec3,
         cull_dist: f32,
@@ -4165,7 +4165,7 @@ impl EntityRenderer {
         &mut self,
         frame: usize,
         entities: &[EntityRenderInfo],
-        frustum: &[[f32; 4]; 6],
+        frustum: &[[f32; 4]],
         anchor: glam::DVec3,
         eye: glam::DVec3,
         cull_dist: f32,
@@ -4237,7 +4237,7 @@ impl EntityRenderer {
         &mut self,
         frame: usize,
         entities: &[EntityRenderInfo],
-        frustum: &[[f32; 4]; 6],
+        frustum: &[[f32; 4]],
         anchor: glam::DVec3,
         eye: glam::DVec3,
         cull_dist: f32,
@@ -5108,7 +5108,7 @@ pub(crate) fn entity_bounds(kind: EntityKind, is_baby: bool) -> (f32, f32) {
 /// rebased against the eye in f64 first.
 fn entity_visible(
     info: &EntityRenderInfo,
-    frustum: &[[f32; 4]; 6],
+    frustum: &[[f32; 4]],
     eye: glam::DVec3,
     cull_dist: f32,
 ) -> bool {
