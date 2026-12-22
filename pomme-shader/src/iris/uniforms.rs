@@ -115,6 +115,7 @@ impl CustomUniforms {
             let mut cx = Context {
                 lookup: &lookup,
                 frame_time,
+                int_division: false,
                 smooth: &mut self.smooth,
                 missing: Vec::new(),
             };
@@ -178,6 +179,31 @@ mod tests {
         );
         assert_eq!(uniforms.get("even"), Some(Value::Bool(false)));
         assert_eq!(uniforms.get("difX"), None);
+    }
+
+    /// Iris refuses a float for an int line at load; Pomme truncates it, as
+    /// Iris's own `floor` to an int does.
+    #[test]
+    fn declared_types_take_the_expressions_value() {
+        let properties = parse_ordered(
+            "uniform.float.timeAngle = worldTime / 24000\n\
+             uniform.int.half = floor(worldTime / 4000)\n\
+             uniform.int.phase = worldTime % 1000\n\
+             variable.int.hours = floor(worldTime / 1000)\n\
+             uniform.float.quarters = hours / 24\n\
+             uniform.int.unbounded = floor(worldTime / 0)\n\
+             uniform.float.sum = worldTime + 1\n",
+        );
+        let mut uniforms = CustomUniforms::parse(&properties);
+        let builtin = |name: &str| (name == "worldTime").then_some(Value::Int(18_500));
+        uniforms.evaluate(&builtin, 0.0);
+        let get = |name| uniforms.get(name).unwrap();
+        assert_eq!(get("timeAngle"), Value::Float(18_500.0 / 24_000.0));
+        assert_eq!(get("half"), Value::Int(4));
+        assert_eq!(get("phase"), Value::Int(500));
+        assert_eq!(get("quarters"), Value::Float(0.75));
+        assert_eq!(get("unbounded"), Value::Int(i32::MAX));
+        assert_eq!(get("sum"), Value::Float(18_501.0));
     }
 
     #[test]
