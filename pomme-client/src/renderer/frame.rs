@@ -47,7 +47,7 @@ pub(super) struct VanillaFrame<'a, 'm> {
     pub pack_draws_distant: bool,
     /// The CPU time the chunks' draws took to record.
     pub cull_ms: f32,
-    /// Whether each of a native pack's passes is timed, not their sum.
+    /// Whether each of a pack's passes is timed, not their sum.
     pub time_pack_passes: bool,
     /// The CPU time to record what precedes each stamp.
     pub cpu: Vec<(PassName, f32)>,
@@ -859,17 +859,26 @@ impl Hooks for VanillaFrame<'_, '_> {
     }
 
     /// A native pack's passes count toward one `native` stamp, after its
-    /// present pass, unless each is timed, and an Iris pack's toward one
-    /// `pack`, after its last.
-    fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str, engine: bool) {
-        let iris = self.iris.as_ref();
-        let stamp: Option<PassName> = match engine {
-            _ if iris.is_some_and(|i| i.pack.last_step == name) => Some("pack".into()),
-            true => VanillaPass::from_name(name).and_then(stamp).map(Into::into),
-            // Its copies, which the executor records itself.
-            false if iris.is_some() => None,
-            false if self.time_pack_passes => Some(format!("pack/{name}").into()),
-            false => (name == tools::PRESENT).then_some("native".into()),
+    /// present pass, and an Iris pack's toward one `pack`, after its last,
+    /// unless each is timed.
+    fn pass_recorded(
+        &mut self,
+        encoder: &rhi::backend::CommandEncoder,
+        name: &str,
+        engine: Option<&str>,
+    ) {
+        let own = || Some(PassName::from(format!("pack/{name}")));
+        let stamp: Option<PassName> = match (engine, &self.iris) {
+            (Some(engine), iris) if iris.is_none() || !engine.starts_with(vanilla::IRIS) => {
+                VanillaPass::from_name(engine)
+                    .and_then(stamp)
+                    .map(Into::into)
+            }
+            _ if self.time_pack_passes => own(),
+            (engine, Some(iris)) => {
+                (iris.pack.last_step == engine.unwrap_or(name)).then_some("pack".into())
+            }
+            (_, None) => (name == tools::PRESENT).then_some("native".into()),
         };
         if let Some(stamp) = stamp {
             let took = self.since_last_stamp();

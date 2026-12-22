@@ -625,6 +625,8 @@ struct FrameSample {
     interval_ms: f32,
     frame_ms: f32,
     fence_ms: f32,
+    /// Waiting for an image to draw to, then handing it over.
+    present_ms: f32,
     gpu: Vec<(PassName, f32)>,
     cpu: Vec<(PassName, f32)>,
     sections: u32,
@@ -632,8 +634,8 @@ struct FrameSample {
 }
 
 /// `samples` summed up: the frame rate, its 1% low, the time the renderer
-/// takes to encode a world frame, the wait for the GPU, the GPU's and the
-/// CPU's own time per pass, and what the chunk draws covered.
+/// takes to encode a world frame, the waits for the GPU and to present, the
+/// GPU's and the CPU's own time per pass, and what the chunk draws covered.
 fn summarize(samples: &[FrameSample]) -> String {
     let mean =
         |f: fn(&FrameSample) -> f32| samples.iter().map(f).sum::<f32>() / samples.len() as f32;
@@ -669,13 +671,14 @@ fn summarize(samples: &[FrameSample]) -> String {
     let gpu = side("gpu", |p| p.gpu);
     let cpu = side("cpu", |p| p.cpu);
     format!(
-        "{} frames: {:.1} fps, 1% low {:.1} fps, longest {:.1} ms; encode {:.2} ms, gpu wait {:.2} ms{gpu}{cpu}; {:.0} sections, {:.0}k triangles",
+        "{} frames: {:.1} fps, 1% low {:.1} fps, longest {:.1} ms; encode {:.2} ms, gpu wait {:.2} ms, present {:.2} ms{gpu}{cpu}; {:.0} sections, {:.0}k triangles",
         samples.len(),
         1000.0 / mean(|s| s.interval_ms),
         1000.0 / low,
         intervals.last().copied().unwrap_or_default(),
         mean(|s| s.frame_ms),
         mean(|s| s.fence_ms),
+        mean(|s| s.present_ms),
         mean(|s| s.sections as f32),
         mean(|s| s.triangles as f32) / 1000.0,
     )
@@ -817,6 +820,7 @@ impl Script {
                         interval_ms: (now - last).as_secs_f32() * 1000.0,
                         frame_ms: timings.frame_ms,
                         fence_ms: timings.fence_ms,
+                        present_ms: timings.acquire_ms + timings.present_ms,
                         gpu: timings.gpu.clone(),
                         cpu: timings.cpu.clone(),
                         sections: timings.sections,
@@ -1517,6 +1521,7 @@ wait_ms = 1"
                 interval_ms: if i < 2 { 50.0 } else { 10.0 },
                 frame_ms: 1.0,
                 fence_ms: 0.5,
+                present_ms: 2.0,
                 gpu: if i % 2 == 0 {
                     vec![("chunks".into(), 0.25), ("distant".into(), 0.5)]
                 } else {
@@ -1529,7 +1534,7 @@ wait_ms = 1"
             .collect();
         assert_eq!(
             summarize(&samples),
-            "200 frames: 96.2 fps, 1% low 20.0 fps, longest 50.0 ms; encode 1.00 ms, gpu wait 0.50 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; cpu 0.12 ms: chunks 0.12; 10 sections, 2k triangles"
+            "200 frames: 96.2 fps, 1% low 20.0 fps, longest 50.0 ms; encode 1.00 ms, gpu wait 0.50 ms, present 2.00 ms; gpu 1.00 ms: chunks 0.50, distant 0.50; cpu 0.12 ms: chunks 0.12; 10 sections, 2k triangles"
         );
     }
 }
