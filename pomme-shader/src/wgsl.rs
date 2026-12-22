@@ -607,6 +607,7 @@ impl<'a> Composer<'a> {
             if pack_file
                 && import.module.starts_with("pomme::")
                 && self.lib.generated.contains_key(&import.module)
+                && catalog::module(&import.module).is_none()
             {
                 return Err(Diagnostic::new(
                     "E0303",

@@ -183,6 +183,13 @@ impl Camera {
         self.depth_far = ((chunks * 16 * 4) as f32).max(MIN_FAR);
     }
 
+    /// Moves the far plane of the frame out past distant terrain, which
+    /// draws to `blocks` and up to a coarse section (512 blocks) beyond, for
+    /// a renderer that draws it with the world's projection.
+    pub fn include_distant(&mut self, blocks: f32) {
+        self.depth_far = self.depth_far.max(blocks + 1024.0);
+    }
+
     pub fn set_view_bob(&mut self, walk_dist: f32, bob: f32, enabled: bool) {
         self.bob_walk_dist = walk_dist;
         self.bob_amount = bob;

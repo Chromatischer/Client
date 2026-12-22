@@ -36,7 +36,8 @@ fn defaults(position: vec3f) -> Vertex {
     return v;
 }
 
-fn varyings(v: Vertex, cutoff: f32) -> Varyings {
+/// What the vertex stage of a source passes on of `v`, decoded from `input`.
+fn varyings(v: Vertex, input: Input) -> Varyings {
     return Varyings(
         v.clip,
         v.position,
@@ -47,7 +48,7 @@ fn varyings(v: Vertex, cutoff: f32) -> Varyings {
         vec2f(v.ao, v.shade),
         v.overlay,
         vec4<u32>(v.class_id, v.state, v.sprite, v.flags),
-        cutoff,
+        cutoff(input),
     );
 }
 

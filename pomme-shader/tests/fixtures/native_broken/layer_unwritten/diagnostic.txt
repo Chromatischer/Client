@@ -1,0 +1,7 @@
+error[E0207]: pass `draw` reads layers 1, 2 of `shadow` before any pass writes it this frame
+  --> pomme-shader.toml:25:1
+   |
+25 | [[pass]]
+   | ^^^^^^^^
+note: `shadow` is transient
+help: write `shadow` in an earlier pass

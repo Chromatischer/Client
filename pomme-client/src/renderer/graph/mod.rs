@@ -102,7 +102,7 @@ pub trait Hooks {
 /// graph owns.
 #[derive(Clone, Copy)]
 struct Image {
-    /// The view of every mip.
+    /// The view of every mip and layer.
     texture: backend::TextureHandle,
     format: backend::Format,
     /// Mip 0's size.
@@ -111,9 +111,9 @@ struct Image {
     current: Use,
     exit: Option<Use>,
     clear: Option<[f32; 4]>,
-    /// A graph-owned texture's place in [`Textures`] and its mips; `None`
-    /// for an engine image.
-    owned: Option<(usize, u32)>,
+    /// A graph-owned texture's place in [`Textures`], its mips and its
+    /// layers; `None` for an engine image.
+    owned: Option<(usize, u32, u32)>,
 }
 
 impl std::convert::From<EngineTexture> for Image {
@@ -270,7 +270,7 @@ impl Executor {
                         current: Use::Undefined,
                         exit: None,
                         clear: None,
-                        owned: Some((place, view.mips)),
+                        owned: Some((place, view.mips, view.layers)),
                     }
                 }
             };
@@ -417,19 +417,20 @@ fn mip_extent(bound: &[Image], image: ResourceId, mip: u32) -> [u32; 2] {
     mip_size([e.width, e.height], mip)
 }
 
-/// The view of mip `mip` of `image`: an engine image's only view, or one
-/// mip of a graph-owned texture.
-fn mip_view(
+/// The view of `layer` of mip `mip` of `image`: an engine image's only view,
+/// or that part of a graph-owned texture.
+fn part_view(
     bound: &[Image],
     textures: &Textures,
     image: ResourceId,
     mip: u32,
+    layer: u32,
 ) -> backend::TextureHandle {
     let image = &bound[image.0 as usize];
-    match image.owned.and_then(|(place, _)| textures.mip(place, mip)) {
-        Some(view) => view.texture,
-        None => image.texture,
-    }
+    let owned = image
+        .owned
+        .and_then(|(place, ..)| textures.part(place, Some(mip), Some(layer)));
+    owned.map_or(image.texture, |view| view.texture)
 }
 
 /// Begins the render pass of `group`; `fog` is the engine's fog color. It
@@ -452,7 +453,7 @@ fn begin(
     let mut colors = group.color.iter().map(|a| {
         let image = &bound[a.image.0 as usize];
         backend::ColorAttachment {
-            texture: mip_view(bound, textures, a.image, a.mip),
+            texture: part_view(bound, textures, a.image, a.mip, a.layer),
             format: image.format,
             load: match a.load {
                 Load::Keep => rhi::LoadOp::Load,
@@ -463,7 +464,7 @@ fn begin(
         }
     });
     let depth = group.depth.map(|a| backend::DepthAttachment {
-        texture: mip_view(bound, textures, a.image, a.mip),
+        texture: part_view(bound, textures, a.image, a.mip, a.layer),
         load: match a.load {
             Load::Keep => rhi::LoadOp::Load,
             Load::Clear(d) => rhi::LoadOp::Clear(d),
@@ -575,8 +576,8 @@ fn copy(
 }
 
 /// Pushes the RHI barriers `t` needs. A graph-owned texture moves mip by
-/// mip, each from the use the previous frame left it in when `t` leaves
-/// the frame's entry.
+/// mip and layer by layer, each from the use the previous frame left it in
+/// when `t` leaves the frame's entry.
 fn push_barriers(
     out: &mut Vec<backend::TextureTransition>,
     bound: &[Image],
@@ -585,15 +586,16 @@ fn push_barriers(
     opening: Option<&Group>,
 ) {
     let image = &bound[t.image.0 as usize];
-    let cleared = |mip: u32| {
+    let cleared = |mip: u32, layer: u32| {
+        let part = (t.image, mip, layer);
         opening.is_some_and(|g| {
             let color = g
                 .color
                 .iter()
-                .any(|a| a.image == t.image && a.mip == mip && a.load != Load::Keep);
+                .any(|a| (a.image, a.mip, a.layer) == part && a.load != Load::Keep);
             let depth = g
                 .depth
-                .is_some_and(|a| a.image == t.image && a.mip == mip && a.load != Load::Keep);
+                .is_some_and(|a| (a.image, a.mip, a.layer) == part && a.load != Load::Keep);
             color || depth
         })
     };
@@ -603,7 +605,7 @@ fn push_barriers(
                 From::Use(usage) => usage,
                 From::Entry => image.current,
             };
-            if needs_barrier(from, t.to, cleared(0)) {
+            if needs_barrier(from, t.to, cleared(0, 0)) {
                 out.push(backend::TextureTransition::color(
                     image.texture,
                     texture_use(from),
@@ -611,28 +613,31 @@ fn push_barriers(
                 ));
             }
         }
-        Some((place, count)) => {
-            let mips = match t.mip {
-                Some(mip) => mip..mip + 1,
+        Some((place, mips, layers)) => {
+            let part = |one: Option<u32>, count: u32| match one {
+                Some(i) => i..(i + 1).min(count),
                 None => 0..count,
             };
-            for mip in mips.filter(|m| *m < count) {
-                let from = match t.from {
-                    From::Use(usage) => usage,
-                    From::Entry => textures.entry(place, mip),
-                };
-                if needs_barrier(from, t.to, cleared(mip)) {
-                    out.push(backend::TextureTransition {
-                        range: rhi::TextureRange {
-                            first_mip: mip,
-                            ..rhi::TextureRange::BASE
-                        },
-                        ..backend::TextureTransition::color(
-                            image.texture,
-                            texture_use(from),
-                            texture_use(t.to),
-                        )
-                    });
+            for mip in part(t.mip, mips) {
+                for layer in part(t.layer, layers) {
+                    let from = match t.from {
+                        From::Use(usage) => usage,
+                        From::Entry => textures.entry(place, mip, layer),
+                    };
+                    if needs_barrier(from, t.to, cleared(mip, layer)) {
+                        out.push(backend::TextureTransition {
+                            range: rhi::TextureRange {
+                                first_mip: mip,
+                                first_layer: layer,
+                                ..rhi::TextureRange::BASE
+                            },
+                            ..backend::TextureTransition::color(
+                                image.texture,
+                                texture_use(from),
+                                texture_use(t.to),
+                            )
+                        });
+                    }
                 }
             }
         }

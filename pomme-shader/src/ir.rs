@@ -446,11 +446,20 @@ pub enum BindingSource {
 pub enum DrawBinding {
     /// Group 2: terrain's quad records.
     Records,
+    /// Group 2: distant terrain's buffers, uniform and depth bound, by
+    /// their binding.
+    Distant(u32),
     /// Group 3: the draw's texture and its sampler.
     Texture,
     Sampler,
     /// Group 3: the block atlas's sprite rectangles, for terrain.
     Sprites,
+}
+
+impl DrawBinding {
+    /// How many bindings [`Self::Distant`] has: the quads, models, tints,
+    /// draw positions, scene uniform and depth bound.
+    pub const DISTANT: u32 = 6;
 }
 
 /// What group 0 binds, at its index.

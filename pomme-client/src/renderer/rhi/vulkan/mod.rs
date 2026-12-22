@@ -727,6 +727,9 @@ pub struct Texture {
     /// A view per level when there are several, for attaching or sampling
     /// one level alone ([`Self::mip_handle`]).
     mip_views: Vec<vk::ImageView>,
+    /// A 2D view per layer of a rendered array, for attaching or sampling
+    /// one layer alone ([`Self::layer_handle`]).
+    layer_views: Vec<vk::ImageView>,
     allocation: Allocation,
 }
 
@@ -791,6 +794,7 @@ impl Texture {
             raw,
             view: vk::ImageView::null(),
             mip_views: Vec::new(),
+            layer_views: Vec::new(),
             allocation,
         };
         if let Err(error) = unsafe {
@@ -803,20 +807,21 @@ impl Texture {
             texture.destroy(device);
             return Err(format!("failed to bind image memory for {label}: {error}"));
         }
-        let view = |first_mip, mips| {
+        let view = |first_mip, mips, layer: Option<u32>| {
             let info = vk::ImageViewCreateInfo {
                 image: raw,
-                view_type: match desc.dimension {
-                    TextureViewDimension::D2 => vk::ImageViewType::Type2D,
-                    TextureViewDimension::D2Array => vk::ImageViewType::Type2DArray,
-                    TextureViewDimension::Cube => vk::ImageViewType::Cube,
-                    TextureViewDimension::D3 => vk::ImageViewType::Type3D,
+                view_type: match (desc.dimension, layer) {
+                    (TextureViewDimension::D2, _) | (_, Some(_)) => vk::ImageViewType::Type2D,
+                    (TextureViewDimension::D2Array, None) => vk::ImageViewType::Type2DArray,
+                    (TextureViewDimension::Cube, None) => vk::ImageViewType::Cube,
+                    (TextureViewDimension::D3, None) => vk::ImageViewType::Type3D,
                 },
                 format,
                 subresource_range: vk::ImageSubresourceRange {
                     base_mip_level: first_mip,
                     level_count: mips,
-                    layer_count: layers,
+                    base_array_layer: layer.unwrap_or(0),
+                    layer_count: layer.map_or(layers, |_| 1),
                     ..subresource_range(desc.format)
                 },
                 ..Default::default()
@@ -826,20 +831,28 @@ impl Texture {
                 .create_image_view(&info, None)
                 .map_err(|error| format!("failed to create image view for {label}: {error}"))
         };
-        let views = view(0, desc.mip_levels).and_then(|whole| {
-            texture.view = whole;
-            let levels = if desc.mip_levels > 1 {
-                0..desc.mip_levels
-            } else {
-                0..0
-            };
-            levels.map(|level| view(level, 1)).collect()
-        });
-        match views {
-            Ok(mip_views) => {
-                texture.mip_views = mip_views;
-                Ok(texture)
+        let single = if desc.dimension == TextureViewDimension::D2Array
+            && desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            desc.layers
+        } else {
+            0
+        };
+        // Stored as they are made, so a failure destroys them.
+        let mut views = || {
+            texture.view = view(0, desc.mip_levels, None)?;
+            if desc.mip_levels > 1 {
+                for level in 0..desc.mip_levels {
+                    texture.mip_views.push(view(level, 1, None)?);
+                }
             }
+            for layer in 0..single {
+                texture.layer_views.push(view(0, 1, Some(layer))?);
+            }
+            Ok(())
+        };
+        match views() {
+            Ok(()) => Ok(texture),
             Err(error) => {
                 texture.destroy(device);
                 Err(error)
@@ -872,15 +885,29 @@ impl Texture {
         }
     }
 
+    /// One layer of an array made to be rendered to, as a 2D texture.
+    pub fn layer_handle(&self, layer: u32) -> TextureHandle {
+        TextureHandle {
+            image: self.raw,
+            view: self.layer_views[layer as usize],
+        }
+    }
+
     /// Frees the texture and any cached framebuffers holding it.
     pub fn destroy(self, device: &Device) {
-        let handles: Vec<TextureHandle> = (0..self.mip_views.len() as u32)
-            .map(|level| self.mip_handle(level))
-            .chain([self.handle()])
+        let handles: Vec<TextureHandle> = self
+            .mip_views
+            .iter()
+            .chain(&self.layer_views)
+            .chain([&self.view])
+            .map(|view| TextureHandle {
+                image: self.raw,
+                view: *view,
+            })
             .collect();
         device.targets.forget(device, &handles);
-        for view in self.mip_views.iter().chain([&self.view]) {
-            device.raw.destroy_image_view(*view, None);
+        for handle in handles {
+            device.raw.destroy_image_view(handle.view, None);
         }
         device.raw.destroy_image(self.raw, None);
         device.allocator().free(self.allocation).ok();

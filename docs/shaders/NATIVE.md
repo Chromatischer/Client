@@ -15,8 +15,9 @@ updating the client or changing the GPU or driver starts the cache over;
 the folder is safe to delete.
 
 This engine runs a pack's passes after the vanilla world frame:
-**geometry** passes draw the world's terrain, entities, block entities and
-particles again with the pack's own WGSL, into the pack's textures;
+**geometry** passes draw the world's terrain, distant terrain, entities,
+block entities and particles again with the pack's own WGSL, into the
+pack's textures;
 **full-screen**, **compute** and **copy** passes read those, what vanilla
 drew and its depth, and write the pack's textures; and a **present** pass
 becomes the frame. The hand, outlines, post effects and the GUI then draw
@@ -47,6 +48,13 @@ clear = [0.0, 0.0, 0.0, 0.0] # optional: the first pass drawing into it each
 history = true               # optional: keep the last frame's contents, read as
                              # "bright.previous"; or persistent = true (see below)
 
+[resources.shadow]           # a depth texture array, see "Depth layers"
+kind = "texture"
+format = "depth32float"
+dimension = "2d_array"       # "2d" if not given
+layers = 3                   # 1 to 16; 1 if not given
+size = 2048
+
 [programs.gbuffer]           # what geometry passes draw with
 module = "src/gbuffer.wgsl"
 surface = "surface"          # fn surface(s: Surface) -> Out
@@ -63,7 +71,8 @@ program = "gbuffer"
 draw = ["*.opaque", "*.cutout"]   # classes, in this order
 reads = []                   # optional, sampled as in full-screen passes
 color = ["albedo", "normal"] # up to 8 targets of one size
-depth = "solid_depth"        # a depth32float texture, or "pomme:depth"
+depth = "solid_depth"        # a depth32float texture, or "pomme:depth"; one
+                             # layer of an array: { resource = "shadow", layer = 1 }
 
 [[pass]]
 name = "bright"
@@ -229,11 +238,11 @@ larger than the GPU makes, draws vanilla until the window changes again.
 
 Limits: 128 resources, a history resource counting as two, 128 passes and
 128 programs, 4 writes a pass and 16 reads, less what the engine samples in
-the same stage (15 in a geometry pass, whose classes sample a texture of
-their own; 14 in the other passes of a pack with a voxel window, which bind
-it and the block atlas),
-32 `draw` selectors a geometry pass and 256 class draws in all geometry
-passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
+the same stage: 15 in a geometry pass, whose classes sample a texture of
+their own, or 14 where it draws distant terrain, which samples two; 14 in
+the other passes of a pack with a voxel window, which bind it and the block
+atlas. 32 `draw` selectors a geometry pass and 256 class draws in all
+geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
 at most 65,535 workgroups per axis a dispatch. A pass can't be named
 `present`, which names the present pass.
 
@@ -244,17 +253,53 @@ Two engine images can be read, not written:
 | `pomme:scene` | the world as vanilla drew it this frame, display-encoded `rgba8unorm` at the render size |
 | `pomme:depth` | the world's depth: 0 at the near plane, 1 at the far plane and where nothing was drawn |
 
+## Depth layers
+
+A `depth32float` texture with `dimension = "2d_array"` has `layers` layers
+of one mip, up to 16, for shadow cascades and the like. Color arrays aren't
+made yet. A geometry pass's `depth` draws into one layer, `layer` in its
+table (0 if not given). A read with a `layer` binds that layer alone, as a
+`texture_depth_2d`; one without binds the whole array, as a
+`texture_depth_2d_array`:
+
+```wgsl
+#import pack::pass::shadow
+
+let depth = textureLoad(shadow, pixel, cascade, 0);
+```
+
+Each layer is a target of its own: its first write in the frame clears it,
+and a pass may sample one layer while it draws another. Every layer a pass
+reads must have been written before it this frame, so a pass that reads the
+whole array comes after those that draw all its layers (`E0207` otherwise).
+A pass reads a texture once, so one that needs several layers reads the
+whole array.
+
+`history` and `persistent` work layer by layer: `<name>.previous` is the
+last frame's whole array, or `{ resource = "<name>.previous", layer = 1 }`
+one layer of it, and a layer no pass writes this frame holds something
+older. Every layer counts toward the pack's memory, twice with `history`.
+
+The engine has no light's view yet: `view` is the camera's. A pass draws
+from another by replacing `Vertex.clip` in its `vertex` function, as
+`tests/ingame/fixtures/shaderpacks/distant_cascades` does for three
+cascades of a sun of its own. What is drawn is still what the camera's
+passes draw, so geometry the camera culled casts no shadow from outside
+the screen.
+
 ## Geometry passes
 
 A geometry pass draws each class in `draw` from the buffers vanilla drew it
-from this frame: the chunk sections in view and moving blocks, the
-entities, block entities and particles vanilla prepared. A selector is a
-class, `<source>.*`, `*.<layer>` or `*`:
+from this frame: the chunk sections in view and moving blocks, the distant
+sections in view, the entities, block entities and particles vanilla
+prepared. A selector is a class, `<source>.*`, `*.<layer>` or `*`:
 
 | Class | Layer | What it draws |
 |---|---|---|
 | `terrain.opaque` | opaque | solid chunk geometry and moving blocks |
 | `terrain.cutout` | cutout | leaves, plants, glass panes with holes |
+| `distant.opaque` | opaque | distant terrain, leaves and plants included |
+| `distant.translucent` | translucent | distant water, stained glass, ice |
 | `terrain.translucent` | translucent | water, stained glass, ice |
 | `block_entity.cutout` | cutout | chests, beds, signs, banners, skulls, pots |
 | `entity.cutout` | cutout | entity models |
@@ -266,14 +311,22 @@ class, `<source>.*`, `*.<layer>` or `*`:
 
 Each class blends, culls and tests depth as vanilla draws it: solid and
 cutout classes write depth, translucent terrain and eyes only test it, and
-translucent classes blend over the targets. Eyes blend as translucent
-classes do, as vanilla draws them, though `*.additive` selects them.
-Banner patterns draw unblended over the banner, as its other parts do.
-Targets of 32-bit float formats, and of formats the GPU can't blend, are
-written unblended; a GPU without independent blending can't draw a
-blending class into those and other targets at once, and draws vanilla. With `depth = "pomme:depth"`
-the classes test vanilla's depth and never write it; with a texture of the
-pack they test and write it. Without `depth` nothing is depth tested.
+translucent classes blend over the targets. `distant.translucent` writes
+depth, so a pass that draws `*.translucent` into the pack's solid depth
+leaves the surface of distant water in it, though not that of near water;
+where that matters, draw `distant.translucent` in a pass that tests
+`pomme:depth` instead. Eyes blend as translucent classes do, as vanilla
+draws them, though `*.additive` selects them. Banner patterns draw unblended
+over the banner, as its other parts do. Targets of 32-bit float formats, and
+of formats the GPU can't blend, are written unblended; a GPU without
+independent blending can't draw a blending class into those and other
+targets at once, and draws vanilla. With `depth = "pomme:depth"` the classes
+test vanilla's depth and never write it; with a texture of the pack they
+test and write it. Without `depth` nothing is depth tested. Distant terrain
+is brought four depth steps nearer where it tests `pomme:depth`, which holds
+its depth rounded differently; past some 500 blocks, where steps are long, a
+surface a few blocks behind another can show there, so far terrain is better
+drawn with a depth of the pack.
 
 The engine decodes each vertex into a `pomme::geometry::Vertex`, runs the
 program's `vertex` function on it if it has one, and rasterizes
@@ -303,6 +356,42 @@ fn surface(s: Surface) -> GBuffer {
 }
 ```
 
+### Distant terrain
+
+`distant.*` draws the terrain past the loaded chunks, while the player has
+it on and the device draws it; otherwise the classes draw nothing. It is
+made of voxels of 1 to 16 blocks, merged into quads, which the same `Vertex`
+and `Surface` describe: `uv` counts the voxels a quad spans, `color` is the
+biome tint, `sprite` the quad's tile in the model atlas, `ao` is always 1
+and `state` is `STATE_NONE`. `sample_albedo` samples the quad's tile with
+the mip its size on screen asks for; the engine cuts leaves and plants out
+itself, so `cutoff` is 0.
+
+Distant terrain shares the depth of the pack's pass with everything else:
+`Vertex.clip` is projected like a chunk's, and `view.far` moves out to 1024
+blocks past `frame.distant_distance` while a pack draws it, in `pomme:depth`
+too. As the near plane stays at 0.1, depth is coarse far away: its steps are
+about 0.6 blocks at 1000 blocks from the eye, 2.4 at 2000 and 10 at 4096.
+Surfaces closer together than a step may show through each other. A pack
+that needs positions there writes them, or their distance, into a texture
+instead of unprojecting the depth.
+
+Distant fragments nearer than the far side of the drawn chunks' boxes are
+discarded, so the two meet without overlapping. Vanilla ignores the chunks
+past the render distance here; while a pack draws distant terrain every
+drawn chunk counts, for `pomme:scene` and `pomme:depth` too. Where a far
+chunk is drawn before a nearer one has loaded, the gap between them shows
+the sky until it has. The test uses the fragment's `position` on the
+camera's screen, whatever `Vertex.clip` is, so it holds in a shadow pass
+too, except for what is outside the screen, which may draw below loaded
+chunks. `position` moved by the `vertex` function moves the edge with it.
+Vanilla fogs distant terrain into the sky toward `frame.distant_distance`; a
+pack does that itself, or the land ends in a hard edge.
+
+`*.opaque`, `*.translucent` and `*` select these classes as well. A pack
+that has no fog for them names the classes it draws instead, and one whose
+pass reads 15 textures has to, as it exceeds the limit (`E0703`) with them.
+
 Geometry runs after vanilla's world, which still draws: `pomme:scene` and
 `pomme:depth` hold vanilla's image and depth, for parts of the world the
 pack doesn't draw (the sky, items, clouds).
@@ -318,7 +407,8 @@ A module imports what it uses with `#import`:
 ```
 
 `pack::pass` holds the pass's own resources, one item per entry of `reads`
-(sampled `texture_2d<f32>`, or `texture_depth_2d` for depth) and of
+(sampled `texture_2d<f32>`, or `texture_depth_2d` for depth and
+`texture_depth_2d_array` for a whole depth array) and of
 `writes` (`texture_storage_2d<format, write>`), named after the resource;
 `pomme:scene` and `pomme:depth` are `scene` and `depth`. Pack modules are
 `pack::*` from `src/` (`src/lib/noise.wgsl` is `pack::lib::noise`). Pack
@@ -328,7 +418,7 @@ The catalog:
 
 | Module | Items |
 |---|---|
-| `pomme::frame` | `frame`: `screen` and `output` (width, height, 1 / width, 1 / height), `seconds`, `delta`, `index` |
+| `pomme::frame` | `frame`: `screen` and `output` (width, height, 1 / width, 1 / height), `seconds`, `delta`, `index`, `render_distance` and `distant_distance` (how far the chunks and distant terrain draw, in blocks; 0 for distant terrain that doesn't draw) |
 | `pomme::samplers` | `linear_clamp`, `nearest_clamp`, `linear_repeat`, `nearest_repeat` |
 | `pomme::color` | `srgb_to_linear`, `linear_to_srgb`, `luminance` |
 | `pomme::fullscreen` | `Input`: `frag` (pixel centre) and `uv` ((0, 0) at the top left); not in geometry passes |
@@ -344,7 +434,8 @@ down and depth 0 at the near plane to 1 at the far plane, as `pomme:depth`.
 `Vertex.color` and the draw's texture are display-encoded, as vanilla gives
 them; `Vertex.light` is block and sky light from 0 to 1; terrain's
 `Vertex.ao` and `Vertex.shade` are its corner's ambient occlusion and its
-face's directional shade, which vanilla multiplies into the color.
+face's directional shade, which vanilla multiplies into the color. Distant
+terrain has only the shade.
 
 ## Working on a pack
 
@@ -378,7 +469,8 @@ turns it on or off:
   eye, white from 64 blocks. NaN and infinity show magenta. A persistent
   resource and the last frame of a history one, `<name>.previous`, show
   what the last frame left also before any pass uses them. The voxel window
-  isn't one of them.
+  isn't one of them, and neither are depth arrays: draw a layer with a pass
+  that reads it.
 
 The class view, the passes and the resources are native packs' only: with an
 Iris pack drawing, the panel says so, a view asked for is refused, and the
@@ -417,10 +509,10 @@ freed to make room. A history resource takes the memory of two textures.
 | E0108 | two resources, passes or `pack::pass` items share a name |
 | E0109 | a file is missing or unreadable |
 | E0112 | a path leaves the pack |
-| E0207 | a pass reads a texture before any pass writes it this frame |
-| E0211 | a pass reads and writes the same mip of a texture |
+| E0207 | a pass reads a texture, or a layer of one, before any pass writes it this frame |
+| E0211 | a pass reads and writes the same mip or layer of a texture |
 | E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image or the last frame's texture |
-| E0214 | a mip is out of range; `pomme:depth` has only mip 0 |
+| E0214 | a mip or layer is out of range; `pomme:depth` has only mip 0 and layer 0 |
 | E0215 | the color targets of one pass differ in size, or follow the frame with sizes written differently (`screen / 2` and `screen * 0.5`) |
 | E0217 | a pass samples the depth it tests |
 | E0220 | the present pass is missing, repeated or not last |

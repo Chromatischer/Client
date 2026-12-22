@@ -2421,6 +2421,13 @@ impl Renderer {
             ..
         } = mode
         {
+            // A native pack that draws distant terrain draws it beside the
+            // chunks, in one projection and depth.
+            if self.distant_draws(distant_terrain)
+                && self.packs.native().is_some_and(|p| p.draws_distant)
+            {
+                self.camera.include_distant((distant_terrain * 16) as f32);
+            }
             let (fog_distance, haze_scale) = self.distant_fog(render_distance, distant_terrain);
             let uniform =
                 CameraUniform::new(&self.camera, sky, fog_distance, eyes_in_water, haze_scale);
@@ -2666,6 +2673,18 @@ impl Renderer {
         );
         let mut tools = std::mem::take(&mut self.tools);
         let view = self.native_view();
+        let distances = match &mode {
+            RenderMode::World {
+                render_distance,
+                distant_terrain,
+                ..
+            } => {
+                let distant = if shape.distant { *distant_terrain } else { 0 };
+                [*render_distance, distant].map(|chunks| (chunks * 16) as f32)
+            }
+            RenderMode::MainMenu { .. } => [0.0; 2],
+        };
+        let mut pack_draws_distant = false;
         let mut failed = None;
         let (shader_frame, iris, executor) = match &mut drawing {
             Some(
@@ -2675,6 +2694,7 @@ impl Renderer {
                     ..
                 }),
             ) => {
+                pack_draws_distant = pack.draws_distant;
                 let voxels = match &mode {
                     RenderMode::World {
                         block_render,
@@ -2698,7 +2718,7 @@ impl Renderer {
                     None
                 });
                 let moment = self.packs.clock.frame(std::time::Instant::now());
-                let shader_frame = pack.frame(frame, size, moment, view, voxels);
+                let shader_frame = pack.frame(frame, size, moment, view, distances, voxels);
                 (Some(shader_frame), None, pack.graphs().get(shape))
             }
             Some(Taken::Pack(Drawing {
@@ -2728,6 +2748,7 @@ impl Renderer {
                 let pack_tools = has_tools.then_some(&mut tools);
                 hooks.shader_frame = shader_frame;
                 hooks.iris = iris;
+                hooks.pack_draws_distant = pack_draws_distant;
                 let recorded = executor.execute(&encoder, textures, &mut hooks, pack_tools);
                 let cull_ms = hooks.cull_ms;
                 self.last_timings.cpu = std::mem::take(&mut hooks.cpu);

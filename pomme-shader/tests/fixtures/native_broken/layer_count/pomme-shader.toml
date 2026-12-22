@@ -1,0 +1,34 @@
+format = 1
+id = "broken"
+name = "Broken"
+version = "0.1.0"
+catalog = "1.0"
+[resources.shadow]
+kind = "texture"
+format = "depth32float"
+dimension = "2d_array"
+size = 1024
+layers = 64
+[resources.output]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+[programs.cast]
+module = "src/cast.wgsl"
+surface = "caster"
+[[pass]]
+name = "near"
+kind = "geometry"
+program = "cast"
+draw = ["terrain.*"]
+depth = { resource = "shadow", layer = 0 }
+[[pass]]
+name = "draw"
+kind = "fullscreen"
+module = "src/main.wgsl"
+entry = "main"
+reads = ["shadow"]
+color = ["output"]
+[[pass]]
+kind = "present"
+source = "output"

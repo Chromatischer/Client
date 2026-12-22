@@ -9,15 +9,15 @@
 //! contents outlive the frame is cleared once it is made, so nothing reads
 //! what an evicted or resized one held.
 //!
-//! A texture outlives the frame even where its contents don't, so each mip's
-//! first barrier in a frame leaves the use the last frame left it in: that
-//! orders this frame's writes after the last frame's reads. Only a texture
-//! just made starts from `Undefined`.
+//! A texture outlives the frame even where its contents don't, so the first
+//! barrier of each mip and layer in a frame leaves the use the last frame
+//! left it in: that orders this frame's writes after the last frame's reads.
+//! Only a texture just made starts from `Undefined`.
 
 use pomme_shader::graph::{Use, exact_copy};
 use pomme_shader::ir::{
-    Access, ClearValue, Format, FrameGraph, Lifetime, Mips, PassKind, ResourceId, ResourceKind,
-    TextureDesc,
+    Access, ClearValue, Dimension, Format, FrameGraph, Lifetime, Mips, PassKind, ResourceId,
+    ResourceKind, TextureDesc,
 };
 
 use super::plan::Plan;
@@ -33,19 +33,37 @@ struct Owned {
     /// What it is cleared to once made, if it keeps its contents between
     /// frames.
     clear: Option<ClearValue>,
-    /// The use the last frame left each mip in.
+    /// Its layers if it is a 2D array, which may have one.
+    array: Option<u32>,
+    /// The use the last frame left each mip in, layer by layer.
     uses: Vec<Use>,
+}
+
+impl Owned {
+    fn layers(&self) -> u32 {
+        self.array.unwrap_or(1)
+    }
+
+    fn mips(&self) -> u32 {
+        self.uses.len() as u32 / self.layers()
+    }
+
+    /// Where the use of `layer` of `mip` is among [`Self::uses`].
+    fn slot(&self, mip: u32, layer: u32) -> Option<usize> {
+        (mip < self.mips() && layer < self.layers()).then(|| (mip * self.layers() + layer) as usize)
+    }
 }
 
 /// A view of a graph-owned texture.
 #[derive(Clone, Copy)]
 pub struct View {
-    /// Every mip, or the one asked for.
+    /// Every mip and layer, or the one asked for.
     pub texture: backend::TextureHandle,
     pub format: backend::Format,
     /// The size of its first mip.
     pub size: [u32; 2],
     pub mips: u32,
+    pub layers: u32,
 }
 
 #[derive(Default)]
@@ -92,27 +110,40 @@ impl Textures {
             texture: o.texture.handle(),
             format: o.format,
             size: o.size,
-            mips: o.uses.len() as u32,
+            mips: o.mips(),
+            layers: o.layers(),
         })
     }
 
-    /// Mip `mip` of texture `index`.
-    pub fn mip(&self, index: usize, mip: u32) -> Option<View> {
+    /// What an access to `mip` and `layer` of texture `index` binds: the
+    /// whole of it where it names neither, one mip, or one layer of an
+    /// array, which has one mip.
+    pub fn part(&self, index: usize, mip: Option<u32>, layer: Option<u32>) -> Option<View> {
         let o = self.owned.get(index)?;
-        ((mip as usize) < o.uses.len()).then(|| View {
-            texture: o.texture.mip_handle(mip),
-            format: o.format,
-            size: mip_size(o.size, mip),
-            mips: 1,
+        o.slot(mip.unwrap_or(0), layer.unwrap_or(0))?;
+        let whole = self.view(index)?;
+        Some(match (o.array, mip, layer) {
+            (Some(_), _, Some(layer)) => View {
+                texture: o.texture.layer_handle(layer),
+                layers: 1,
+                ..whole
+            },
+            (None, Some(mip), _) => View {
+                texture: o.texture.mip_handle(mip),
+                size: mip_size(o.size, mip),
+                mips: 1,
+                ..whole
+            },
+            (Some(_), _, None) | (None, None, _) => whole,
         })
     }
 
-    /// The use mip `mip` of texture `index` is in when the frame starts.
-    pub fn entry(&self, index: usize, mip: u32) -> Use {
+    /// The use `layer` of `mip` of texture `index` is in when the frame
+    /// starts.
+    pub fn entry(&self, index: usize, mip: u32, layer: u32) -> Use {
         self.owned
             .get(index)
-            .and_then(|o| o.uses.get(mip as usize))
-            .copied()
+            .and_then(|o| Some(o.uses[o.slot(mip, layer)?]))
             .unwrap_or(Use::Undefined)
     }
 
@@ -142,10 +173,16 @@ impl Textures {
             supported(device, graph, index)?;
             let usage = usages(graph, ResourceId(index as u32));
             let format = texture_format(desc.format);
+            let array = layers(desc);
             let texture = backend::Texture::try_new(
                 device,
                 &rhi::TextureDesc {
                     mip_levels: mips,
+                    layers: array.unwrap_or(1),
+                    dimension: match array {
+                        Some(_) => rhi::TextureViewDimension::D2Array,
+                        None => rhi::TextureViewDimension::D2,
+                    },
                     ..rhi::TextureDesc::new(&resource.name, size[0], size[1], format, usage)
                 },
             )?;
@@ -154,7 +191,8 @@ impl Textures {
                 format: backend::texture_format(format),
                 size,
                 clear: kept(graph, ResourceId(index as u32)),
-                uses: vec![Use::Undefined; mips as usize],
+                array,
+                uses: vec![Use::Undefined; (mips * array.unwrap_or(1)) as usize],
             });
         }
         self.history = history(graph);
@@ -213,7 +251,8 @@ impl Textures {
                 continue;
             }
             let range = rhi::TextureRange {
-                mips: o.uses.len() as u32,
+                mips: o.mips(),
+                layers: o.layers(),
                 ..rhi::TextureRange::BASE
             };
             let texture = o.texture.handle();
@@ -243,10 +282,12 @@ impl Textures {
     /// left the textures, and what this one wrote of a history resource is
     /// its last frame. `index` gives a resource's place among them.
     pub fn recorded(&mut self, plan: &Plan, index: &dyn Fn(ResourceId) -> Option<usize>) {
-        for &(id, mip, usage) in &plan.owned_final {
-            let owned = index(id).and_then(|i| self.owned.get_mut(i));
-            if let Some(slot) = owned.and_then(|o| o.uses.get_mut(mip as usize)) {
-                *slot = usage;
+        for &(part, usage) in &plan.owned_final {
+            let Some(owned) = index(part.resource).and_then(|i| self.owned.get_mut(i)) else {
+                continue;
+            };
+            if let Some(slot) = owned.slot(part.mip.unwrap_or(0), part.layer.unwrap_or(0)) {
+                owned.uses[slot] = usage;
             }
         }
         for &(current, last) in &self.history {
@@ -339,12 +380,22 @@ fn roles(graph: &FrameGraph, id: ResourceId) -> impl Iterator<Item = ResourceId>
     std::iter::once(id).chain(other)
 }
 
+/// The layers of a `desc` texture if it is a 2D array.
+fn layers(desc: &TextureDesc) -> Option<u32> {
+    (desc.dimension == Dimension::D2Array).then_some(desc.layers.max(1))
+}
+
 /// What texture `id` is used for: by `graph`'s passes in each of its roles,
-/// and by the clear of one that keeps its contents.
+/// and by the clear of one that keeps its contents. An array is always one
+/// to draw into, which gives it a view per layer: a pass may sample a layer
+/// of a kept one that none draws into.
 fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
     let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
     if kept(graph, id).is_some() {
         usage = usage | rhi::TextureUsages::COPY_DST;
+    }
+    if matches!(&graph.resource(id).kind, ResourceKind::Texture(d) if layers(d).is_some()) {
+        usage = usage | rhi::TextureUsages::RENDER_ATTACHMENT;
     }
     roles(graph, id).fold(usage, |usage, id| usage | pass_usages(graph, id))
 }
@@ -407,7 +458,8 @@ pub fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
 }
 
 /// The bytes of each texture `graph` owns at render size `screen` and output
-/// size `output`, every mip counted, without what the driver pads them by.
+/// size `output`, every mip and layer counted, without what the driver pads
+/// them by.
 fn texture_bytes(graph: &FrameGraph, screen: [u32; 2], output: [u32; 2]) -> Vec<u64> {
     let texture = |desc: &TextureDesc| {
         let size = desc.size.resolve(screen, output);
@@ -417,7 +469,9 @@ fn texture_bytes(graph: &FrameGraph, screen: [u32; 2], output: [u32; 2]) -> Vec<
                 u64::from(w) * u64::from(h)
             })
             .fold(0, u64::saturating_add);
-        texels.saturating_mul(texel_bytes(desc.format))
+        texels
+            .saturating_mul(u64::from(layers(desc).unwrap_or(1)))
+            .saturating_mul(texel_bytes(desc.format))
     };
     graph
         .resources
@@ -594,7 +648,7 @@ pub fn fits(
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::graph::compile;
+    use pomme_shader::graph::{compile, layer_count, texture};
     use pomme_shader::ir::{ColorTarget, DepthTarget, Load, Pass, Resource, Size};
 
     use super::super::plan::{EngineMode, plan};
@@ -710,7 +764,8 @@ mod tests {
                 format: backend::Format::default(),
                 size: [1, 1],
                 clear: kept(graph, id),
-                uses: vec![Use::CopyDst],
+                array: layers(texture(graph.resource(id))),
+                uses: vec![Use::CopyDst; layer_count(texture(graph.resource(id))) as usize],
             });
         Textures {
             owned: owned.collect(),
@@ -736,7 +791,7 @@ mod tests {
         let mut textures = made(&graphs[0]);
         assert_eq!(textures.history, [(0, 1)]);
         assert!(textures.owned.iter().all(|o| o.clear == Some(ZERO)));
-        let entries = |textures: &Textures| [0, 1, 2].map(|place| textures.entry(place, 0));
+        let entries = |textures: &Textures| [0, 1, 2].map(|place| textures.entry(place, 0, 0));
         record(&mut textures, &graphs[0]);
         assert_eq!(textures.turn(), 1);
         // The next frame writes the texture this one read, and reads the one
@@ -764,7 +819,7 @@ mod tests {
         ));
         let mut textures = made(&graph);
         textures.reset();
-        let entries = [0, 1, 2, 3].map(|place| textures.entry(place, 0));
+        let entries = [0, 1, 2, 3].map(|place| textures.entry(place, 0, 0));
         // The first three wait for a clear; the last has nothing to forget.
         let [undefined, copied] = [Use::Undefined, Use::CopyDst];
         assert_eq!(entries, [undefined, undefined, undefined, copied]);
@@ -783,7 +838,7 @@ mod tests {
         assert_eq!(textures.owned[0].clear, None);
         record(&mut textures, &graph);
         assert_eq!(textures.turn(), 0);
-        assert_eq!(textures.entry(2, 0), Use::ColorAttachment);
+        assert_eq!(textures.entry(2, 0, 0), Use::ColorAttachment);
     }
 
     /// Depth history changes places in the uses a depth texture has, starts
@@ -817,8 +872,103 @@ mod tests {
         }
         let mut textures = made(&graph);
         record(&mut textures, &graph);
-        assert_eq!(textures.entry(1, 0), Use::DepthAttachment);
-        assert_eq!(textures.entry(0, 0), Use::DepthRead);
+        assert_eq!(textures.entry(1, 0, 0), Use::DepthAttachment);
+        assert_eq!(textures.entry(0, 0, 0), Use::DepthRead);
+    }
+
+    /// The layers of a history array keep uses of their own as it changes
+    /// places, are cleared together, and can each be drawn into and read in
+    /// either place.
+    #[test]
+    fn layered_history_changes_places_layer_by_layer() {
+        let far = ClearValue::Depth(1.0);
+        let cascades = |name: &str, lifetime| Resource {
+            name: name.to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                dimension: Dimension::D2Array,
+                layers: 3,
+                ..TextureDesc::screen(Format::Depth32Float)
+            }),
+            lifetime,
+        };
+        let layer = |resource, layer| Access {
+            layer: Some(layer),
+            ..Access::base(ResourceId(resource))
+        };
+        let graph = FrameGraph {
+            resources: vec![
+                cascades("cascades", Lifetime::History { clear: far }),
+                cascades("cascades.previous", Lifetime::Previous(ResourceId(0))),
+            ],
+            // The middle layer is drawn, the first of the last frame's read.
+            passes: vec![Pass {
+                reads: vec![layer(1, 0)],
+                depth: Some(DepthTarget {
+                    target: layer(0, 1),
+                    test: true,
+                    write: true,
+                    load: Some(Load::Clear(far)),
+                }),
+                ..Pass::engine("draw")
+            }],
+            ..FrameGraph::default()
+        };
+        let mut textures = made(&graph);
+        for o in &mut textures.owned {
+            o.uses.fill(Use::DepthCopyDst);
+        }
+        assert_eq!(textures.view(0).map(|v| (v.mips, v.layers)), Some((1, 3)));
+        let entries = |t: &Textures, place| [0, 1, 2].map(|layer| t.entry(place, 0, layer));
+        record(&mut textures, &graph);
+        let cleared = Use::DepthCopyDst;
+        assert_eq!(
+            entries(&textures, 1),
+            [cleared, Use::DepthAttachment, cleared]
+        );
+        assert_eq!(entries(&textures, 0), [Use::DepthRead, cleared, cleared]);
+        textures.reset();
+        assert_eq!(entries(&textures, 0), [Use::Undefined; 3]);
+        // No layer or mip past the last is bound or tracked.
+        assert!(textures.part(0, None, Some(3)).is_none());
+        assert!(textures.part(0, Some(1), None).is_none());
+        assert_eq!(textures.entry(0, 0, 3), Use::Undefined);
+        // Its memory is each layer's, twice.
+        assert_eq!(
+            texture_bytes(&graph, [10, 10], [10, 10]),
+            [3 * 10 * 10 * 4; 2]
+        );
+        // A view per layer comes with drawing into it.
+        for id in [ResourceId(0), ResourceId(1)] {
+            assert!(usages(&graph, id).contains(rhi::TextureUsages::RENDER_ATTACHMENT));
+        }
+    }
+
+    /// The most layers of the largest texture count as what they are, not
+    /// wrapped to something that fits.
+    #[test]
+    fn the_largest_arrays_are_refused_by_their_real_size() {
+        let graph = FrameGraph {
+            resources: vec![Resource {
+                name: "cascades".to_owned(),
+                kind: ResourceKind::Texture(TextureDesc {
+                    dimension: Dimension::D2Array,
+                    layers: 16,
+                    size: Size::fixed(32768, 32768),
+                    ..TextureDesc::screen(Format::Depth32Float)
+                }),
+                lifetime: Lifetime::Transient,
+            }],
+            ..FrameGraph::default()
+        };
+        let budget = MemoryBudget {
+            budget: 12 << 30,
+            usage: 0,
+        };
+        let memory = Some((budget, DeviceSpace::default()));
+        let error = Textures::within_budget()
+            .check_budget(&graph, [1, 1], [1, 1], memory)
+            .expect_err("64 GB");
+        assert!(error.contains("65536 MB"), "{error}");
     }
 
     /// A history resource's two textures both count towards the memory a

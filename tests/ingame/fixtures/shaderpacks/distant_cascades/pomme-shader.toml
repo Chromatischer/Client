@@ -1,0 +1,144 @@
+# A native pack for tests that draws loaded and distant terrain together and
+# shades both with shadow cascades it draws itself: three layers of one depth
+# array, each a geometry pass, the largest reaching past the distant terrain.
+# Distant terrain is tinted pink, so its edge against the chunks shows. The
+# squares at the bottom left are the three layers sampled from the array,
+# then the middle one again, copied by a pass that bound it alone before the
+# last layer was drawn. The pack's sun stands still, and casts only what the
+# camera's passes draw.
+format = 1
+id = "distant_cascades"
+name = "Distant terrain and cascades test"
+version = "0.1.0"
+catalog = "1.0"
+
+[resources.shadow]
+kind = "texture"
+format = "depth32float"
+dimension = "2d_array"
+size = 2048
+layers = 3
+
+[resources.middle]
+kind = "texture"
+format = "r32float"
+size = 512
+
+[resources.albedo]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[resources.normal]
+kind = "texture"
+format = "rgba16float"
+size = "screen"
+
+# Eye-relative, as the depth is too coarse far away to get it back from.
+[resources.position]
+kind = "texture"
+format = "rgba32float"
+size = "screen"
+
+[resources.solid_depth]
+kind = "texture"
+format = "depth32float"
+size = "screen"
+
+[resources.lit]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[resources.final]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.cast_near]
+module = "src/cast.wgsl"
+vertex = "near"
+surface = "caster"
+
+[programs.cast_middle]
+module = "src/cast.wgsl"
+vertex = "middle"
+surface = "caster"
+
+[programs.cast_far]
+module = "src/cast.wgsl"
+vertex = "far"
+surface = "caster"
+
+[programs.gbuffer]
+module = "src/gbuffer.wgsl"
+surface = "surface"
+
+[programs.water]
+module = "src/water.wgsl"
+surface = "surface"
+
+[[pass]]
+name = "shadow_near"
+kind = "geometry"
+program = "cast_near"
+draw = ["terrain.opaque", "terrain.cutout", "distant.opaque"]
+depth = { resource = "shadow", layer = 0 }
+
+[[pass]]
+name = "shadow_middle"
+kind = "geometry"
+program = "cast_middle"
+draw = ["terrain.opaque", "terrain.cutout", "distant.opaque"]
+depth = { resource = "shadow", layer = 1 }
+
+[[pass]]
+name = "copy_middle"
+kind = "fullscreen"
+module = "src/copy.wgsl"
+entry = "copy_middle"
+reads = [{ resource = "shadow", layer = 1 }]
+color = ["middle"]
+
+[[pass]]
+name = "shadow_far"
+kind = "geometry"
+program = "cast_far"
+draw = ["terrain.opaque", "terrain.cutout", "distant.opaque"]
+depth = { resource = "shadow", layer = 2 }
+
+[[pass]]
+name = "gbuffer"
+kind = "geometry"
+program = "gbuffer"
+draw = ["*.opaque", "*.cutout"]
+color = ["albedo", "normal", "position"]
+depth = "solid_depth"
+
+[[pass]]
+name = "light"
+kind = "fullscreen"
+module = "src/light.wgsl"
+entry = "light"
+reads = ["albedo", "normal", "position", "shadow", "pomme:scene"]
+color = ["lit"]
+
+[[pass]]
+name = "water"
+kind = "geometry"
+program = "water"
+draw = ["*.translucent"]
+color = ["lit"]
+depth = "solid_depth"
+
+[[pass]]
+name = "show"
+kind = "fullscreen"
+module = "src/show.wgsl"
+entry = "show"
+reads = ["lit", "shadow", "middle"]
+color = ["final"]
+
+[[pass]]
+kind = "present"
+source = "final"

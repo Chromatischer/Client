@@ -57,8 +57,12 @@ struct SceneUniform {
     face_shade: [[f32; 4]; 2],
 }
 
-// std140: the frustums from byte 112, the shades last.
+// std140: the frustums from byte 112, the shades last. The catalog's distant
+// decoder reads these three.
 const _: () = assert!(size_of::<SceneUniform>() == 336);
+const _: () = assert!(std::mem::offset_of!(SceneUniform, view_proj) == 0);
+const _: () = assert!(std::mem::offset_of!(SceneUniform, camera_sub_pos) == 80);
+const _: () = assert!(std::mem::offset_of!(SceneUniform, face_shade) == 304);
 
 const SCENE_BYTES: u64 = size_of::<SceneUniform>() as u64;
 const CAMERA_BYTES: u64 = size_of::<CameraUniform>() as u64;
@@ -77,6 +81,17 @@ const BLIT_INPUTS: &[rhi::BindGroupLayoutEntry] = &[
 /// The quads' set 3: each draw's section position, and the depth bound.
 const DRAW_SET: &[rhi::BindGroupLayoutEntry] = &[
     rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+    rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::FRAGMENT),
+];
+/// What a native pack's programs draw the quads with, in set 2: the quads,
+/// models, tints and draw positions, the scene uniform and the depth bound
+/// (`pomme-shader`'s `sources/distant.wgsl`).
+pub const NATIVE_LAYOUT: &[rhi::BindGroupLayoutEntry] = &[
+    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+    rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::VERTEX),
+    rhi::BindGroupLayoutEntry::uniform(rhi::ShaderStages::VERTEX_FRAGMENT),
     rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::FRAGMENT),
 ];
 const COMPUTE_UNIFORM: rhi::BindGroupLayoutEntry =
@@ -170,6 +185,8 @@ struct Targets {
     traversal_sets: Vec<rhi::backend::BindGroup>,
     /// The draw positions with the depth bound.
     draw_set: rhi::backend::BindGroup,
+    /// [`NATIVE_LAYOUT`]'s set, per frame in flight.
+    native_sets: Vec<rhi::backend::BindGroup>,
     setup_set: rhi::backend::BindGroup,
     blit_set: rhi::backend::BindGroup,
 }
@@ -206,6 +223,7 @@ pub struct DistantPipeline {
     texture_layout: rhi::backend::BindGroupLayout,
     blit_inputs_layout: rhi::backend::BindGroupLayout,
     draw_layout: rhi::backend::BindGroupLayout,
+    native_layout: rhi::backend::BindGroupLayout,
     cull_set_layout: rhi::backend::BindGroupLayout,
     traversal_set_layout: rhi::backend::BindGroupLayout,
     /// The camera for the bound pass and the blit, which fogs in the
@@ -245,6 +263,7 @@ impl DistantPipeline {
         let texture_layout = layout(TEXTURE_SAMPLER);
         let blit_inputs_layout = layout(BLIT_INPUTS);
         let draw_layout = layout(DRAW_SET);
+        let native_layout = layout(NATIVE_LAYOUT);
         let cull_set_layout = layout(CULL_SET);
         let traversal_set_layout = layout(TRAVERSAL_SET);
         let push = |visibility, size| Some(rhi::PushConstants { visibility, size });
@@ -429,6 +448,7 @@ impl DistantPipeline {
             texture_layout,
             blit_inputs_layout,
             draw_layout,
+            native_layout,
             cull_set_layout,
             traversal_set_layout,
             camera_sets,
@@ -581,6 +601,19 @@ impl DistantPipeline {
                 (1, rhi::backend::BindingResource::Texture(bound.handle())),
             ],
         );
+        let native_sets = self
+            .scene_buffers
+            .iter()
+            .map(|scene| {
+                let mut bindings = buffers.quad_bindings().to_vec();
+                bindings.extend([
+                    storage_binding(3, draw.positions, POSITIONS_BYTES),
+                    uniform_binding(4, scene, SCENE_BYTES),
+                    (5, rhi::backend::BindingResource::Texture(bound.handle())),
+                ]);
+                device.create_bind_group(self.native_layout, &bindings)
+            })
+            .collect();
         let blit_set = device.create_bind_group(
             self.blit_inputs_layout,
             &[
@@ -601,6 +634,7 @@ impl DistantPipeline {
             hiz_sets,
             traversal_sets,
             draw_set,
+            native_sets,
             blit_set,
         });
     }
@@ -611,6 +645,7 @@ impl DistantPipeline {
     /// cleaner's passes, the traversal picking this frame's sections, the
     /// occlusion pass over them, this frame's draw list, and the newly seen
     /// and translucent draws, shaded by the dimension's `cardinal_lighting`.
+    /// Chunks past `bound_distance` blocks bound nothing.
     ///
     /// `frame_depth` is in `DepthRead` and the [`Self::targets`] in their
     /// attachment uses throughout, as the frame graph leaves them.
@@ -623,7 +658,7 @@ impl DistantPipeline {
         buffers: &mut DistantBuffers,
         camera: &Camera,
         eye: DVec3,
-        render_distance: u32,
+        bound_distance: f32,
         frame_depth: rhi::backend::TextureHandle,
         extent: rhi::Extent,
         cardinal_lighting: CardinalLighting,
@@ -665,7 +700,7 @@ impl DistantPipeline {
         let indices = buffers.index_buffer();
 
         // The bound pass: the farthest back face of each drawn section's box
-        // within the render distance, from a depth cleared to the near plane.
+        // within `bound_distance`, from a depth cleared to the near plane.
         encoder.transition_textures(&[TextureTransition::color(
             bound,
             TextureUse::DepthRead,
@@ -685,7 +720,7 @@ impl DistantPipeline {
             pass.set_pipeline(&self.bound);
             pass.set_bind_groups(0, &[self.camera_sets[frame], bounds.group(frame)]);
             let mut push = view_proj.to_cols_array().to_vec();
-            push.extend([(render_distance * 16) as f32, 0.0, 0.0, 0.0]);
+            push.extend([bound_distance, 0.0, 0.0, 0.0]);
             pass.set_push_constants(rhi::ShaderStages::VERTEX, 0, bytemuck::cast_slice(&push));
             pass.set_index_buffer(indices);
             pass.draw_indexed(36, bounds.count(), CUBE_FIRST_INDEX, 0, 0);
@@ -998,6 +1033,28 @@ impl DistantPipeline {
         pass.set_bind_group(3, targets.draw_set);
     }
 
+    /// This frame's opaque or translucent quads through a native pack's
+    /// pipeline, which the caller has bound with its sets 0 and 1, after
+    /// [`Self::render`] built the frame's draw list.
+    pub fn draw_native(
+        &self,
+        pass: &rhi::backend::RenderPassEncoder,
+        frame: usize,
+        buffers: &DistantBuffers,
+        translucent: bool,
+    ) {
+        let Some(targets) = &self.targets else {
+            return;
+        };
+        pass.set_bind_groups(2, &[targets.native_sets[frame], buffers.atlas_group()]);
+        let region = if translucent {
+            Region::Translucent
+        } else {
+            Region::Opaque
+        };
+        buffers.draw_list(pass, region);
+    }
+
     /// The image into the frame, fogged, and faded over the last tenth of
     /// `distant_blocks` (never short of `render_distance_blocks`, where the
     /// chunks end).
@@ -1038,6 +1095,7 @@ impl DistantPipeline {
             .hiz_sets
             .drain(..)
             .chain(targets.traversal_sets.drain(..))
+            .chain(targets.native_sets.drain(..))
             .chain([targets.draw_set, targets.setup_set, targets.blit_set])
         {
             set.destroy(device);
@@ -1103,6 +1161,7 @@ impl DistantPipeline {
             self.texture_layout,
             self.blit_inputs_layout,
             self.draw_layout,
+            self.native_layout,
             self.cull_set_layout,
             self.traversal_set_layout,
         ] {

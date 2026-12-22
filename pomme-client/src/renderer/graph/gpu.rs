@@ -31,6 +31,10 @@ pub struct ShaderFrame {
     pub seconds: f32,
     pub delta: f32,
     pub index: u32,
+    /// How far loaded and distant terrain draw, in blocks; 0 without the
+    /// latter.
+    pub render_distance: f32,
+    pub distant_distance: f32,
     /// The camera geometry passes draw from.
     pub view: catalog::View,
     /// The voxel window, for a graph that asks for one.
@@ -48,6 +52,8 @@ impl ShaderFrame {
             seconds: 0.0,
             delta: 0.0,
             index: 0,
+            render_distance: 0.0,
+            distant_distance: 0.0,
             view,
             voxels: None,
         }
@@ -164,9 +170,10 @@ const BLOCK_ENTITY_PUSH: u32 = 112;
 
 /// Groups 2 and 3 of geometry classes, laid out as the engine's draws bind
 /// them: terrain's quad records and atlas as the chunk store and the chunk
-/// pipeline make theirs, every other source's texture as
-/// [`util::FRAGMENT_TEXTURE`].
+/// pipeline make theirs, distant terrain's buffers as its pipeline does,
+/// every other source's texture as [`util::FRAGMENT_TEXTURE`].
 struct SourceLayouts {
+    distant: backend::BindGroupLayout,
     empty: backend::BindGroupLayout,
     records: backend::BindGroupLayout,
     atlas: backend::BindGroupLayout,
@@ -288,10 +295,9 @@ impl Gpu {
         }
         self.turn = textures.turn();
         let engine_format = |id| view(id).map(|(_, format)| format);
-        let view = |a: Access| match (owned(a.resource), a.mip) {
-            (Some(index), Some(mip)) => textures.mip(index, mip).map(|v| v.texture),
-            (Some(index), None) => textures.view(index).map(|v| v.texture),
-            (None, _) => view(a.resource).map(|(texture, _)| texture),
+        let view = |a: Access| match owned(a.resource) {
+            Some(index) => textures.part(index, a.mip, a.layer).map(|v| v.texture),
+            None => view(a.resource).map(|(texture, _)| texture),
         };
         // A pipeline made for other formats, as a pack's worker makes them
         // for the swapchain's when the pack is selected, is made again.
@@ -344,6 +350,8 @@ impl Gpu {
             seconds: frame.seconds,
             delta: frame.delta,
             index: frame.index,
+            render_distance: frame.render_distance,
+            distant_distance: frame.distant_distance,
         };
         engine.prepare(device, frame, &values)?;
         if let Some(sources) = &self.sources
@@ -924,8 +932,10 @@ impl SourceLayouts {
     fn new(device: &backend::Device) -> Self {
         let [records, atlas] = Self::entries(geometry::Source::Terrain);
         let [empty, texture] = Self::entries(geometry::Source::Entity);
+        let [distant, _] = Self::entries(geometry::Source::Distant);
         let make = |entries| backend::create_bind_group_layout(device, entries);
         Self {
+            distant: make(distant),
             empty: make(empty),
             records: make(records),
             atlas: make(atlas),
@@ -941,6 +951,10 @@ impl SourceLayouts {
                 crate::renderer::chunk::buffer::RECORDS_LAYOUT,
                 crate::renderer::pipelines::chunk::ATLAS_LAYOUT,
             ],
+            geometry::Source::Distant => [
+                crate::renderer::pipelines::distant::NATIVE_LAYOUT,
+                util::FRAGMENT_TEXTURE,
+            ],
             _ => [&[], util::FRAGMENT_TEXTURE],
         }
     }
@@ -949,16 +963,34 @@ impl SourceLayouts {
     fn of(&self, source: geometry::Source) -> [backend::BindGroupLayout; 2] {
         match source {
             geometry::Source::Terrain => [self.records, self.atlas],
+            geometry::Source::Distant => [self.distant, self.texture],
             _ => [self.empty, self.texture],
         }
     }
 
     fn destroy(self, device: &backend::Device) {
-        for layout in [self.empty, self.records, self.atlas, self.texture] {
+        for layout in [
+            self.distant,
+            self.empty,
+            self.records,
+            self.atlas,
+            self.texture,
+        ] {
             layout.destroy(device);
         }
     }
 }
+
+/// Brings distant terrain nearer where a pass tests `pomme:depth`, whose
+/// distant depth the composite reprojected from the distant projection
+/// (`distant_blit.frag`): it is up to a few of the format's steps off what
+/// the same quad has in the camera's, and without this a fifth of the
+/// pixels fail the test. No larger than that takes: a step is blocks long
+/// far away, and surfaces behind by less than the bias pass too.
+const DISTANT_TEST_BIAS: rhi::DepthBias = rhi::DepthBias {
+    constant: -4,
+    slope: 0.0,
+};
 
 /// How `class` rasterizes: as vanilla draws its geometry, with depth only
 /// tested if the pass doesn't write its depth, and none without a depth
@@ -978,6 +1010,12 @@ fn class_desc<'a>(
     };
     let (cull_mode, state, blend) = match class {
         Class::TerrainOpaque | Class::TerrainCutout => (CullMode::Back, DepthState::WRITE, None),
+        Class::DistantOpaque => (CullMode::None, DepthState::WRITE, None),
+        Class::DistantTranslucent => (
+            CullMode::None,
+            DepthState::WRITE,
+            Some(BlendState::TRANSLUCENT),
+        ),
         Class::TerrainTranslucent => (
             CullMode::Back,
             DepthState::READ_ONLY,
@@ -1002,10 +1040,12 @@ fn class_desc<'a>(
         Class::ParticleCutout => (CullMode::None, particle, None),
         Class::ParticleTranslucent => (CullMode::None, particle, Some(BlendState::TRANSLUCENT)),
     };
+    let distant = matches!(class, Class::DistantOpaque | Class::DistantTranslucent);
     let desc = rhi::RenderPipelineDesc {
         cull_mode,
         depth: depth.map(|write| DepthState {
             write: state.write && write,
+            bias: (distant && !write).then_some(DISTANT_TEST_BIAS),
             ..state
         }),
         blend,
@@ -1233,6 +1273,22 @@ mod tests {
                 let fits = stages.iter().all(|(_, flag)| fit(&entries, *flag));
                 assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
             }
+        }
+    }
+
+    /// Only distant terrain that tests a depth it doesn't write is brought
+    /// nearer: in the pack's own depth every class rasterizes alike.
+    #[test]
+    fn only_tested_distant_terrain_is_biased() {
+        for class in Class::ALL {
+            let bias = |depth| {
+                let base = rhi::RenderPipelineDesc::new("", &[], &[], &[]);
+                let (desc, _) = class_desc(class, depth, base);
+                desc.depth.and_then(|d| d.bias).is_some()
+            };
+            let distant = class.source() == pomme_shader::classes::Source::Distant;
+            assert_eq!(bias(Some(false)), distant, "{}", class.name());
+            assert!(!bias(Some(true)) && !bias(None), "{}", class.name());
         }
     }
 }
