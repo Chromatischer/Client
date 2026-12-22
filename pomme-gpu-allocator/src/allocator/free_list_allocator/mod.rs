@@ -422,6 +422,15 @@ impl SubAllocator for FreeListAllocator {
         self.allocated
     }
 
+    fn largest_free(&self) -> u64 {
+        self.free_chunks
+            .iter()
+            .filter_map(|id| self.chunks.get(id))
+            .map(|chunk| chunk.size)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn supports_general_allocations(&self) -> bool {
         true
     }

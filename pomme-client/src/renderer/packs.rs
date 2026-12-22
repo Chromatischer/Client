@@ -275,6 +275,22 @@ pub(super) enum Taken {
     ClassView(Box<NativePack>),
 }
 
+impl Taken {
+    pub fn graphs(&mut self) -> &mut PackGraphs {
+        match self {
+            Self::Pack(Drawing {
+                pack: Active::Iris(pack),
+                ..
+            }) => &mut pack.graphs,
+            Self::Pack(Drawing {
+                pack: Active::Native(pack),
+                ..
+            })
+            | Self::ClassView(pack) => pack.graphs(),
+        }
+    }
+}
+
 /// Which native pack a worker builds.
 enum Origin {
     Folder(PathBuf),
@@ -407,6 +423,29 @@ impl Packs {
             _ => None,
         };
         packs.chain(class_view)
+    }
+
+    /// Frees the textures of every native pack but the one
+    /// [`Self::take_drawing`] took, which is short of memory for its own:
+    /// the pack under the class view's, the class view's, and those of the
+    /// build an edited pack's new one takes over from. Each makes its again
+    /// if it draws again, and none has contents a later frame reads: a
+    /// native pack's textures last one frame.
+    pub fn free_textures(&mut self, device: &backend::Device) {
+        let mut idle = self
+            .natives_mut()
+            .map(|pack| pack.graphs())
+            .filter(|graphs| graphs.has_textures())
+            .peekable();
+        if idle.peek().is_none() {
+            return;
+        }
+        tracing::info!("Short of GPU memory: freeing the shader packs' other textures");
+        // Frames in flight may still use them.
+        device.wait_idle();
+        for graphs in idle {
+            graphs.free_textures(device);
+        }
     }
 
     /// Whether the class view is on, built or not.

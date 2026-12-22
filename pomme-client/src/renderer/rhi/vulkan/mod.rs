@@ -7,6 +7,7 @@ use std::ops::BitOr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{io, slice};
 
+pub use pomme_gpu_allocator::vulkan::DeviceSpace;
 use pomme_gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator};
 use pyronyx::khr::present_wait::PresentWaitDevice;
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -315,6 +316,11 @@ impl Device {
             budget: heaps.iter().map(|&heap| budget.heap_budget[heap]).sum(),
             usage: heaps.iter().map(|&heap| budget.heap_usage[heap]).sum(),
         })
+    }
+
+    /// Device memory the allocator already holds that new textures can use.
+    pub fn texture_space(&self) -> DeviceSpace {
+        self.allocator().device_space()
     }
 
     pub fn max_texture_size_for(&self, format: TextureFormat) -> u32 {

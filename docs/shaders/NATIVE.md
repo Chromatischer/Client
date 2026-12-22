@@ -250,14 +250,21 @@ turns it on or off:
   Page Up and Page Down the channel. A depth shows as distance from the
   eye, white from 64 blocks. NaN and infinity show magenta.
 
-The debug screen (F3) lists every pass with its GPU and CPU time, the
-pack's as `pack/<name>`, averaged over half a second. Each GPU time ends when
-everything recorded up to the pass has finished, so passes that overlap on
-the GPU count toward the later one. The timestamps themselves cost a little:
-they are written per pack pass only while the screen is open.
+The debug screen (F3) lists every pass with its GPU and CPU time, the pack's
+as `pack/<name>`, averaged over half a second. Each GPU time ends when
+everything recorded up to the pass has finished, so passes that overlap on the
+GPU count toward the later one. `prepare` is the CPU's time making what the
+pack's passes need before the first of them records. The timestamps themselves
+cost a little: they are written per pack pass only while the screen is open.
 
-A pack whose textures would not fit the GPU memory that is free is refused
-before they are made, where the driver reports its budget.
+A pack's textures are one set, whichever passes the frame has (a glow
+outline, a menu's blur, distant terrain, a view effect). They are made for the
+pack's first frame, and again when the window changes size. A pack whose
+textures would not fit the GPU memory that is free is refused before they are
+made, where the driver reports its budget. When memory is short, the sets of
+packs that aren't drawing are freed first, such as that of the build an edit
+replaces, and made again if their pack draws again. The set of the pack that
+draws is never freed to make room.
 
 ## Diagnostics
 

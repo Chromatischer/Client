@@ -551,6 +551,26 @@ impl PackGraphs {
         }
     }
 
+    /// Whether a frame of size `size` has the pack's textures to make and
+    /// the free GPU memory doesn't fit them.
+    pub fn short_of_memory(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+        self.textures
+            .short_of_memory(device, &self.pack, size, size)
+    }
+
+    pub fn has_textures(&self) -> bool {
+        !self.textures.is_empty()
+    }
+
+    /// Frees the pack's textures, which the GPU must be done with; its next
+    /// frame makes them again, their contents lost.
+    pub fn free_textures(&mut self, device: &backend::Device) {
+        for executor in self.built.values_mut() {
+            executor.forget_groups(device);
+        }
+        self.textures.clear(device);
+    }
+
     /// Makes every shape's pipelines ahead of its first frame (see
     /// [`Executor::make_pipelines`]).
     pub fn make_pipelines(

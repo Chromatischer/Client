@@ -2626,6 +2626,14 @@ impl Renderer {
         } else {
             None
         };
+        let extent = self.swapchain.extent;
+        let size = [extent.width, extent.height];
+        if drawing
+            .as_mut()
+            .is_some_and(|d| d.graphs().short_of_memory(&self.ctx.device, size))
+        {
+            self.packs.free_textures(&self.ctx.device);
+        }
         // The tools name a native pack's passes and resources, not the
         // class view's or an Iris pack's.
         let has_tools = matches!(
@@ -2636,9 +2644,7 @@ impl Renderer {
             }))
         );
         let mut tools = std::mem::take(&mut self.tools);
-        let extent = self.swapchain.extent;
         let view = self.native_view();
-        let size = [extent.width, extent.height];
         let (shader_frame, iris, executor) = match &mut drawing {
             Some(
                 Taken::ClassView(pack)
