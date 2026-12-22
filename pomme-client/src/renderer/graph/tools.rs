@@ -147,14 +147,21 @@ impl Tools {
     /// Shows a resource, or the pack's own frame with `None`, which waits
     /// for the GPU and frees what the view used.
     pub fn set_view(&mut self, device: &backend::Device, view: Option<ViewRequest>) {
-        if view.is_none() {
-            self.shown = None;
-            if let Some(gpu) = self.gpu.take() {
-                device.wait_idle();
-                gpu.destroy(device);
-            }
+        self.request(view);
+        if self.view.is_none()
+            && let Some(gpu) = self.gpu.take()
+        {
+            device.wait_idle();
+            gpu.destroy(device);
         }
-        self.view = view;
+    }
+
+    /// What was shown of another view says nothing about `view`.
+    fn request(&mut self, view: Option<ViewRequest>) {
+        if self.view != view {
+            self.shown = None;
+            self.view = view;
+        }
     }
 
     /// What the view showed last frame, or why it showed nothing.
@@ -748,6 +755,21 @@ mod tests {
             let next = &frame.plan.passes[depth.after + 1];
             assert_ne!(group(after), group(next));
         });
+    }
+
+    #[test]
+    fn a_new_view_forgets_what_the_last_one_showed() {
+        let mut tools = Tools::default();
+        let shown = Some(Err("not made".to_owned()));
+        tools.request(Some(request("blurred", None)));
+        tools.shown = shown.clone();
+        tools.request(Some(request("blurred", None)));
+        assert_eq!(tools.shown, shown, "the same view");
+        tools.request(Some(request("bright", None)));
+        assert_eq!(tools.shown, None);
+        tools.shown = shown;
+        tools.request(None);
+        assert_eq!(tools.shown, None);
     }
 
     #[test]

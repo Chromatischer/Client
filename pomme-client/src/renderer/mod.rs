@@ -434,6 +434,9 @@ pub struct Renderer {
     pass_times: pass_times::PassTimes,
     /// Whether something shows the passes' times.
     time_passes: bool,
+    /// Whether each frame in flight was submitted with [`Self::time_passes`]
+    /// on, so its stamps are of the passes the CPU's times are of.
+    timed_passes: [bool; MAX_FRAMES_IN_FLIGHT],
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
     /// The `mc_Entity` of each block state, from the selected pack's
@@ -793,6 +796,7 @@ impl Renderer {
             tools: Default::default(),
             pass_times: Default::default(),
             time_passes: false,
+            timed_passes: Default::default(),
             pack_world: Default::default(),
             pack_block_ids: None,
             vanilla_graphs,
@@ -2686,7 +2690,10 @@ impl Renderer {
                 let recorded = executor.execute(&encoder, textures, &mut hooks, pack_tools);
                 let cull_ms = hooks.cull_ms;
                 self.last_timings.cpu = std::mem::take(&mut hooks.cpu);
-                if self.time_passes {
+                // Frames from before are still being read back when it turns
+                // on.
+                let read_back = self.gpu_timer.is_none() || self.timed_passes[frame];
+                if self.time_passes && read_back {
                     let RenderTimings { gpu, cpu, .. } = &self.last_timings;
                     self.pass_times.add(std::time::Instant::now(), gpu, cpu);
                 }
@@ -2737,6 +2744,7 @@ impl Renderer {
                 .submit_and_present(encoder, &self.ctx, &self.swapchain, image_index)?;
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(frame);
+            self.timed_passes[frame] = self.time_passes;
         }
         match presented {
             rhi::Presented::Done => {}

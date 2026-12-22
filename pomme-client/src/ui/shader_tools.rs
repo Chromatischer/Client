@@ -10,7 +10,7 @@ use winit::keyboard::KeyCode;
 use crate::renderer::Renderer;
 use crate::renderer::pipelines::menu_overlay::MenuElement;
 use crate::renderer::shader_tools::{
-    Channel, DEPTH_WHITE, PackReport, ToolsState, ViewRequest, class_legend,
+    Channel, DEPTH_WHITE, Failure, PackReport, ToolsState, ViewRequest, class_legend,
 };
 use crate::ui::common::{self, TextWidthFn};
 use crate::ui::text::{TextSpan, wrap_plain};
@@ -25,6 +25,8 @@ const ROWS: usize = 14;
 const REPORT_LINES: usize = 14;
 /// The longest line, in GUI pixels.
 const MAX_WIDTH: f32 = 400.0;
+/// The lines a label or finding takes at most.
+const WRAPPED: usize = 3;
 
 /// A key the panel takes while F3 is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,10 +309,15 @@ fn active(tools: &ToolsState, class_view: bool) -> Vec<(String, bool)> {
 /// The report's lines worth the screen: the rows of carets, which only
 /// line up in the log's fixed-width text, are left out.
 fn report_lines(report: &PackReport) -> Vec<String> {
-    let head = if report.kept {
-        "The shader pack didn't build again; its last build keeps drawing"
-    } else {
-        "The shader pack didn't build"
+    let head = match (report.failure, report.kept) {
+        (Failure::Build, true) => {
+            "The shader pack didn't build again; its last build keeps drawing"
+        }
+        (Failure::Draw, true) => {
+            "The shader pack's new build can't draw; its last build keeps drawing"
+        }
+        (Failure::Build, false) => "The shader pack didn't build",
+        (Failure::Draw, false) => "The shader pack can't draw",
     };
     let carets = |line: &str| line.chars().all(|c| matches!(c, ' ' | '|' | '^'));
     let found: Vec<&str> = report.text.lines().filter(|l| !carets(l)).collect();
@@ -380,6 +387,21 @@ impl Painter<'_> {
         self.y += common::LINE_HEIGHT as f32 * gs;
     }
 
+    /// `text` wrapped to [`MAX_WIDTH`] over at most [`WRAPPED`] lines.
+    fn wrapped(&mut self, text: &str, color: u32) {
+        let size = common::FONT_SIZE * self.gs;
+        let char_width = |ch: char| (self.width)(ch.encode_utf8(&mut [0; 4]), size);
+        let mut lines = wrap_plain(text, MAX_WIDTH * self.gs, char_width);
+        if lines.len() > WRAPPED {
+            // Too wide for one line, which cuts it off with an ellipsis.
+            let rest = lines.split_off(WRAPPED - 1).join(" ");
+            lines.push(rest);
+        }
+        for line in lines {
+            self.line(&line, color, None);
+        }
+    }
+
     fn gap(&mut self) {
         self.y += common::LINE_HEIGHT as f32 * self.gs / 2.0;
     }
@@ -411,7 +433,7 @@ pub fn push(
     }
     let class_view = renderer.class_view_draws();
     for (line, error) in active(&tools, class_view) {
-        p.line(&line, if error { ERROR } else { TEXT }, None);
+        p.wrapped(&line, if error { ERROR } else { TEXT });
     }
     if class_view {
         for (name, color) in class_legend() {
@@ -425,7 +447,7 @@ pub fn push(
     {
         p.gap();
         for (i, line) in report_lines(&report).iter().enumerate() {
-            p.line(line, if i == 0 { ERROR } else { TEXT }, None);
+            p.wrapped(line, if i == 0 { ERROR } else { TEXT });
         }
     }
 }
@@ -583,13 +605,22 @@ mod tests {
     #[test]
     fn a_report_is_cut_to_the_screen_without_carets() {
         let text = "error[E0301]: expected `;`\n --> src/a.wgsl:3:5\n  |\n3 | let a = 1\n  |     ^\nhelp: add it\n";
-        let report = PackReport { text, kept: true };
-        let lines = report_lines(&report);
+        let report = |failure, kept| PackReport {
+            failure,
+            text,
+            kept,
+        };
+        let lines = report_lines(&report(Failure::Build, true));
         assert_eq!(lines.len(), 5);
-        assert!(lines[0].contains("keeps drawing"));
+        assert!(lines[0].contains("didn't build again; its last build keeps drawing"));
+        let head = |failure, kept| report_lines(&report(failure, kept)).swap_remove(0);
+        assert!(head(Failure::Draw, true).contains("can't draw; its last build keeps drawing"));
+        assert_eq!(head(Failure::Build, false), "The shader pack didn't build");
+        assert_eq!(head(Failure::Draw, false), "The shader pack can't draw");
         assert_eq!(lines[3], "3 | let a = 1");
         let long = "error\n".repeat(40);
         let lines = report_lines(&PackReport {
+            failure: Failure::Build,
             text: &long,
             kept: false,
         });

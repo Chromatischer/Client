@@ -75,6 +75,10 @@ pub trait Hooks {
         Ok(())
     }
 
+    /// What a graph with its own textures or shader passes needs is made,
+    /// and its passes record next: where a CPU timer stops for it.
+    fn prepared(&mut self) {}
+
     /// Records engine pass `name`.
     fn engine_pass(&mut self, name: &str, target: Target<'_>);
 
@@ -293,6 +297,9 @@ impl Executor {
             _ => None,
         };
         let keep = tools.as_ref().is_some_and(|t| t.keeps());
+        if frame.is_some() {
+            hooks.prepared();
+        }
 
         let mut open: Option<backend::RenderPassEncoder> = None;
         for (index, step) in plan.passes.iter().enumerate() {

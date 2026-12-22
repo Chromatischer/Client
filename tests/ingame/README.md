@@ -248,7 +248,8 @@ shader_tools = { class_view = true }          # the native shader pack tools
                                               # (stops the shader clock there),
                                               # bypass (a list of passes), view
                                               # ({ resource, mip, channel,
-                                              # after }, "" for none) and
+                                              # after }; { resource = "" }
+                                              # for none) and
                                               # time_passes (each pack pass's
                                               # time in frame_times)
 

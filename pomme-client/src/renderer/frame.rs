@@ -86,6 +86,13 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
         }
     }
 
+    /// The CPU time since the last stamp, in milliseconds, and stamps now.
+    fn since_last_stamp(&mut self) -> f32 {
+        let now = std::time::Instant::now();
+        let last = std::mem::replace(&mut self.last_stamp, now);
+        now.duration_since(last).as_secs_f32() * 1000.0
+    }
+
     fn commands(&mut self, pass: VanillaPass, encoder: &rhi::backend::CommandEncoder) {
         let frame = self.frame;
         let r = &mut *self.renderer;
@@ -815,6 +822,11 @@ impl Hooks for VanillaFrame<'_, '_> {
         }
     }
 
+    fn prepared(&mut self) {
+        let took = self.since_last_stamp();
+        self.cpu.push(("prepare".into(), took));
+    }
+
     /// A native pack's passes count toward one `native` stamp, after its
     /// present pass, unless each is timed, and an Iris pack's toward one
     /// `pack`, after its last.
@@ -829,9 +841,7 @@ impl Hooks for VanillaFrame<'_, '_> {
             false => (name == tools::PRESENT).then_some("native".into()),
         };
         if let Some(stamp) = stamp {
-            let now = std::time::Instant::now();
-            let took = now.duration_since(self.last_stamp).as_secs_f32() * 1000.0;
-            self.last_stamp = now;
+            let took = self.since_last_stamp();
             self.renderer.gpu_stamp(encoder, self.frame, stamp.clone());
             self.cpu.push((stamp, took));
         }

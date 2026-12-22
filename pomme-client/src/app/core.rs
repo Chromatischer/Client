@@ -1682,6 +1682,7 @@ impl AppCore {
         // Leaving the world still retires it if resource preparation failed.
         gfx.renderer.clear_chunk_meshes();
         gfx.renderer.reset_distant();
+        gfx.renderer.set_time_passes(false);
         if let Some(p) = &mut self.presence {
             p.set_in_menu(&self.version);
         }

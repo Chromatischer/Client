@@ -8,8 +8,8 @@
 //! A native pack is built again when its files change ([`Watcher`]) or on
 //! request, the same way: the build before keeps drawing until the new one
 //! has drawn a frame, and stays if the new one fails to build or draw, with
-//! the findings kept as [`Packs::report`]. At most [`MAX_RETIRED`] + 1
-//! builds run at once however often the files change.
+//! the findings kept as [`Packs::report`]. However often the files change,
+//! at most [`MAX_BUILDS`] builds that haven't hung run at once.
 //!
 //! The class view, a native pack of the engine's own, builds here too and
 //! draws in place of a native pack or vanilla while it is on.
@@ -49,9 +49,9 @@ use crate::shaderpack::lower::{self, Limits, Lowered};
 /// it, so this only reports a pack that never finishes: a translator or
 /// driver stuck on it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(120);
-/// Superseded builds that may still be ending when a changed pack starts
-/// its next.
-const MAX_RETIRED: usize = 2;
+/// Builds a changed pack's next one makes at most, with the superseded ones
+/// still ending. One past [`BUILD_TIMEOUT`] doesn't count: it may never end.
+const MAX_BUILDS: usize = 3;
 /// How long closing the client waits for a superseded build to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// A build worker's stack, in bytes.
@@ -194,6 +194,11 @@ impl Job {
         })
     }
 
+    /// Whether it has run for so long that it may never end.
+    fn hung(&self) -> bool {
+        self.started.elapsed() > BUILD_TIMEOUT
+    }
+
     /// The worker's result, once it is done.
     fn poll(&self) -> Option<Finished> {
         match self.receiver.try_recv() {
@@ -205,6 +210,11 @@ impl Job {
             }),
         }
     }
+}
+
+/// What a build that [`Job::hung`] reports.
+fn timed_out() -> String {
+    format!("it didn't build in {} s", BUILD_TIMEOUT.as_secs())
 }
 
 /// Where the selected pack's build is.
@@ -254,7 +264,15 @@ struct Selected {
     /// started.
     changed: bool,
     /// The findings of the last build or frame, if it failed.
-    report: Option<String>,
+    report: Option<(Failure, String)>,
+}
+
+/// What a native pack failed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Build,
+    /// It built, but its frame couldn't be made.
+    Draw,
 }
 
 /// The class view: off, or where its build is.
@@ -293,7 +311,9 @@ impl Taken {
 
 /// Which native pack a worker builds.
 enum Origin {
-    Folder(PathBuf),
+    /// The pack in a folder, read once the receiver is disconnected if there
+    /// is one.
+    Folder(PathBuf, Option<Receiver<()>>),
     ClassView,
 }
 
@@ -493,9 +513,21 @@ impl Packs {
         let ClassView::Building(job) = &self.class_view else {
             return;
         };
-        let Some(finished) = job.poll() else {
+        let finished = job.poll();
+        if finished.is_none() && !job.hung() {
+            return;
+        }
+        let ClassView::Building(job) = std::mem::take(&mut self.class_view) else {
+            unreachable!("matched above");
+        };
+        let Some(finished) = finished else {
+            tracing::error!("The class view failed: {}", timed_out());
+            self.retire(job);
+            self.class_view = ClassView::Failed;
             return;
         };
+        // It has sent its one result.
+        let _ = job.worker.join();
         self.class_view = match finished.built {
             Ok(Built::Native(pack)) => ClassView::On(pack),
             Ok(Built::Iris { .. }) => unreachable!("the class view is a native pack"),
@@ -515,13 +547,14 @@ impl Packs {
 
     /// The findings of the selected native pack's last build or frame, if
     /// it failed, and whether an earlier build still draws.
-    pub fn report(&self) -> Option<(&str, bool)> {
+    pub fn report(&self) -> Option<(Failure, &str, bool)> {
         let selected = self.selected.as_ref()?;
         let kept = self
             .active
             .as_ref()
             .is_some_and(|drawing| drawing.path == selected.path);
-        Some((selected.report.as_deref()?, kept))
+        let (failure, text) = selected.report.as_ref()?;
+        Some((*failure, text, kept))
     }
 
     /// Whether the selected pack is being built.
@@ -558,13 +591,14 @@ impl Packs {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         tracing::info!("Selected shader pack {name}");
+        // Ahead of the build, to notice an edit made while it reads.
+        let (watcher, looked) = native.then(|| Watcher::new(path.to_path_buf())).unzip();
         let mut selected = Selected {
             path: path.to_path_buf(),
             name,
             native,
             state: State::Idle,
-            // Ahead of the build, to see an edit made while it reads.
-            watcher: native.then(|| Watcher::new(path.to_path_buf())),
+            watcher,
             changed: false,
             report: None,
         };
@@ -576,20 +610,26 @@ impl Packs {
             // It may have been edited since it was built.
             selected.changed = true;
         } else if native {
-            selected.state = self.spawn_native(device, path, swapchain);
+            selected.state = self.spawn_native(device, path, looked, swapchain);
         }
         self.selected = Some(selected);
         true
     }
 
-    /// Starts building the native pack at `path`.
+    /// Starts building the native pack at `path`, read once `looked` is
+    /// disconnected if it is given.
     fn spawn_native(
         &self,
         device: &Arc<backend::Device>,
         path: &Path,
+        looked: Option<Receiver<()>>,
         swapchain: backend::Format,
     ) -> State {
-        match self.native_job(device, Origin::Folder(path.to_path_buf()), swapchain) {
+        match self.native_job(
+            device,
+            Origin::Folder(path.to_path_buf(), looked),
+            swapchain,
+        ) {
             Ok(job) => State::Building(job),
             Err(error) => {
                 tracing::error!("Shader pack {}: {error}", path.display());
@@ -609,13 +649,18 @@ impl Packs {
         Job::spawn(None, None, move |cancel| {
             let started = Instant::now();
             let loaded = match &origin {
-                Origin::Folder(path) => NativePack::load(path),
+                Origin::Folder(path, looked) => {
+                    if let Some(looked) = looked {
+                        let _ = looked.recv();
+                    }
+                    NativePack::load(path)
+                }
                 Origin::ClassView => class_view::load(),
             };
             let (built, mut stats) = match loaded {
                 Ok(mut pack) => {
                     let file = match &origin {
-                        Origin::Folder(path) => {
+                        Origin::Folder(path, _) => {
                             cache_file(cache_dir.as_deref(), path, None, &device, cancel)
                         }
                         Origin::ClassView => None,
@@ -649,24 +694,42 @@ impl Packs {
         if let Some(watcher) = &mut selected.watcher {
             selected.changed |= watcher.changed();
         }
-        if !selected.changed || self.retired.len() >= MAX_RETIRED {
+        if !selected.changed {
             return;
         }
+        // What it was building is out of date, even if the next build waits.
+        let old = std::mem::take(&mut selected.state);
+        self.drop_build(device, old);
+        if self.crowded() {
+            return;
+        }
+        let Some(selected) = &mut self.selected else {
+            return;
+        };
         selected.changed = false;
         tracing::info!("Shader pack {} changed; building it again", selected.name);
-        let old = std::mem::take(&mut selected.state);
         let path = selected.path.clone();
-        self.drop_build(device, old);
-        let state = self.spawn_native(device, &path, swapchain);
+        let state = self.spawn_native(device, &path, None, swapchain);
         if let Some(selected) = &mut self.selected {
             selected.state = state;
         }
     }
 
+    /// Whether a changed pack's next build waits for superseded ones to end.
+    fn crowded(&self) -> bool {
+        self.retired.iter().filter(|job| !job.hung()).count() >= MAX_BUILDS
+    }
+
     /// The selected pack's build failed with `error`: a native pack built
     /// again keeps its earlier build drawing, anything else stops what
     /// drew.
-    fn fail_build(&mut self, device: &backend::Device, dimension: Option<String>, error: &str) {
+    fn fail_build(
+        &mut self,
+        device: &backend::Device,
+        dimension: Option<String>,
+        failure: Failure,
+        error: &str,
+    ) {
         let Some(selected) = &mut self.selected else {
             return;
         };
@@ -676,11 +739,11 @@ impl Packs {
                 "Shader pack {} failed to build again; its last build keeps drawing: {error}",
                 selected.name
             );
-            selected.report = Some(error.to_owned());
+            selected.report = Some((failure, error.to_owned()));
             selected.state = State::Done;
         } else {
             tracing::error!("Shader pack {} failed: {error}", selected.name);
-            selected.report = selected.native.then(|| error.to_owned());
+            selected.report = selected.native.then(|| (failure, error.to_owned()));
             selected.state = State::Failed { dimension };
             self.deactivate(device);
         }
@@ -814,12 +877,11 @@ impl Packs {
         };
         if let State::Building(job) = &mut selected.state {
             let finished = job.poll();
-            if finished.is_none() && job.started.elapsed() > BUILD_TIMEOUT {
+            if finished.is_none() && job.hung() {
                 let dimension = job.dimension.clone();
                 let state = std::mem::take(&mut selected.state);
                 self.drop_build(device, state);
-                let error = format!("it didn't build in {} s", BUILD_TIMEOUT.as_secs());
-                self.fail_build(device, dimension, &error);
+                self.fail_build(device, dimension, Failure::Build, &timed_out());
                 return;
             }
             let Some(finished) = finished else {
@@ -840,7 +902,7 @@ impl Packs {
                     };
                 }
                 Err(error) => {
-                    self.fail_build(device, job.dimension, &error);
+                    self.fail_build(device, job.dimension, Failure::Build, &error);
                     return;
                 }
             }
@@ -888,7 +950,7 @@ impl Packs {
             let state = std::mem::take(&mut selected.state);
             self.drop_build(device, state);
             let error = format!("its textures can't be made at {}×{}", size[0], size[1]);
-            self.fail_build(device, None, &error);
+            self.fail_build(device, None, Failure::Draw, &error);
             return;
         }
         let State::Ready {
@@ -1043,13 +1105,13 @@ impl Packs {
             );
             self.active = Some(previous);
             if let Some(selected) = selected {
-                selected.report = Some(error.to_owned());
+                selected.report = Some((Failure::Draw, error.to_owned()));
             }
             return;
         }
         tracing::error!("Shader pack {} failed: {error}", name.display());
         if let Some(selected) = selected {
-            selected.report = selected.native.then(|| error.to_owned());
+            selected.report = selected.native.then(|| (Failure::Draw, error.to_owned()));
             if matches!(selected.state, State::Done) {
                 selected.state = State::Failed { dimension };
             }
@@ -1078,13 +1140,16 @@ impl Packs {
     /// frame drew with it, a running one once its worker ends.
     fn drop_build(&mut self, device: &backend::Device, state: State) {
         match state {
-            State::Building(job) => {
-                job.cancel.store(true, Ordering::Relaxed);
-                self.retired.push(job);
-            }
+            State::Building(job) => self.retire(job),
             State::Ready { built, .. } => built.destroy(device),
             State::Idle | State::Done | State::Failed { .. } => {}
         }
+    }
+
+    /// Tells a build to stop, to be freed once its worker ends.
+    fn retire(&mut self, job: Job) {
+        job.cancel.store(true, Ordering::Relaxed);
+        self.retired.push(job);
     }
 
     /// Frees what superseded workers built once they end.
@@ -1251,14 +1316,31 @@ mod tests {
         let mut packs = Packs::new(None);
         packs.selected = Some(selected(true));
         assert_eq!(packs.report(), None);
-        packs.selected.as_mut().expect("selected").report = Some("E0301".to_owned());
-        assert_eq!(packs.report(), Some(("E0301", false)));
+        packs.selected.as_mut().expect("selected").report =
+            Some((Failure::Build, "E0301".to_owned()));
+        assert_eq!(packs.report(), Some((Failure::Build, "E0301", false)));
         packs.active = Some(Drawing {
             pack: Active::Native(Box::new(class_view::load().expect("a pack builds"))),
             path: PathBuf::from("packs/a"),
             dimension: None,
         });
-        assert_eq!(packs.report(), Some(("E0301", true)));
+        assert_eq!(packs.report(), Some((Failure::Build, "E0301", true)));
+    }
+
+    #[test]
+    fn a_hung_build_doesnt_keep_a_changed_pack_waiting() {
+        let mut packs = Packs::new(None);
+        for _ in 0..MAX_BUILDS {
+            assert!(!packs.crowded());
+            packs.retire(job("overworld"));
+        }
+        assert!(packs.crowded());
+        assert!(packs.retired[0].cancel.load(Ordering::Relaxed));
+        let Some(long_ago) = Instant::now().checked_sub(BUILD_TIMEOUT * 2) else {
+            return;
+        };
+        packs.retired[0].started = long_ago;
+        assert!(!packs.crowded());
     }
 
     fn job(dimension: &str) -> Job {

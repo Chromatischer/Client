@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 pub use super::graph::tools::{Channel, DEPTH_WHITE, ViewRequest};
 use super::graph::tools::{Shown, Viewable};
+pub use super::packs::Failure;
 use super::pass_times::PassTime;
 use super::{Renderer, class_view, packs};
 
@@ -32,6 +33,7 @@ pub struct PackTools {
 
 /// Why the selected native pack's last build or frame failed.
 pub struct PackReport<'a> {
+    pub failure: Failure,
     pub text: &'a str,
     /// Whether the build before it keeps drawing.
     pub kept: bool,
@@ -61,8 +63,12 @@ impl Renderer {
 
     /// The selected native pack's findings, if its last build failed.
     pub fn shader_report(&self) -> Option<PackReport<'_>> {
-        let (text, kept) = self.packs.report()?;
-        Some(PackReport { text, kept })
+        let (failure, text, kept) = self.packs.report()?;
+        Some(PackReport {
+            failure,
+            text,
+            kept,
+        })
     }
 
     /// Whether the class view draws this frame's world.
