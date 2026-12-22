@@ -370,6 +370,14 @@ actions! {
         listed: true,
         defaults: [Keyboard(KeyCode::KeyO)],
     },
+    DebugShaderTools => {
+        id: "key.debug.shaderTools",
+        translation_id: None,
+        fallback: "Shader Tools",
+        category: Debug,
+        listed: true,
+        defaults: [Keyboard(KeyCode::KeyK)],
+    },
     DebugDumpVersion => {
         id: "key.debug.dumpVersion",
         translation_id: Some(StringId::new("key.debug.dumpVersion")),

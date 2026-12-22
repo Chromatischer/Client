@@ -479,17 +479,19 @@ pub struct PackGraphs {
 }
 
 impl PackGraphs {
-    /// The frames of a native pack, whose passes run after the world's.
+    /// The frames of a native pack, whose passes run after the world's. Its
+    /// textures are refused if the free GPU memory doesn't fit them.
     pub fn native(pack: FrameGraph) -> Result<Self, String> {
         let shapes = shapes().filter(|s| s.world).map(|shape| Shape {
             native: true,
             ..shape
         });
-        Self::new(pack, shapes)
+        Self::new(pack, shapes, Textures::within_budget())
     }
 
     /// The frames of an Iris pack, which draws the world itself, with no
-    /// distant terrain.
+    /// distant terrain. Its textures are tried whatever the memory budget
+    /// says, which counts other programs' memory the driver may move out.
     pub fn iris(pack: FrameGraph) -> Result<Self, String> {
         let shapes = shapes()
             .filter(|s| s.world && !s.distant)
@@ -497,10 +499,14 @@ impl PackGraphs {
                 iris: true,
                 ..shape
             });
-        Self::new(pack, shapes)
+        Self::new(pack, shapes, Textures::default())
     }
 
-    fn new(pack: FrameGraph, shapes: impl Iterator<Item = Shape>) -> Result<Self, String> {
+    fn new(
+        pack: FrameGraph,
+        shapes: impl Iterator<Item = Shape>,
+        textures: Textures,
+    ) -> Result<Self, String> {
         let built = shapes
             .map(|shape| {
                 let graph = with_pack(shape, Some(&pack))?;
@@ -512,8 +518,13 @@ impl PackGraphs {
         Ok(Self {
             pack,
             built,
-            textures: Textures::default(),
+            textures,
         })
+    }
+
+    /// The pack's own graph, before it joins the frame.
+    pub fn pack(&self) -> &FrameGraph {
+        &self.pack
     }
 
     /// The executor of `shape`, and the textures it records over.
@@ -544,6 +555,26 @@ impl PackGraphs {
         if resized {
             self.textures.clear(device);
         }
+    }
+
+    /// Whether a frame of size `size` has the pack's textures to make and
+    /// the free GPU memory doesn't fit them.
+    pub fn short_of_memory(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+        self.textures
+            .short_of_memory(device, &self.pack, size, size)
+    }
+
+    pub fn has_textures(&self) -> bool {
+        !self.textures.is_empty()
+    }
+
+    /// Frees the pack's textures, which the GPU must be done with; its next
+    /// frame makes them again, their contents lost.
+    pub fn free_textures(&mut self, device: &backend::Device) {
+        for executor in self.built.values_mut() {
+            executor.forget_groups(device);
+        }
+        self.textures.clear(device);
     }
 
     /// Makes every shape's pipelines ahead of its first frame (see
@@ -741,6 +772,29 @@ mod tests {
         pomme_shader::iris::lower::lower(&pack, "minecraft:overworld")
             .unwrap_or_else(|d| panic!("{d:?}"))
             .graph
+    }
+
+    /// Past the memory budget, a native pack is refused and an Iris pack
+    /// still tried.
+    #[test]
+    fn only_a_native_pack_is_refused_over_the_memory_budget() {
+        let pack = iris_fixture();
+        let checked = |graphs: Result<PackGraphs, String>| {
+            let graphs = graphs.expect("every shape builds");
+            let spent = backend::MemoryBudget {
+                budget: 1 << 30,
+                usage: 1 << 30,
+            };
+            let memory = Some((spent, backend::DeviceSpace::default()));
+            let size = [1920, 1080];
+            graphs
+                .textures
+                .check_budget(&graphs.pack, size, size, memory)
+        };
+        assert_eq!(checked(PackGraphs::iris(pack.clone())), Ok(()));
+        // The same textures, so they are past the budget.
+        let refused = checked(PackGraphs::native(pack)).expect_err("they don't fit");
+        assert!(refused.contains("0 MB are free"), "{refused}");
     }
 
     /// An Iris pack's passes take the world's place in every shape: its

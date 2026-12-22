@@ -221,6 +221,55 @@ them; `Vertex.light` is block and sky light from 0 to 1; terrain's
 `Vertex.ao` and `Vertex.shade` are its corner's ambient occlusion and its
 face's directional shade, which vanilla multiplies into the color.
 
+## Working on a pack
+
+Saving any file of the selected pack builds it again, once its files have
+kept still for 0.3 s. The last build draws until the new one has drawn a
+frame. If the new one doesn't build, or its first frame can't be drawn, the
+last one stays and the findings show at the top left and in the log until
+the next good build. Hidden files don't count, and a link counts as itself,
+not as what it leads to. `frame.seconds` runs on across a rebuild.
+
+F3+K opens the tools; while F3 is held, Up and Down select a row and Enter
+turns it on or off:
+
+- **Build the pack again**, without an edit.
+- **Class view**: every geometry class in a color of its own, with a
+  legend, over the vanilla scene in dark grey. It needs no pack. What stays
+  grey is in no class this engine draws yet.
+- **Shader clock**: frozen, `frame.seconds` and `frame.index` stop and
+  `frame.delta` is 0, so two screenshots differ only by what was changed.
+- **A pass**: bypassed, it draws, dispatches or copies nothing. A texture it
+  draws into then holds its clear or what earlier passes drew; one it
+  writes or copies into holds what it last held, which is anything if it
+  never ran. With a resource shown, Right shows it as it stands after this
+  pass, and Left as the present pass finds it. A render pass that several
+  passes share is shown whole; the label names the pass it ends with.
+- **A resource**: shown in place of the frame the pack presents, texel by
+  texel, values 0 to 1 as black to white. Left and Right change the mip,
+  Page Up and Page Down the channel. A depth shows as distance from the
+  eye, white from 64 blocks. NaN and infinity show magenta.
+
+The class view, the passes and the resources are native packs' only: with an
+Iris pack drawing, the panel says so, a view asked for is refused, and the
+debug screen times the pack as one `pack` entry.
+
+The debug screen (F3) lists every pass with its GPU and CPU time, the pack's
+as `pack/<name>`, averaged over half a second. Each GPU time ends when
+everything recorded up to the pass has finished, so passes that overlap on the
+GPU count toward the later one. `prepare` is the CPU's time making what the
+pack's passes need before the first of them records. The timestamps themselves
+cost a little: they are written per pack pass only while the screen is open.
+
+A pack's textures are one set, whichever passes the frame has (a glow
+outline, a menu's blur, distant terrain, a view effect). They are made for the
+pack's first frame, and again when the window changes size. A pack whose
+textures would not fit the GPU memory that is free is refused before they are
+made, where the driver reports its budget. When memory is short, the sets of
+packs that aren't drawing are freed first, such as that of the build an edit
+replaces, and made again if their pack draws again. The set of the pack that
+draws is never freed to make room.
+
 ## Diagnostics
 
 | Code | Meaning |

@@ -145,6 +145,9 @@ pub trait SubAllocator: SubAllocatorBase + fmt::Debug + Sync + Send {
     fn supports_general_allocations(&self) -> bool;
     #[must_use]
     fn allocated(&self) -> u64;
+    /// The size of the largest free range, 0 for a dedicated block.
+    #[must_use]
+    fn largest_free(&self) -> u64;
 
     /// Helper function: reports if the suballocator is empty (meaning, having
     /// no allocations).

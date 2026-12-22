@@ -2,6 +2,8 @@ pub mod block_entity_model;
 pub mod boot;
 pub mod camera;
 pub mod chunk;
+mod class_view;
+mod clock;
 pub(crate) mod distant;
 pub mod entity_model;
 pub(crate) mod fog;
@@ -13,13 +15,20 @@ mod native;
 mod pack_cache;
 pub(crate) mod packing;
 mod packs;
+pub(crate) mod pass_times;
 pub mod pipelines;
 pub(crate) mod rhi;
 mod screenshot;
 pub(crate) mod shader;
+pub(crate) mod shader_tools;
 pub(crate) mod util;
+mod watch;
 
 pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 3;
+
+/// GPU timestamps a frame has room for: a native pack's passes, 128 at
+/// most, and the engine's.
+const STAMPS_PER_FRAME: u32 = 160;
 
 /// The overworld's ambient haze end (`fog_end_distance`), which distant
 /// terrain scales up to its own distance.
@@ -347,7 +356,9 @@ pub struct MenuSkin {
 pub struct RenderTimings {
     /// The GPU's own time per pass, from the frame whose fence signalled
     /// last: what finished before each named stamp.
-    pub gpu: Vec<(&'static str, f32)>,
+    pub gpu: Vec<(pass_times::PassName, f32)>,
+    /// The CPU's time to record the same of the last frame.
+    pub cpu: Vec<(pass_times::PassName, f32)>,
     /// Chunk sections and triangles the last cull drew.
     pub sections: u32,
     pub triangles: u32,
@@ -418,6 +429,14 @@ pub struct Renderer {
     block_entity_pipeline: BlockEntityPipeline,
     /// The selected shader pack, its build, and the pack drawing.
     packs: packs::Packs,
+    /// The debug tools on a native pack's frame.
+    tools: graph::tools::Tools,
+    pass_times: pass_times::PassTimes,
+    /// Whether something shows the passes' times.
+    time_passes: bool,
+    /// Whether each frame in flight was submitted with [`Self::time_passes`]
+    /// on, so its stamps are of the passes the CPU's times are of.
+    timed_passes: [bool; MAX_FRAMES_IN_FLIGHT],
     /// What the selected pack reads about the player's surroundings.
     pack_world: pipelines::shaderpack::PackWorld,
     /// The `mc_Entity` of each block state, from the selected pack's
@@ -747,7 +766,7 @@ impl Renderer {
             &atlas.uv_map,
             &render_assets,
         );
-        let gpu_timer = rhi::backend::GpuTimer::new(&ctx, 16);
+        let gpu_timer = rhi::backend::GpuTimer::new(&ctx, STAMPS_PER_FRAME);
 
         Ok(Self {
             ctx,
@@ -774,6 +793,10 @@ impl Renderer {
             moving_block_buffers,
             block_entity_pipeline,
             packs: packs::Packs::new(Some(pomme_dirs::layout().pipeline_cache())),
+            tools: Default::default(),
+            pass_times: Default::default(),
+            time_passes: false,
+            timed_passes: Default::default(),
             pack_world: Default::default(),
             pack_block_ids: None,
             vanilla_graphs,
@@ -922,8 +945,12 @@ impl Renderer {
     /// draws from the first world frame after it is built (see
     /// [`packs`]).
     pub fn set_shader_pack(&mut self, path: Option<&std::path::Path>) {
-        self.packs
-            .select(path, &self.ctx.device, self.swapchain.format.format);
+        let swapchain = self.swapchain.format.format;
+        if self.packs.select(path, &self.ctx.device, swapchain) {
+            // They name another pack's passes and resources.
+            self.tools.set_view(&self.ctx.device, None);
+            self.tools.set_bypass(Default::default());
+        }
     }
 
     /// Sets what the shader pack reads about the player's surroundings.
@@ -952,7 +979,9 @@ impl Renderer {
         );
         self.packs.update(
             device,
+            self.swapchain.format.format,
             packs::IrisResources {
+                extent: self.swapchain.extent,
                 swapchain_targets: self.swapchain.targets(),
                 atlas: &self.atlas,
                 lightmap: &self.lightmap,
@@ -1080,7 +1109,7 @@ impl Renderer {
         &mut self,
         encoder: &rhi::backend::CommandEncoder,
         frame: usize,
-        what: &'static str,
+        what: pass_times::PassName,
     ) {
         if let Some(timer) = &mut self.gpu_timer {
             timer.stamp(encoder, frame, what);
@@ -2594,6 +2623,7 @@ impl Renderer {
         let menu = PreparedMenu::new(&mut self.menu_pipeline, menu_elements, &item_atlas_uvs);
         let (shape, distant_targets) = self.frame_shape(frame, &mode, &menu);
 
+        use packs::{Active, Drawing, Taken};
         let mut graphs = std::mem::take(&mut self.vanilla_graphs);
         let mut drawing = if shape.native || shape.iris {
             self.packs.take_drawing()
@@ -2601,14 +2631,40 @@ impl Renderer {
             None
         };
         let extent = self.swapchain.extent;
-        let view = self.native_view();
         let size = [extent.width, extent.height];
-        let (shader_frame, iris, executor) = match drawing.as_mut().map(|d| &mut d.pack) {
-            Some(packs::Active::Native(pack)) => {
-                let shader_frame = pack.frame(frame, size, view);
+        if drawing
+            .as_mut()
+            .is_some_and(|d| d.graphs().short_of_memory(&self.ctx.device, size))
+        {
+            self.packs.free_textures(&self.ctx.device);
+        }
+        // The tools name a native pack's passes and resources, not the
+        // class view's or an Iris pack's.
+        let has_tools = matches!(
+            &drawing,
+            Some(Taken::Pack(Drawing {
+                pack: Active::Native(_),
+                ..
+            }))
+        );
+        let mut tools = std::mem::take(&mut self.tools);
+        let view = self.native_view();
+        let (shader_frame, iris, executor) = match &mut drawing {
+            Some(
+                Taken::ClassView(pack)
+                | Taken::Pack(Drawing {
+                    pack: Active::Native(pack),
+                    ..
+                }),
+            ) => {
+                let moment = self.packs.clock.frame(std::time::Instant::now());
+                let shader_frame = native::NativePack::frame(frame, size, moment, view);
                 (Some(shader_frame), None, pack.graphs().get(shape))
             }
-            Some(packs::Active::Iris(pack)) => (
+            Some(Taken::Pack(Drawing {
+                pack: Active::Iris(pack),
+                ..
+            })) => (
                 Some(graph::ShaderFrame::sized(frame, size, view)),
                 Some(iris_frame::IrisFrame::new(&mut pack.renderer)),
                 pack.graphs.get(shape),
@@ -2627,10 +2683,20 @@ impl Renderer {
                     menu,
                     distant_targets,
                 );
+                hooks.time_pack_passes = hooks.renderer.time_passes;
+                let pack_tools = has_tools.then_some(&mut tools);
                 hooks.shader_frame = shader_frame;
                 hooks.iris = iris;
-                let recorded = executor.execute(&encoder, textures, &mut hooks);
+                let recorded = executor.execute(&encoder, textures, &mut hooks, pack_tools);
                 let cull_ms = hooks.cull_ms;
+                self.last_timings.cpu = std::mem::take(&mut hooks.cpu);
+                // Frames from before are still being read back when it turns
+                // on.
+                let read_back = self.gpu_timer.is_none() || self.timed_passes[frame];
+                if self.time_passes && read_back {
+                    let RenderTimings { gpu, cpu, .. } = &self.last_timings;
+                    self.pass_times.add(std::time::Instant::now(), gpu, cpu);
+                }
                 if shape.world {
                     self.last_timings.cull_ms = cull_ms;
                     self.last_timings.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -2640,12 +2706,10 @@ impl Renderer {
             None => Err(format!("no frame graph has shape {shape:?}")),
         };
         self.vanilla_graphs = graphs;
+        self.tools = tools;
         if let Some(drawing) = drawing {
-            self.packs.restore(drawing);
-            if let Err(e) = &recorded {
-                // Draw vanilla from the next frame on.
-                self.packs.fail_active(&self.ctx.device, e);
-            }
+            // One that failed draws no further frame.
+            self.packs.restore(&self.ctx.device, drawing, &recorded);
         }
 
         if recorded.is_ok() {
@@ -2680,6 +2744,7 @@ impl Renderer {
                 .submit_and_present(encoder, &self.ctx, &self.swapchain, image_index)?;
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(frame);
+            self.timed_passes[frame] = self.time_passes;
         }
         match presented {
             rhi::Presented::Done => {}
@@ -2749,12 +2814,12 @@ impl Renderer {
         // A window too small for the pack's textures draws vanilla until it
         // grows again.
         let extent = self.swapchain.extent;
-        let pack = self.packs.active().filter(|pack| {
-            self.camera.top_down().is_none()
-                && pack.fits(&self.ctx.device, [extent.width, extent.height])
-        });
-        shape.iris = matches!(pack, Some(packs::Active::Iris(_)));
-        shape.native = matches!(pack, Some(packs::Active::Native(_)));
+        let size = [extent.width, extent.height];
+        let map = self.camera.top_down().is_some();
+        let device = &self.ctx.device;
+        shape.iris = !map
+            && matches!(self.packs.active(), Some(p @ packs::Active::Iris(_)) if p.fits(device, size));
+        shape.native = !map && self.packs.native().is_some_and(|p| p.fits(device, size));
         let eye = self.camera_render_position();
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;
@@ -2861,6 +2926,7 @@ impl Drop for Renderer {
             std::mem::forget(Arc::clone(&self.ctx.device));
             return;
         }
+        self.tools.destroy(&self.ctx.device);
         // Its record groups have the chunk store's layout.
         self.moving_block_buffers.destroy(&self.ctx.device);
         self.chunk_buffers.destroy(&self.ctx.device);

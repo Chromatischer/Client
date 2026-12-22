@@ -13,6 +13,7 @@
 pub mod gpu;
 pub mod plan;
 pub mod textures;
+pub mod tools;
 pub mod vanilla;
 
 pub use gpu::ShaderFrame;
@@ -73,6 +74,10 @@ pub trait Hooks {
     fn textures_ready(&mut self, _textures: &Textures) -> Result<(), String> {
         Ok(())
     }
+
+    /// What a graph with its own textures or shader passes needs is made,
+    /// and its passes record next: where a CPU timer stops for it.
+    fn prepared(&mut self) {}
 
     /// Records engine pass `name`.
     fn engine_pass(&mut self, name: &str, target: Target<'_>);
@@ -216,14 +221,16 @@ impl Executor {
     }
 
     /// Records the frame over `textures`, which every executor of the same
-    /// pack shares, leaving each engine image in its exit use. Fails,
-    /// recording nothing, if the engine lacks an image the graph names or
-    /// the graph's textures or pipelines can't be made.
+    /// pack shares, leaving each engine image in its exit use, with what
+    /// the debug `tools` change about it. Fails, recording nothing, if the
+    /// engine lacks an image the graph names or the graph's textures or
+    /// pipelines can't be made.
     pub fn execute(
         &mut self,
         encoder: &backend::CommandEncoder,
         textures: &mut Textures,
         hooks: &mut dyn Hooks,
+        mut tools: Option<&mut tools::Tools>,
     ) -> Result<(), String> {
         let Self {
             plan,
@@ -283,6 +290,16 @@ impl Executor {
         }
         let fog = hooks.fog_color();
         let gpu = gpu.as_ref();
+        let view = match (&mut tools, &frame) {
+            (Some(tools), Some(frame)) => {
+                tools.prepare(hooks.device(), graph, plan, bound, textures, frame)
+            }
+            _ => None,
+        };
+        let keep = tools.as_ref().is_some_and(|t| t.keeps());
+        if frame.is_some() {
+            hooks.prepared();
+        }
 
         let mut open: Option<backend::RenderPassEncoder> = None;
         for (index, step) in plan.passes.iter().enumerate() {
@@ -303,9 +320,20 @@ impl Executor {
                 encoder.transition_textures(barriers);
             }
             if let Some(group) = opening {
-                open = Some(begin(bound, textures, fog, hooks.device(), encoder, group));
+                let device = hooks.device();
+                open = Some(begin(bound, textures, fog, device, encoder, group, keep));
             }
             match (&step.step, step.mode, open.as_mut()) {
+                _ if tools
+                    .as_ref()
+                    .is_some_and(|t| t.skips(&step.name, &step.step)) => {}
+                (Step::Fullscreen { .. }, _, Some(render))
+                    if view.is_some() && step.name == tools::PRESENT =>
+                {
+                    if let (Some(tools), Some(view)) = (&tools, &view) {
+                        tools.present(render, view);
+                    }
+                }
                 (Step::Engine(name), EngineMode::Render, Some(render)) => {
                     hooks.engine_pass(name, Target::Render(render));
                 }
@@ -347,6 +375,16 @@ impl Executor {
             match &step.step {
                 Step::Engine(name) => hooks.pass_recorded(encoder, name, true),
                 _ => hooks.pass_recorded(encoder, &step.name, false),
+            }
+            if let (Some(tools), Some(view)) = (&mut tools, &view)
+                && view.after == index
+            {
+                // The last pass of its render pass, if it draws in one.
+                if let Some(pass) = open.take() {
+                    pass.end();
+                }
+                tools.copy(hooks.device(), encoder, view);
+                hooks.pass_recorded(encoder, tools::VIEW, false);
             }
         }
         if let Some(pass) = open {
@@ -394,7 +432,8 @@ fn mip_view(
     }
 }
 
-/// Begins the render pass of `group`; `fog` is the engine's fog color.
+/// Begins the render pass of `group`; `fog` is the engine's fog color. It
+/// keeps what the graph would discard if `keep`.
 fn begin(
     bound: &[Image],
     textures: &Textures,
@@ -402,9 +441,10 @@ fn begin(
     device: &backend::Device,
     encoder: &backend::CommandEncoder,
     group: &Group,
+    keep: bool,
 ) -> backend::RenderPassEncoder {
     // The RHI stores every color target as the first says.
-    let color_store = if group.color.iter().any(|a| a.store == StoreOp::Store) {
+    let color_store = if keep || group.color.iter().any(|a| a.store == StoreOp::Store) {
         rhi::StoreOp::Store
     } else {
         rhi::StoreOp::Discard
@@ -428,7 +468,11 @@ fn begin(
             Load::Keep => rhi::LoadOp::Load,
             Load::Clear(d) => rhi::LoadOp::Clear(d),
         },
-        store: store(a.store),
+        store: if keep {
+            rhi::StoreOp::Store
+        } else {
+            store(a.store)
+        },
     });
     let first = group
         .color

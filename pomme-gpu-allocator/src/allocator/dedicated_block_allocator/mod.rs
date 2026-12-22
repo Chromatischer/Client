@@ -135,6 +135,10 @@ impl SubAllocator for DedicatedBlockAllocator {
         self.allocated
     }
 
+    fn largest_free(&self) -> u64 {
+        0
+    }
+
     fn supports_general_allocations(&self) -> bool {
         false
     }

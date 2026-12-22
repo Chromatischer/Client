@@ -749,6 +749,15 @@ pub struct Allocator {
     allocation_sizes: AllocationSizes,
 }
 
+/// What [`Allocator::device_space`] finds, in bytes.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceSpace {
+    /// The largest free range of each shared memory block that has one.
+    pub free: Vec<u64>,
+    /// The largest allocation that shares a memory block.
+    pub largest: u64,
+}
+
 impl fmt::Debug for Allocator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.generate_report().fmt(f)
@@ -1006,6 +1015,28 @@ impl Allocator {
             blocks,
             total_allocated_bytes,
             total_capacity_bytes,
+        }
+    }
+
+    /// What device-only allocations can take without new device memory: the
+    /// largest free range of each shared memory block, and the size past
+    /// which an allocation gets a memory block of its own instead.
+    pub fn device_space(&self) -> DeviceSpace {
+        let Some(memory_type) = self.memory_types.iter().find(|ty| {
+            ty.memory_properties
+                .contains(vk::MemoryPropertyFlags::DeviceLocal)
+        }) else {
+            return DeviceSpace::default();
+        };
+        let blocks = memory_type.memory_blocks.iter().flatten();
+        DeviceSpace {
+            free: blocks
+                .map(|b| b.sub_allocator.largest_free())
+                .filter(|free| *free > 0)
+                .collect(),
+            largest: self
+                .allocation_sizes
+                .get_memblock_size(memory_type.mappable, memory_type.active_general_blocks),
         }
     }
 

@@ -14,6 +14,7 @@ use pomme_shader::ir::{
 };
 
 use super::plan::Plan;
+use crate::renderer::rhi::backend::{DeviceSpace, MemoryBudget};
 use crate::renderer::rhi::{self, backend};
 
 /// One texture.
@@ -46,9 +47,21 @@ pub struct Textures {
     /// How many times they were made. A view made again can have a destroyed
     /// one's handle, so what names a view is good for one generation only.
     generation: u64,
+    /// Whether they are refused, unmade, if the free GPU memory doesn't fit
+    /// them.
+    within_budget: bool,
 }
 
 impl Textures {
+    /// Textures refused if the free GPU memory doesn't fit them. The
+    /// default's are tried, and refused only if the driver can't make them.
+    pub fn within_budget() -> Self {
+        Self {
+            within_budget: true,
+            ..Self::default()
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -101,6 +114,7 @@ impl Textures {
             device.wait_idle();
         }
         self.clear(device);
+        self.check_budget(graph, screen, output, free_memory(device))?;
         for (index, resource) in graph.resources.iter().enumerate() {
             let ResourceKind::Texture(desc) = &resource.kind else {
                 continue;
@@ -126,6 +140,40 @@ impl Textures {
         }
         self.made_for = Some((screen, output));
         Ok(())
+    }
+
+    /// Whether `graph`'s textures may be made with `memory` free. Checked
+    /// ahead, since a texture past the budget may be made all the same and
+    /// slow every frame down, or lose the device.
+    pub(super) fn check_budget(
+        &self,
+        graph: &FrameGraph,
+        screen: [u32; 2],
+        output: [u32; 2],
+        memory: Option<(MemoryBudget, DeviceSpace)>,
+    ) -> Result<(), String> {
+        if !self.within_budget {
+            return Ok(());
+        }
+        has_memory(graph, screen, output, memory)
+    }
+
+    /// Whether a frame of render size `screen` and output size `output` has
+    /// `graph`'s textures to make and the free GPU memory doesn't fit them.
+    pub fn short_of_memory(
+        &self,
+        device: &backend::Device,
+        graph: &FrameGraph,
+        screen: [u32; 2],
+        output: [u32; 2],
+    ) -> bool {
+        self.made_for != Some((screen, output))
+            && has_memory(graph, screen, output, free_memory(device)).is_err()
+    }
+
+    /// Whether no texture is made.
+    pub fn is_empty(&self) -> bool {
+        self.owned.is_empty()
     }
 
     /// Clears the textures just made whose contents the first frame may read
@@ -251,7 +299,7 @@ fn blits(graph: &FrameGraph, id: ResourceId) -> (bool, bool) {
 }
 
 /// The mips a `size` texture has with `mips`: a full chain down to 1 × 1.
-fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
+pub(super) fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
     let chain = 32 - size[0].max(size[1]).max(1).leading_zeros();
     match mips {
         Mips::Count(n) => n.max(1),
@@ -262,6 +310,107 @@ fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
 /// The size of mip `mip` of a `size` texture.
 pub fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
     size.map(|v| (v >> mip.min(31)).max(1))
+}
+
+/// The bytes of each texture `graph` owns at render size `screen` and output
+/// size `output`, every mip counted, without what the driver pads them by.
+fn texture_bytes(graph: &FrameGraph, screen: [u32; 2], output: [u32; 2]) -> Vec<u64> {
+    let texture = |desc: &TextureDesc| {
+        let size = desc.size.resolve(screen, output);
+        let texels = (0..mip_count(desc.mips, size))
+            .map(|mip| {
+                let [w, h] = mip_size(size, mip);
+                u64::from(w) * u64::from(h)
+            })
+            .fold(0, u64::saturating_add);
+        texels.saturating_mul(texel_bytes(desc.format))
+    };
+    graph
+        .resources
+        .iter()
+        .filter_map(|r| match &r.kind {
+            ResourceKind::Texture(desc) => Some(texture(desc)),
+            ResourceKind::Engine { .. } => None,
+        })
+        .collect()
+}
+
+/// The new device memory `textures` of these sizes take where the allocator
+/// has `space`. Largest first, each goes in the smallest free range that
+/// holds it whole; one that fits none, or is too large to share a memory
+/// block, takes new memory.
+fn new_memory(mut textures: Vec<u64>, mut space: DeviceSpace) -> u64 {
+    textures.sort_unstable_by_key(|bytes| std::cmp::Reverse(*bytes));
+    let mut new = 0u64;
+    for bytes in textures {
+        let ranges = space.free.iter_mut().filter(|free| **free >= bytes);
+        match ranges.min() {
+            Some(free) if bytes <= space.largest => *free -= bytes,
+            _ => new = new.saturating_add(bytes),
+        }
+    }
+    new
+}
+
+/// The GPU memory budget now, and what the allocator holds of it unused;
+/// `None` where the driver reports no budget.
+fn free_memory(device: &backend::Device) -> Option<(MemoryBudget, DeviceSpace)> {
+    let budget = device.memory_budget(rhi::MemoryLocation::Device)?;
+    Some((budget, device.texture_space()))
+}
+
+/// Whether the textures `graph` owns fit in `memory` at render size `screen`
+/// and output size `output`; always where the driver reports no budget.
+fn has_memory(
+    graph: &FrameGraph,
+    screen: [u32; 2],
+    output: [u32; 2],
+    memory: Option<(MemoryBudget, DeviceSpace)>,
+) -> Result<(), String> {
+    let Some((budget, space)) = memory else {
+        return Ok(());
+    };
+    let textures = texture_bytes(graph, screen, output);
+    let bytes = new_memory(textures, space);
+    fits_budget(bytes, budget.budget, budget.usage)
+}
+
+fn texel_bytes(format: Format) -> u64 {
+    match format {
+        Format::R8Unorm => 1,
+        Format::Rg8Unorm | Format::R16Float => 2,
+        Format::Rgba8Unorm
+        | Format::Rgb10a2Unorm
+        | Format::Rg16Float
+        | Format::R32Float
+        | Format::Rg11b10Float
+        | Format::Depth32Float
+        | Format::Swapchain => 4,
+        Format::Rgba16Unorm | Format::Rgba16Float | Format::Rg32Float => 8,
+        Format::Rgba32Float => 16,
+    }
+}
+
+/// GPU memory a graph's textures leave free, for what the driver pads them
+/// by and the rest of the game goes on to make: this much, or a 32nd of a
+/// small GPU's budget.
+const HEADROOM: u64 = 256 << 20;
+
+/// Whether `bytes` of new device memory fit a GPU memory `budget` of which
+/// `used` is in use.
+fn fits_budget(bytes: u64, budget: u64, used: u64) -> Result<(), String> {
+    let free = budget
+        .saturating_sub(used)
+        .saturating_sub(HEADROOM.min(budget / 32));
+    if bytes <= free {
+        return Ok(());
+    }
+    let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+    Err(format!(
+        "its textures need {} MB more GPU memory, and {} MB are free",
+        mb(bytes),
+        free >> 20
+    ))
 }
 
 /// The size and mips texture `name` has at render size `screen` and output
@@ -348,7 +497,7 @@ pub fn fits(
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::ir::{Access, Pass};
+    use pomme_shader::ir::{Access, Pass, Size};
 
     use super::*;
 
@@ -398,5 +547,78 @@ mod tests {
             [(false, false), (false, false), (true, false), (false, true)]
         );
         assert!(usages(&graph, ResourceId(1)).contains(rhi::TextureUsages::COPY_DST));
+    }
+
+    #[test]
+    fn a_graphs_textures_are_counted_mip_by_mip() {
+        let texture = |format, size, mips| Resource {
+            name: "t".to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                size,
+                mips,
+                ..TextureDesc::screen(format)
+            }),
+            lifetime: Lifetime::Transient,
+        };
+        let graph = FrameGraph {
+            resources: vec![
+                texture(Format::Rgba16Float, Size::screen(), Mips::Count(1)),
+                texture(Format::R8Unorm, Size::fixed(4, 2), Mips::Full),
+            ],
+            ..FrameGraph::default()
+        };
+        // 100 × 50 at 8 bytes, and 4 × 2, 2 × 1 and 1 × 1 at one.
+        assert_eq!(
+            texture_bytes(&graph, [100, 50], [100, 50]),
+            [40_000, 8 + 2 + 1]
+        );
+    }
+
+    #[test]
+    fn small_textures_fill_what_the_allocator_holds() {
+        let space = |free: &[u64]| DeviceSpace {
+            free: free.to_vec(),
+            largest: 256,
+        };
+        assert_eq!(new_memory(vec![30, 40], space(&[100])), 0);
+        assert_eq!(new_memory(vec![60, 256], space(&[100])), 256);
+        // One past a memory block's size can't share one.
+        assert_eq!(new_memory(vec![257, 40], space(&[300])), 257);
+        assert_eq!(new_memory(vec![257, 40], DeviceSpace::default()), 297);
+        assert_eq!(
+            new_memory(vec![u64::MAX, u64::MAX], space(&[100])),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn a_texture_needs_one_free_range_that_holds_it_whole() {
+        let space = |free: &[u64]| DeviceSpace {
+            free: free.to_vec(),
+            largest: 256,
+        };
+        // 120 free, but in holes none of which is large enough.
+        assert_eq!(new_memory(vec![100], space(&[40, 40, 40])), 100);
+        assert_eq!(new_memory(vec![30, 30, 30], space(&[40, 40])), 30);
+        // Whatever their order, each finds the range it needs.
+        assert_eq!(new_memory(vec![50, 90], space(&[100, 60])), 0);
+        assert_eq!(new_memory(vec![50, 90], space(&[60, 100])), 0);
+        assert_eq!(new_memory(vec![50, 90, 20], space(&[100, 60])), 20);
+    }
+
+    #[test]
+    fn textures_must_leave_headroom_in_the_budget() {
+        const MB: u64 = 1 << 20;
+        assert!(fits_budget(700 * MB, 8192 * MB, 7000 * MB).is_ok());
+        let refused = fits_budget(1000 * MB, 8192 * MB, 7000 * MB);
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("its textures need 1000 MB more GPU memory, and 936 MB are free")
+        );
+        // A small budget keeps a 32nd, and one already spent has nothing.
+        assert!(fits_budget(960 * MB, 1024 * MB, 0).is_ok());
+        assert!(fits_budget(1000 * MB, 1024 * MB, 0).is_err());
+        assert!(fits_budget(MB, 1024 * MB, 2048 * MB).is_err());
+        assert!(fits_budget(0, 1024 * MB, 2048 * MB).is_ok());
     }
 }

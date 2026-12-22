@@ -1,11 +1,13 @@
 //! The Vulkan backend of [`super`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::BitOr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{io, slice};
 
+pub use pomme_gpu_allocator::vulkan::DeviceSpace;
 use pomme_gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator};
 use pyronyx::khr::present_wait::PresentWaitDevice;
 use pyronyx::khr::swapchain::{SwapchainDevice, SwapchainQueue};
@@ -314,6 +316,11 @@ impl Device {
             budget: heaps.iter().map(|&heap| budget.heap_budget[heap]).sum(),
             usage: heaps.iter().map(|&heap| budget.heap_usage[heap]).sum(),
         })
+    }
+
+    /// Device memory the allocator already holds that new textures can use.
+    pub fn texture_space(&self) -> DeviceSpace {
+        self.allocator().device_space()
     }
 
     pub fn max_texture_size_for(&self, format: TextureFormat) -> u32 {
@@ -2391,10 +2398,10 @@ pub struct GpuTimer {
     per_frame: u32,
     /// Each frame's stamps, named by what finished before them, as it
     /// records them.
-    written: [Vec<&'static str>; MAX_FRAMES_IN_FLIGHT],
+    written: [Vec<Cow<'static, str>>; MAX_FRAMES_IN_FLIGHT],
     /// The names of each frame's last submitted stamps, which its queries
     /// hold; a frame recorded but never submitted leaves them.
-    submitted: [Vec<&'static str>; MAX_FRAMES_IN_FLIGHT],
+    submitted: [Vec<Cow<'static, str>>; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl GpuTimer {
@@ -2439,12 +2446,12 @@ impl GpuTimer {
             .cmd
             .reset_query_pool(self.pool, self.base(frame), self.per_frame);
         self.written[frame].clear();
-        self.stamp(encoder, frame, "begin");
+        self.stamp(encoder, frame, "begin".into());
     }
 
     /// Stamps the end of `what`: the moment everything recorded so far is
     /// done.
-    pub fn stamp(&mut self, encoder: &CommandEncoder, frame: usize, what: &'static str) {
+    pub fn stamp(&mut self, encoder: &CommandEncoder, frame: usize, what: Cow<'static, str>) {
         let index = self.written[frame].len() as u32;
         if index >= self.per_frame {
             return;
@@ -2464,7 +2471,7 @@ impl GpuTimer {
 
     /// The frame's stamps as milliseconds since the one before each, once
     /// its fence signalled; empty while the results aren't in.
-    pub fn read(&self, device: &Device, frame: usize) -> Vec<(&'static str, f32)> {
+    pub fn read(&self, device: &Device, frame: usize) -> Vec<(Cow<'static, str>, f32)> {
         let names = &self.submitted[frame];
         let mut ticks = vec![0u64; names.len()];
         if names.len() < 2
@@ -2485,9 +2492,9 @@ impl GpuTimer {
         ticks
             .windows(2)
             .zip(names.iter().skip(1))
-            .map(|(pair, &name)| {
+            .map(|(pair, name)| {
                 (
-                    name,
+                    name.clone(),
                     (pair[1].wrapping_sub(pair[0]) & self.valid_mask) as f32 * self.period / 1e6,
                 )
             })
