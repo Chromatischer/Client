@@ -458,7 +458,8 @@ impl ModelFactory {
             flags: u32::from(tint != ModelTint::None)
                 | u32::from(tint.biome_dependent()) << 1
                 | u32::from(layer == Layer::Translucent) << 2
-                | u32::from(flags.shaded) << 3,
+                | u32::from(flags.shaded) << 3
+                | u32::from(is_fluid) << 4,
             tint: tint.packed(),
         };
         let levels = mip_tile(flags.darkened, leaves, faces);

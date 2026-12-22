@@ -2124,10 +2124,13 @@ impl Lowering<'_> {
     ) -> Result<GeometryDraw, Diagnostic> {
         let at = Some(self.span(&program.span));
         let module_at = Some(self.span(&program.module.span));
-        let generated = BTreeMap::from([
+        let mut generated = BTreeMap::from([
             ("pack::pass".to_owned(), pass_module.to_owned()),
             ("pomme::source".to_owned(), catalog::source_module(class)),
         ]);
+        if let Some(geometry) = catalog::geometry_module(class) {
+            generated.insert("pomme::geometry".to_owned(), geometry);
+        }
         let resources = self.resource_names();
         let library = Library {
             source: self.source,
@@ -2142,18 +2145,12 @@ impl Lowering<'_> {
         let mut item = |module: &str, item: &str| composer.require(module, item);
         let vertex_type = item("pomme::geometry", "Vertex")?;
         let surface_type = item("pomme::geometry", "Surface")?;
-        let [input, varyings_type, decode, cutoff, varyings, surface_of] = [
-            "Input", "Varyings", "decode", "cutoff", "varyings", "surface",
-        ]
-        .map(|name| item("pomme::source", name));
-        let (input, varyings_type, decode, cutoff, varyings, surface_of) = (
-            input?,
-            varyings_type?,
-            decode?,
-            cutoff?,
-            varyings?,
-            surface_of?,
-        );
+        let [to_varyings, to_surface] = catalog::stage_functions(class.source());
+        let [input, varyings_type, decode, varyings, surface_of] =
+            ["Input", "Varyings", "decode", to_varyings, to_surface]
+                .map(|name| item("pomme::source", name));
+        let (input, varyings_type, decode, varyings, surface_of) =
+            (input?, varyings_type?, decode?, varyings?, surface_of?);
         let composed = composer.finish();
         let context = Context {
             pass: decl.label(),
@@ -2277,7 +2274,7 @@ impl Lowering<'_> {
             ),
         };
         let code = format!(
-            "\n@vertex fn pomme_vertex(pomme_input: {input}) -> {varyings_type} {{\n    var pomme_v = {decode}(pomme_input);\n{hook}    return {varyings}(pomme_v, {cutoff}(pomme_input));\n}}\n\n@fragment fn pomme_fragment(pomme_input: {varyings_type}, @builtin(front_facing) pomme_front_facing: bool){result} {{\n{body}}}\n"
+            "\n@vertex fn pomme_vertex(pomme_input: {input}) -> {varyings_type} {{\n    var pomme_v = {decode}(pomme_input);\n{hook}    return {varyings}(pomme_v, pomme_input);\n}}\n\n@fragment fn pomme_fragment(pomme_input: {varyings_type}, @builtin(front_facing) pomme_front_facing: bool){result} {{\n{body}}}\n"
         );
         let composed = composed.extend(&code, at.clone());
         let validated = shader::validate(&composed, &context)?;
@@ -2337,7 +2334,7 @@ impl Lowering<'_> {
         let unseen = |module: &ShaderModule, wrong: &[DrawBinding]| {
             module.bindings.iter().find_map(|b| match &b.source {
                 BindingSource::Draw(d) if wrong.contains(d) => Some(match d {
-                    DrawBinding::Records => "the source's records",
+                    DrawBinding::Records | DrawBinding::Distant(_) => "the source's records",
                     DrawBinding::Texture => "`draw_texture`",
                     DrawBinding::Sampler => "`draw_sampler`",
                     DrawBinding::Sprites => "the atlas's sprites",
@@ -2724,6 +2721,9 @@ fn draw_bindings(source: Source) -> Vec<Binding> {
     if source == Source::Terrain {
         out.push(binding(2, 0, DrawBinding::Records));
         out.push(binding(3, 2, DrawBinding::Sprites));
+    }
+    if source == Source::Distant {
+        out.extend((0..DrawBinding::DISTANT).map(|i| binding(2, i, DrawBinding::Distant(i))));
     }
     out
 }

@@ -43,6 +43,8 @@ pub(super) struct VanillaFrame<'a, 'm> {
     pub shader_frame: Option<ShaderFrame>,
     /// The Iris pack drawing the world, if one does.
     pub iris: Option<IrisFrame<'a>>,
+    /// Whether a native pack draws distant terrain itself.
+    pub pack_draws_distant: bool,
     /// The CPU time the chunks' draws took to record.
     pub cull_ms: f32,
     /// Whether each of a native pack's passes is timed, not their sum.
@@ -78,6 +80,7 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             distant_targets,
             shader_frame: None,
             iris: None,
+            pack_draws_distant: false,
             cull_ms: 0.0,
             time_pack_passes: false,
             cpu: Vec::new(),
@@ -138,6 +141,14 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                     return;
                 };
                 let eye = r.camera_render_position();
+                // Vanilla leaves distant terrain to draw under the chunks past
+                // the render distance, as it keeps to the pixels they leave
+                // free; a pack only has the bound to keep off them.
+                let bound_distance = if self.pack_draws_distant {
+                    EVERY_CHUNK
+                } else {
+                    (render_distance * 16) as f32
+                };
                 if let Some(distant) = &mut r.distant {
                     distant.pipeline.render(
                         &r.ctx.device,
@@ -146,7 +157,7 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                         &mut distant.buffers,
                         &r.camera,
                         eye,
-                        *render_distance,
+                        bound_distance,
                         r.swapchain.depth.handle(),
                         r.swapchain.extent,
                         sky.cardinal_light.table(),
@@ -671,6 +682,9 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
     }
 }
 
+/// A distance past every chunk, in blocks.
+const EVERY_CHUNK: f32 = 1e9;
+
 /// The GPU timer stamp that ends `pass`, named as the frame always named
 /// them; passes without one count toward the next.
 fn stamp(pass: VanillaPass) -> Option<&'static str> {
@@ -741,7 +755,8 @@ impl Hooks for VanillaFrame<'_, '_> {
 
     /// A native pack's class from the buffers vanilla drew it from this
     /// frame: the camera's culled chunk sections and moving blocks, the
-    /// prepared entities, the block entities and particles in view.
+    /// distant sections picked this frame, the prepared entities, the block
+    /// entities and particles in view.
     fn geometry(
         &mut self,
         class: Class,
@@ -770,6 +785,22 @@ impl Hooks for VanillaFrame<'_, '_> {
                     View::Camera,
                     Some(TERRAIN_RECORDS_SET),
                 );
+            }
+            Source::Distant => {
+                // Without targets it had nothing to draw, or is off.
+                if self.distant_targets.is_none() {
+                    return;
+                }
+                if let Some(distant) = &r.distant {
+                    render.set_pipeline(&binding.pipeline);
+                    render.set_bind_groups(0, &binding.sets[..2]);
+                    distant.pipeline.draw_native(
+                        render,
+                        frame,
+                        &distant.buffers,
+                        class == Class::DistantTranslucent,
+                    );
+                }
             }
             Source::Entity => {
                 r.entity_renderer.pack_binding = Some(*binding);

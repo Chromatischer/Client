@@ -15,6 +15,8 @@ use crate::ir::Stage;
 pub enum Source {
     /// Chunk sections and moving blocks, with a record per quad.
     Terrain,
+    /// Distant terrain's sections of merged quads, beyond the loaded chunks.
+    Distant,
     /// Instanced entity model parts.
     Entity,
     /// Block entity model parts, placed by push constants.
@@ -50,6 +52,10 @@ pub enum Class {
     TerrainOpaque,
     /// Leaves, plants, glass panes with holes.
     TerrainCutout,
+    /// Distant terrain, with its cutout blocks.
+    DistantOpaque,
+    /// Distant water, stained glass, ice.
+    DistantTranslucent,
     /// Water, stained glass, ice.
     TerrainTranslucent,
     /// Chests, beds, signs, banners, skulls, decorated pots.
@@ -69,9 +75,7 @@ pub enum Class {
 }
 
 /// Classes of catalog 1.0 this engine doesn't draw yet.
-pub const LATER: [&str; 30] = [
-    "distant.opaque",
-    "distant.translucent",
+pub const LATER: [&str; 28] = [
     "block_entity.opaque",
     "block_entity.translucent",
     "block_entity.portal",
@@ -105,9 +109,11 @@ pub const LATER: [&str; 30] = [
 impl Class {
     /// Every class, in catalog order: a class's index is its `CLASS_*`
     /// value.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::TerrainOpaque,
         Self::TerrainCutout,
+        Self::DistantOpaque,
+        Self::DistantTranslucent,
         Self::TerrainTranslucent,
         Self::BlockEntityCutout,
         Self::EntityCutout,
@@ -122,6 +128,8 @@ impl Class {
         match self {
             Self::TerrainOpaque => "terrain.opaque",
             Self::TerrainCutout => "terrain.cutout",
+            Self::DistantOpaque => "distant.opaque",
+            Self::DistantTranslucent => "distant.translucent",
             Self::TerrainTranslucent => "terrain.translucent",
             Self::BlockEntityCutout => "block_entity.cutout",
             Self::EntityCutout => "entity.cutout",
@@ -140,6 +148,7 @@ impl Class {
     pub fn source(self) -> Source {
         match self {
             Self::TerrainOpaque | Self::TerrainCutout | Self::TerrainTranslucent => Source::Terrain,
+            Self::DistantOpaque | Self::DistantTranslucent => Source::Distant,
             Self::BlockEntityCutout => Source::BlockEntity,
             Self::EntityCutout
             | Self::EntityTranslucent
@@ -151,10 +160,12 @@ impl Class {
 
     /// The engine's sampled images `stage` binds for this class, besides
     /// the pass's reads: its source's own texture, as the block atlas or an
-    /// entity's texture. With the reads they make the stage's sampled
+    /// entity's texture, and for distant terrain the depth of the drawn
+    /// chunks' far side. With the reads they make the stage's sampled
     /// images, which every device binds 16 of.
     pub fn engine_images(self, stage: Stage) -> usize {
         match stage {
+            Stage::Fragment if self.source() == Source::Distant => 2,
             Stage::Fragment => 1,
             Stage::Vertex | Stage::Compute => 0,
         }
@@ -162,14 +173,15 @@ impl Class {
 
     pub fn layer(self) -> Layer {
         match self {
-            Self::TerrainOpaque => Layer::Opaque,
+            Self::TerrainOpaque | Self::DistantOpaque => Layer::Opaque,
             Self::TerrainCutout
             | Self::BlockEntityCutout
             | Self::EntityCutout
             | Self::ParticleCutout => Layer::Cutout,
-            Self::TerrainTranslucent | Self::EntityTranslucent | Self::ParticleTranslucent => {
-                Layer::Translucent
-            }
+            Self::DistantTranslucent
+            | Self::TerrainTranslucent
+            | Self::EntityTranslucent
+            | Self::ParticleTranslucent => Layer::Translucent,
             Self::EntityEyes | Self::EntityEnergy => Layer::Additive,
         }
     }
@@ -227,10 +239,15 @@ mod tests {
         assert_eq!(
             named("*.translucent"),
             [
+                "distant.translucent",
                 "terrain.translucent",
                 "entity.translucent",
                 "particle.translucent"
             ]
+        );
+        assert_eq!(
+            named("distant.*"),
+            ["distant.opaque", "distant.translucent"]
         );
         assert_eq!(named("*").len(), Class::ALL.len());
         assert_eq!(named("*.additive"), ["entity.eyes", "entity.energy"]);

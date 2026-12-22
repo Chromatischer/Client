@@ -11,6 +11,10 @@ struct Frame {
     delta: f32,
     /// Frames since the pack activated.
     index: u32,
+    /// Loaded terrain's distance, in blocks.
+    render_distance: f32,
+    /// Distant terrain's distance, in blocks; 0 while it doesn't draw.
+    distant_distance: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

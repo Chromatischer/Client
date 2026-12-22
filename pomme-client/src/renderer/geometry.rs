@@ -21,6 +21,9 @@ pub enum Source {
     /// [`PackedVertex`](super::chunk::mesher::PackedVertex)es, a section
     /// origin per instance and a quad record per quad.
     Terrain,
+    /// Distant terrain's sections: quads and their models in storage
+    /// buffers, and no vertex buffer.
+    Distant,
     /// Entity model parts:
     /// [`EntityVertex`](super::entity_model::EntityVertex)es, instanced per
     /// entity part.
@@ -39,6 +42,7 @@ impl From<pomme_shader::classes::Source> for Source {
         use pomme_shader::classes::Source as S;
         match source {
             S::Terrain => Self::Terrain,
+            S::Distant => Self::Distant,
             S::Entity => Self::Entity,
             S::BlockEntity => Self::BlockEntity,
             S::Particle => Self::Particle,
@@ -51,6 +55,7 @@ impl Source {
     pub fn vertex_buffers(self) -> &'static [rhi::VertexBufferLayout<'static>] {
         match self {
             Self::Terrain => &CHUNK_VERTEX_BUFFERS,
+            Self::Distant => &[],
             Self::Entity => &INSTANCED_BUFFERS,
             Self::BlockEntity => &INSTANCED_BUFFERS[..1],
             Self::Particle => &[ParticleVertex::BUFFER],
@@ -87,9 +92,10 @@ impl Terrain<'_> {
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::catalog::terrain;
+    use pomme_shader::catalog::{distant, terrain};
 
     use super::super::chunk::mesher;
+    use super::super::distant::{gpu, models};
 
     /// A native pack's terrain decoder unpacks vertices as the mesher packs
     /// them.
@@ -100,5 +106,18 @@ mod tests {
         assert_eq!(terrain::UV_SCALE, mesher::TERRAIN_UV_FIXED_SCALE);
         assert_eq!(terrain::UV_BITS, mesher::TERRAIN_UV_BITS);
         assert_eq!(terrain::SPRITE_BITS, mesher::SPRITE_BITS);
+    }
+
+    /// Its distant decoder finds a model's tile and tints where the model
+    /// factory puts them.
+    #[test]
+    fn the_distant_decoder_matches_the_models() {
+        assert_eq!(distant::ATLAS_COLUMNS, models::ATLAS_COLUMNS);
+        assert_eq!(distant::ATLAS_ROWS, models::ATLAS_ROWS);
+        assert_eq!(
+            distant::TILE_SIZE,
+            [models::TILE_WIDTH, models::TILE_HEIGHT]
+        );
+        assert_eq!(distant::TINT_BIOMES as usize, gpu::TINT_BIOMES);
     }
 }

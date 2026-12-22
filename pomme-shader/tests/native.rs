@@ -835,13 +835,14 @@ fn the_geometry_fixture_pack_builds() {
         classes("gbuffer"),
         [
             Class::TerrainOpaque,
+            Class::DistantOpaque,
             Class::TerrainCutout,
             Class::BlockEntityCutout,
             Class::EntityCutout,
             Class::ParticleCutout
         ]
     );
-    assert_eq!(classes("translucent").len(), 5);
+    assert_eq!(classes("translucent").len(), 6);
     assert_eq!(classes("mark"), [Class::EntityCutout]);
 
     // Terrain's stages read the quad records and the atlas's sprites, and
@@ -860,7 +861,7 @@ fn the_geometry_fixture_pack_builds() {
     assert!(sources(terrain.fragment).contains(&BindingSource::Draw(DrawBinding::Sprites)));
     assert!(sources(terrain.fragment).contains(&BindingSource::Draw(DrawBinding::Texture)));
     // Block entities are placed by push constants.
-    let block_entity = &draws("gbuffer")[2];
+    let block_entity = &draws("gbuffer")[3];
     assert_eq!(graph.shader(block_entity.vertex).push_constants, 112);
 
     // The G-buffer's first write clears it; the pack's depth to the far
@@ -1035,6 +1036,87 @@ fn depth_layers_are_kept_between_frames() {
     let codes = |key: &str| layered_codes(&layered(&kept(key), "", "\"shadow\""), whole);
     assert_eq!(codes("history"), ["E0207"]);
     assert_eq!(codes("persistent"), none);
+}
+
+/// Distant terrain's stages read its quads, models and lights, never the
+/// loaded terrain's, and `sample_albedo` samples its atlas; a program
+/// tells it apart with a class key.
+#[test]
+fn distant_terrain_lowers_to_its_own_source() {
+    let manifest = format!(
+        "{HEADER}{}",
+        r#"
+[resources.color]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.main]
+module = "src/main.wgsl"
+surface = "near"
+
+[programs.main.classes."distant.opaque"]
+surface = "far"
+
+[[pass]]
+name = "world"
+kind = "geometry"
+program = "main"
+draw = ["terrain.opaque", "distant.*"]
+color = ["color"]
+
+[[pass]]
+kind = "present"
+source = "color"
+"#
+    );
+    let main = r#"#import pomme::geometry::{Surface, sample_albedo}
+
+fn near(s: Surface) -> vec4f {
+    return sample_albedo(s);
+}
+
+fn far(s: Surface) -> vec4f {
+    return vec4f(s.normal * s.light.y, 1.0);
+}
+"#;
+    let pack = built(&[("pomme-shader.toml", &manifest), ("src/main.wgsl", main)]);
+    let PassKind::Geometry { draws } = &pass(&pack.graph, "world").kind else {
+        panic!("a geometry pass");
+    };
+    let draw_bindings = |id: ShaderId| -> Vec<DrawBinding> {
+        let bindings = &pack.graph.shader(id).bindings;
+        let draw = bindings.iter().filter_map(|b| match b.source {
+            BindingSource::Draw(d) => Some(d),
+            _ => None,
+        });
+        draw.collect()
+    };
+    let distant =
+        |b: &DrawBinding| matches!(b, DrawBinding::Distant(n) if *n < DrawBinding::DISTANT);
+    assert_eq!(draws.len(), 3);
+    let [terrain, opaque, translucent] = &draws[..] else {
+        unreachable!();
+    };
+    assert!(!draw_bindings(terrain.vertex).iter().any(distant));
+    assert!(!draw_bindings(terrain.fragment).iter().any(distant));
+    for draw in [opaque, translucent] {
+        let vertex = draw_bindings(draw.vertex);
+        assert!(
+            !vertex.is_empty() && vertex.iter().all(distant),
+            "{vertex:?}"
+        );
+        assert!(!draw_bindings(draw.fragment).contains(&DrawBinding::Sprites));
+    }
+    assert!(draw_bindings(translucent.fragment).contains(&DrawBinding::Texture));
+    // The records are the vertex stage's, the chunks' far side the fragment
+    // stage's, as the client's layout shows them.
+    for draw in [opaque, translucent] {
+        assert!(!draw_bindings(draw.vertex).contains(&DrawBinding::Distant(5)));
+        let fragment = draw_bindings(draw.fragment);
+        assert!(fragment.contains(&DrawBinding::Distant(5)));
+        assert!(!(0..4).any(|i| fragment.contains(&DrawBinding::Distant(i))));
+    }
 }
 
 /// A program's class keys put other functions in place of its own for
@@ -1225,8 +1307,7 @@ fn engine_images_have_no_other_names() {
 fn geometry_reads_leave_room_for_the_classes_images() {
     use pomme_shader::classes::Class;
     use pomme_shader::ir::Stage;
-    let own = Class::TerrainOpaque.engine_images(Stage::Fragment);
-    let manifest = |reads: usize| {
+    let manifest = |class: Class, reads: usize| {
         let mut text = String::from(
             "[resources.color]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n",
         );
@@ -1246,7 +1327,7 @@ surface = "plain"
 name = "world"
 kind = "geometry"
 program = "main"
-draw = ["terrain.opaque"]
+draw = ["terrain.opaque", "{}"]
 reads = [{}]
 color = ["color"]
 
@@ -1254,16 +1335,18 @@ color = ["color"]
 kind = "present"
 source = "color"
 "#,
+            class.name(),
             names.join(", ")
         );
         text
     };
     let main = "#import pomme::geometry::{Surface, sample_albedo}\n\nfn plain(s: Surface) -> vec4f {\n    return sample_albedo(s);\n}\n";
     // At the cap only the unwritten reads are refused.
-    let at_cap = codes(&manifest(native::MAX_READS - own), main);
-    assert!(!at_cap.is_empty() && at_cap.iter().all(|c| *c == "E0207"));
-    assert_eq!(
-        codes(&manifest(native::MAX_READS - own + 1), main),
-        ["E0703"]
-    );
+    for (class, own) in [(Class::TerrainCutout, 1), (Class::DistantOpaque, 2)] {
+        assert_eq!(class.engine_images(Stage::Fragment), own);
+        let cap = native::MAX_READS - own;
+        let at_cap = codes(&manifest(class, cap), main);
+        assert!(!at_cap.is_empty() && at_cap.iter().all(|c| *c == "E0207"));
+        assert_eq!(codes(&manifest(class, cap + 1), main), ["E0703"]);
+    }
 }

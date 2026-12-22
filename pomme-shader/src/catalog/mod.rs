@@ -75,13 +75,73 @@ pub mod terrain {
     pub const SPRITE_BITS: u32 = 13;
 }
 
+/// How the client lays out distant terrain's models, which the distant
+/// decoder reads.
+pub mod distant {
+    /// The model atlas's tiles, a model each, in columns and rows.
+    pub const ATLAS_COLUMNS: u32 = 64;
+    pub const ATLAS_ROWS: u32 = 32;
+    /// Texels of a tile: its model's six faces, three by two.
+    pub const TILE_SIZE: [u32; 2] = [48, 32];
+    pub const FACE_SIZE: u32 = 16;
+    /// Biomes of a tint kind.
+    pub const TINT_BIOMES: u32 = 512;
+}
+
+/// `pomme::geometry` as `class`'s programs import it, where it isn't the
+/// catalog's own: distant quads repeat their tile, so their texture is
+/// sampled with the gradients its source gives, and opaque ones are opaque
+/// however their mips smear the alpha.
+pub fn geometry_module(class: Class) -> Option<String> {
+    let alpha = match class {
+        Class::DistantOpaque => "vec4f(color.rgb, 1.0)",
+        Class::DistantTranslucent => "color",
+        _ => return None,
+    };
+    Some(include_str!("geometry.wgsl").replace(
+        ALBEDO,
+        &format!(
+            "/// How the draw's texture coordinate moves per pixel, in x and y.\n\
+             var<private> albedo_gradient: vec4f;\n\n\
+             /// The draw's texture at `s.uv`.\n\
+             fn sample_albedo(s: Surface) -> vec4f {{\n\
+             \x20   let color = textureSampleGrad(draw_texture, draw_sampler, s.uv, albedo_gradient.xy, albedo_gradient.zw);\n\
+             \x20   return {alpha};\n\
+             }}\n"
+        ),
+    ))
+}
+
+/// `pomme::geometry`'s `sample_albedo`, which [`geometry_module`] replaces.
+const ALBEDO: &str = "/// The draw's texture at `s.uv`.
+fn sample_albedo(s: Surface) -> vec4f {
+    return textureSample(draw_texture, draw_sampler, s.uv);
+}
+";
+
 /// The engine module that draws `class`: its vertex input, the decoder that
 /// fills a `pomme::geometry::Vertex` from it, the varyings, and the
 /// `Surface` the fragment stage builds. It exports `Input`, `Varyings`,
-/// `decode`, `cutoff`, `varyings` and `surface`.
+/// `decode`, and the two functions [`stage_functions`] names.
 pub fn source_module(class: Class) -> String {
     let decoder = match class.source() {
         Source::Terrain => include_str!("sources/terrain.wgsl"),
+        Source::Distant => {
+            use distant::*;
+            let [width, height] = TILE_SIZE;
+            return format!(
+                "{}\nconst CLASS: u32 = {}u;\nconst TRANSLUCENT: bool = {};\n\
+                 const ATLAS_COLUMNS: u32 = {ATLAS_COLUMNS}u;\n\
+                 const ATLAS_ROWS: u32 = {ATLAS_ROWS}u;\n\
+                 const TILE_SIZE: vec2f = vec2f({width}.0, {height}.0);\n\
+                 const FACE_SIZE: f32 = {FACE_SIZE}.0;\n\
+                 const TINT_BIOMES: u32 = {TINT_BIOMES}u;\n\n{}",
+                include_str!("sources/draw.wgsl"),
+                class.id(),
+                class == Class::DistantTranslucent,
+                include_str!("sources/distant.wgsl"),
+            );
+        }
         Source::Entity => include_str!("sources/entity.wgsl"),
         Source::BlockEntity => include_str!("sources/block_entity.wgsl"),
         Source::Particle => include_str!("sources/particle.wgsl"),
@@ -101,6 +161,15 @@ pub fn source_module(class: Class) -> String {
         include_str!("sources/draw.wgsl"),
         class.id(),
     )
+}
+
+/// The functions of [`source_module`] that turn a `Vertex` and its `Input`
+/// into the `Varyings`, and those into a `Surface`.
+pub fn stage_functions(source: Source) -> [&'static str; 2] {
+    match source {
+        Source::Distant => ["distant_varyings", "distant_surface"],
+        _ => ["varyings", "surface"],
+    }
 }
 
 /// `pomme::view::View` as the engine fills its uniform buffer.
@@ -172,11 +241,14 @@ pub struct Frame {
     pub seconds: f32,
     pub delta: f32,
     pub index: u32,
+    /// In blocks.
+    pub render_distance: f32,
+    pub distant_distance: f32,
 }
 
 impl Frame {
     /// Bytes of the uniform block.
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 64;
 
     /// The uniform block's bytes.
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -187,7 +259,11 @@ impl Frame {
             .chain(&self.output)
             .chain([&self.seconds, &self.delta])
             .map(|f| f.to_bits())
-            .chain([self.index]);
+            .chain([
+                self.index,
+                self.render_distance.to_bits(),
+                self.distant_distance.to_bits(),
+            ]);
         for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *chunk = word.to_le_bytes();
         }
@@ -381,14 +457,49 @@ mod tests {
                 ("output", 16),
                 ("seconds", 32),
                 ("delta", 36),
-                ("index", 40)
+                ("index", 40),
+                ("render_distance", 44),
+                ("distant_distance", 48)
             ]
         );
         let bytes = Frame {
             index: 7,
+            distant_distance: 2.0,
             ..Frame::default()
         }
         .to_bytes();
         assert_eq!(bytes[40..44], 7u32.to_le_bytes());
+        assert_eq!(bytes[48..52], 2.0f32.to_le_bytes());
+    }
+
+    /// Distant classes get their own `sample_albedo`, and no other class
+    /// another module.
+    #[test]
+    fn distant_geometry_samples_with_gradients() {
+        for class in Class::ALL {
+            let module = geometry_module(class);
+            assert_eq!(module.is_some(), class.source() == Source::Distant);
+            if let Some(module) = module {
+                assert!(module.contains("textureSampleGrad(draw_texture"));
+                assert!(!module.contains(ALBEDO));
+            }
+        }
+    }
+
+    /// The client's scene uniform puts these fields at these offsets.
+    #[test]
+    fn the_distant_scene_block_matches_its_wgsl() {
+        let source = include_str!("sources/distant.wgsl");
+        let start = source.find("struct Scene {").expect("it is declared");
+        let end = start + source[start..].find('}').expect("it ends") + 1;
+        let (offsets, size) = layout(&source[start..end], "Scene");
+        assert_eq!(size, 336);
+        for (name, offset) in [
+            ("view_projection", 0),
+            ("camera_sub_pos", 80),
+            ("face_shade", 304),
+        ] {
+            assert!(offsets.contains(&(name.to_owned(), offset)), "{offsets:?}");
+        }
     }
 }

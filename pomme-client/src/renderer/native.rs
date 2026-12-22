@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use pomme_shader::catalog::View;
+use pomme_shader::classes::Source;
+use pomme_shader::ir::PassKind;
 use pomme_shader::source::{FolderSource, PackSource};
 
 use super::chunk::atlas::TextureAtlas;
@@ -26,6 +28,8 @@ pub fn is_native(path: &Path) -> bool {
 pub struct NativePack {
     pub name: String,
     graphs: PackGraphs,
+    /// Whether a pass draws distant terrain.
+    pub draws_distant: bool,
     /// The camera of the last frame it drew, if the next one follows it.
     last_view: Option<View>,
     /// The voxel window, if the pack asks for one, from its first frame on.
@@ -52,10 +56,17 @@ impl NativePack {
     pub fn from_source(source: &dyn PackSource) -> Result<Self, String> {
         let pack = pomme_shader::native::build(source)
             .map_err(|d| pomme_shader::native::render(&d, source))?;
+        let draws_distant = pack.graph.passes.iter().any(|pass| match &pass.kind {
+            PassKind::Geometry { draws } => {
+                draws.iter().any(|d| d.class.source() == Source::Distant)
+            }
+            _ => false,
+        });
         let graphs = PackGraphs::native(pack.graph)?;
         Ok(Self {
             name: format!("{} {}", pack.name, pack.version),
             graphs,
+            draws_distant,
             last_view: None,
             voxels: None,
         })
@@ -93,16 +104,18 @@ impl NativePack {
 
     /// What this frame's shaders read: `in_flight` names the frame's
     /// uniform buffers, `size` the render and output size, `moment` the
-    /// time, `voxels` what [`Self::update_voxels`] gave and `view` the
-    /// camera, which this gives the last frame's too:
-    /// its own where the pack starts over, as its first frame does and the
-    /// next after its textures were freed.
+    /// time, `distances` how far loaded and distant terrain draw, in blocks,
+    /// `voxels` what [`Self::update_voxels`] gave and `view` the camera,
+    /// which this gives the last frame's too: its own where the pack starts
+    /// over, as its first frame does and the next after its textures were
+    /// freed.
     pub fn frame(
         &mut self,
         in_flight: usize,
         size: [u32; 2],
         moment: Moment,
         mut view: View,
+        distances: [f32; 2],
         voxels: Option<VoxelFrame>,
     ) -> ShaderFrame {
         let last = self.last_view.filter(|_| self.graphs.has_textures());
@@ -115,6 +128,8 @@ impl NativePack {
             seconds: moment.seconds,
             delta: moment.delta,
             index: moment.index,
+            render_distance: distances[0],
+            distant_distance: distances[1],
             view,
             voxels,
         }

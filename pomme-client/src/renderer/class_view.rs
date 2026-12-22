@@ -16,6 +16,8 @@ pub fn color(class: Class) -> [f32; 3] {
         Class::TerrainOpaque => 0x3F9A5F,
         Class::TerrainCutout => 0xA8DB57,
         Class::TerrainTranslucent => 0x3C8EF0,
+        Class::DistantOpaque => 0x8A6A3A,
+        Class::DistantTranslucent => 0x1F3F8F,
         Class::BlockEntityCutout => 0xF29B38,
         Class::EntityCutout => 0xE2483F,
         Class::EntityTranslucent => 0xF58CC6,

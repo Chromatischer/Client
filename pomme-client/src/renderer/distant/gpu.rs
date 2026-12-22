@@ -193,6 +193,9 @@ pub(crate) struct DistantBuffers {
     layout: rhi::backend::BindGroupLayout,
     /// Set 1: the quads, models, tints and the model atlas.
     group: rhi::backend::BindGroup,
+    /// The model atlas alone, as a native pack's programs bind it.
+    atlas_layout: rhi::backend::BindGroupLayout,
+    atlas_group: rhi::backend::BindGroup,
     /// Every section's quads.
     arena: rhi::backend::Buffer,
     quads: Tlsf,
@@ -415,6 +418,8 @@ impl DistantBuffers {
                 (4, rhi::backend::BindingResource::Sampler(model_sampler)),
             ],
         );
+        let atlas_layout = rhi::backend::create_bind_group_layout(device, util::FRAGMENT_TEXTURE);
+        let atlas_group = util::create_texture_group(device, atlas_layout, atlas, model_sampler);
         let per_frame =
             |bytes, usage, name| util::create_per_frame_host_buffers(device, bytes, usage, name);
         let readbacks = |name, bytes| -> Vec<rhi::backend::Buffer> {
@@ -453,6 +458,8 @@ impl DistantBuffers {
         Self {
             layout,
             group,
+            atlas_layout,
+            atlas_group,
             quads: Tlsf::new((arena_bytes / 8) as u32),
             arena,
             sections,
@@ -532,6 +539,21 @@ impl DistantBuffers {
 
     pub fn layout(&self) -> rhi::backend::BindGroupLayout {
         self.layout
+    }
+
+    /// The quads, models and tints as storage bindings 0 to 2, for a set
+    /// of [`super::super::pipelines::distant::NATIVE_LAYOUT`].
+    pub fn quad_bindings(&self) -> [(u32, rhi::backend::BindingResource); 3] {
+        [
+            util::storage_binding(0, &self.arena, self.arena.size()),
+            util::storage_binding(1, &self.models, MODELS_BYTES),
+            util::storage_binding(2, &self.tints, TINTS_BYTES),
+        ]
+    }
+
+    /// The model atlas as [`util::FRAGMENT_TEXTURE`].
+    pub fn atlas_group(&self) -> rhi::backend::BindGroup {
+        self.atlas_group
     }
 
     pub fn draw_buffers(&self) -> DrawBuffers<'_> {
@@ -1151,8 +1173,14 @@ impl DistantBuffers {
         {
             return;
         }
-        let (first, count_offset, max_draws) = region.layout();
         pass.set_bind_group(1, self.group);
+        self.draw_list(pass, region);
+    }
+
+    /// Issues one region of the draw list as it is, once this frame's is
+    /// built. The caller has bound every set.
+    pub fn draw_list(&self, pass: &rhi::backend::RenderPassEncoder, region: Region) {
+        let (first, count_offset, max_draws) = region.layout();
         pass.set_index_buffer(self.index_buffer.handle());
         let stride = size_of::<DrawCommand>() as u32;
         let draws = self.draws.handle();
@@ -1178,6 +1206,8 @@ impl DistantBuffers {
 
     pub fn destroy(&mut self, device: &rhi::backend::Device) {
         self.group.destroy(device);
+        self.atlas_group.destroy(device);
+        self.atlas_layout.destroy(device);
         let [scratch_a, scratch_b] = &mut self.scratch;
         for buffer in [
             &mut self.arena,
