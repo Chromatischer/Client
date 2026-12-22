@@ -9,6 +9,7 @@ pub mod expr;
 pub mod glsl;
 pub mod include;
 pub mod lower;
+pub mod noise;
 pub mod options;
 pub mod prelude;
 pub mod preprocess;
@@ -17,6 +18,7 @@ pub mod properties;
 pub mod source;
 pub mod uniforms;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -204,6 +206,11 @@ impl ShaderPack {
     /// The file at `path` below `shaders/`.
     pub fn read(&self, path: &str) -> Option<String> {
         self.source.read(path)
+    }
+
+    /// The binary file at `path` below `shaders/`, never one outside it.
+    pub fn read_binary(&self, path: &str) -> Option<Cow<'_, [u8]>> {
+        self.source.read_binary(path)
     }
 
     /// Every file below `shaders/`, sorted.

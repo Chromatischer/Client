@@ -578,6 +578,62 @@ fn findings_are_coded_and_placed() {
     assert!(rendered.contains("1 | texture.composite.colortex5 = noise.png"));
 }
 
+/// `noisetex` is the pack's image at its size, else random texels at
+/// `noiseTextureResolution`; an image that can't be used is W1504.
+#[test]
+fn noise_comes_from_the_pack() {
+    let noise = |name: &str, fragment: String, path: &str, files: &[(&str, &[u8])]| {
+        let properties = format!("texture.noise = {path}\n");
+        let pack = pack(
+            name,
+            &[
+                ("composite.vsh", VERTEX),
+                ("composite.fsh", &fragment),
+                (
+                    "shaders.properties",
+                    if path.is_empty() { "" } else { &properties },
+                ),
+            ],
+        );
+        for (path, bytes) in files {
+            std::fs::write(pack.root.join("shaders").join(path), bytes).unwrap();
+        }
+        let lowered = lowered(&pack);
+        let codes: Vec<&str> = lowered.warnings.iter().map(|w| w.code).collect();
+        (lowered.noise, codes)
+    };
+    let sampling = || full_screen(&["noisetex"], "0");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 4]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png: &[u8] = &png.into_inner();
+
+    for path in ["noise.png", "/noise.png"] {
+        let (own, codes) = noise("noise-own", sampling(), path, &[("noise.png", png)]);
+        let own = own.unwrap();
+        assert_eq!((own.width, own.height), (3, 2));
+        assert_eq!(own.pixels[..4], [1, 2, 3, 4]);
+        assert_eq!(codes, [""; 0]);
+    }
+
+    let resolution = format!("{}const int noiseTextureResolution = 64;\n", sampling());
+    let (random, codes) = noise("noise-random", resolution, "", &[]);
+    assert_eq!(random.unwrap().width, 64);
+    assert_eq!(codes, [""; 0]);
+
+    for path in ["missing.png", "../../secret.png", "broken.png"] {
+        let files: &[(&str, &[u8])] = &[("broken.png", &png[..20])];
+        let (random, codes) = noise("noise-bad", sampling(), path, files);
+        assert_eq!(random.unwrap().width, 256, "{path}");
+        assert_eq!(codes, ["W1504"], "{path}");
+    }
+
+    let (unread, codes) = noise("noise-unread", full_screen(&[], "0"), "missing.png", &[]);
+    assert_eq!(unread, None);
+    assert_eq!(codes, [""; 0]);
+}
+
 /// A kept 32-bit float buffer left flipped copies back exactly, which
 /// needs no filtering.
 #[test]

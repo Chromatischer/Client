@@ -26,6 +26,7 @@ use crate::shaderpack::directives::ShadowSettings;
 use crate::shaderpack::expr::Value;
 use crate::shaderpack::glsl::translate::{SamplerKind, UniformType};
 use crate::shaderpack::lower::{Draw, Lowered, PassProgram};
+use crate::shaderpack::noise::NoiseTexture;
 use crate::shaderpack::programs::Gbuffers;
 use crate::shaderpack::uniforms::CustomUniforms;
 use crate::shaderpack::{CompiledProgram, ShaderPack};
@@ -337,12 +338,14 @@ impl Program {
 /// The samplers a program's textures are read through, and what stands in
 /// for what the graph doesn't have.
 struct StandIns {
-    noise: rhi::backend::Texture,
+    /// `noisetex`, if a program samples it.
+    noise: Option<rhi::backend::Texture>,
     /// 1×1: white color, and depth at the far plane for shadow maps.
     white: rhi::backend::Texture,
     far_depth: rhi::backend::Texture,
     nearest: rhi::backend::Sampler,
     linear: rhi::backend::Sampler,
+    linear_repeat: rhi::backend::Sampler,
     /// `linear` and `nearest` comparing, for `sampler2DShadow`s.
     shadow: rhi::backend::Sampler,
     shadow_nearest: rhi::backend::Sampler,
@@ -350,7 +353,11 @@ struct StandIns {
 }
 
 impl StandIns {
-    fn new(device: &rhi::backend::Device, lightmap: &Lightmap) -> Self {
+    fn new(
+        device: &rhi::backend::Device,
+        lightmap: &Lightmap,
+        noise: Option<&NoiseTexture>,
+    ) -> Self {
         let compare = |desc| {
             rhi::backend::create_sampler(
                 device,
@@ -361,11 +368,14 @@ impl StandIns {
             )
         };
         Self {
-            noise: create_noise(device),
+            noise: noise.map(|n| {
+                util::create_sampled_texture(device, "pack_noise", &n.pixels, n.width, n.height)
+            }),
             white: create_white(device),
             far_depth: create_far_depth(device),
             nearest: rhi::backend::create_sampler(device, &rhi::SamplerDesc::NEAREST),
             linear: rhi::backend::create_sampler(device, &rhi::SamplerDesc::LINEAR),
+            linear_repeat: rhi::backend::create_sampler(device, &rhi::SamplerDesc::LINEAR_REPEAT),
             shadow: compare(rhi::SamplerDesc::LINEAR),
             shadow_nearest: compare(rhi::SamplerDesc::NEAREST),
             lightmap: lightmap.texture(),
@@ -398,7 +408,10 @@ impl StandIns {
                     (view.texture, sampler)
                 }
                 (None, "lightmap") => self.lightmap,
-                (None, "noisetex") => (self.noise.handle(), self.linear),
+                (None, "noisetex") => {
+                    let noise = self.noise.as_ref().unwrap_or(&self.white);
+                    (noise.handle(), self.linear_repeat)
+                }
                 (None, _) if s.kind == SamplerKind::Tex2DShadow => {
                     (self.far_depth.handle(), self.shadow)
                 }
@@ -421,10 +434,20 @@ impl StandIns {
     }
 
     fn destroy(&mut self, device: &rhi::backend::Device) {
-        for texture in [&mut self.noise, &mut self.white, &mut self.far_depth] {
+        let noise = self.noise.as_mut();
+        for texture in [&mut self.white, &mut self.far_depth]
+            .into_iter()
+            .chain(noise)
+        {
             std::mem::take(texture).destroy(device);
         }
-        for sampler in [self.nearest, self.linear, self.shadow, self.shadow_nearest] {
+        for sampler in [
+            self.nearest,
+            self.linear,
+            self.linear_repeat,
+            self.shadow,
+            self.shadow_nearest,
+        ] {
             sampler.destroy(device);
         }
     }
@@ -518,6 +541,7 @@ pub struct PackPrograms {
     shadow_casters: ShadowCasters,
     horizon: bool,
     custom: CustomUniforms,
+    noise: Option<NoiseTexture>,
     last_step: String,
     /// Programs without their uniform buffers and sets yet.
     passes: Passes,
@@ -545,6 +569,7 @@ impl PackPrograms {
             shadow_casters: ShadowCasters::read(pack),
             horizon: pack.property_bool("sky", true),
             custom: pack.custom_uniforms.clone(),
+            noise: lowered.noise.clone(),
             last_step: last_step(&lowered.graph),
             passes: BTreeMap::new(),
         };
@@ -797,6 +822,7 @@ impl PackRenderer {
             shadow_casters,
             horizon,
             custom,
+            noise,
             last_step,
             mut passes,
         } = programs;
@@ -854,7 +880,7 @@ impl PackRenderer {
         }
         Self {
             passes,
-            stand_ins: StandIns::new(device, lightmap),
+            stand_ins: StandIns::new(device, lightmap, noise.as_ref()),
             generation: None,
             frame_buffers,
             shadow_frame_buffers,
@@ -1191,15 +1217,6 @@ fn create_far_depth(device: &rhi::backend::Device) -> rhi::backend::Texture {
 
 fn create_white(device: &rhi::backend::Device) -> rhi::backend::Texture {
     util::create_sampled_texture(device, "pack_white", &[255; 4], 1, 1)
-}
-
-/// Iris's default `noisetex`: 256² of random RGB.
-fn create_noise(device: &rhi::backend::Device) -> rhi::backend::Texture {
-    let mut rng = fastrand::Rng::with_seed(0x5eed);
-    let pixels: Vec<u8> = (0..256 * 256 * 4)
-        .map(|i| if i % 4 == 3 { 255 } else { rng.u8(..) })
-        .collect();
-    util::create_sampled_texture(device, "pack_noise", &pixels, 256, 256)
 }
 
 /// The frame counters the time uniforms read.

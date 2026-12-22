@@ -41,6 +41,7 @@ use super::directives::{
 use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
 use super::include::IncludeError;
+use super::noise::{DEFAULT_SIDE, NoiseTexture};
 use super::prelude::Geometry;
 use super::programs::{Gbuffers, Stage};
 use super::{CompiledProgram, PackError, ProgramText, ShaderPack};
@@ -70,6 +71,8 @@ pub struct Lowered {
     /// The pack's shadow settings, with a shadow pass or not: the sun's path
     /// tilts by one.
     pub shadow: ShadowSettings,
+    /// What `noisetex` reads, if a program samples it.
+    pub noise: Option<NoiseTexture>,
 }
 
 /// What one engine pass of the graph draws with.
@@ -148,6 +151,7 @@ pub fn lower_for(
     }
     l.warn_ignored(&programs);
     l.resources(&programs);
+    let noise = l.noise(&programs);
     l.frame(&programs);
     let spans = std::mem::take(&mut l.spans);
     let compiled = graph::compile_located(&l.graph, &|i| spans.get(i).cloned().flatten());
@@ -167,6 +171,7 @@ pub fn lower_for(
             warnings: findings,
             passes: l.passes,
             shadow: l.settings.shadow,
+            noise,
         }),
         _ => Err(findings),
     }
@@ -837,10 +842,9 @@ impl<'a> Lowering<'a> {
             .pack
             .properties()
             .map(|(k, _)| k)
-            .filter(|k| {
-                IGNORED_PROPERTIES
-                    .iter()
-                    .any(|(prefix, _)| k.starts_with(prefix))
+            .filter(|&k| {
+                let ignored = |(prefix, _): &(&str, _)| k.starts_with(prefix);
+                k != NOISE_PROPERTY && IGNORED_PROPERTIES.iter().any(ignored)
             })
             .map(str::to_owned)
             .collect();
@@ -996,6 +1000,40 @@ impl<'a> Lowering<'a> {
             lifetime: Lifetime::External,
         });
         self.swapchain = ResourceId(self.graph.resources.len() as u32 - 1);
+    }
+
+    /// What `noisetex` reads, if a program samples it: the pack's image, or
+    /// random texels, with W1504 for an image that can't be used.
+    fn noise(&mut self, programs: &Programs) -> Option<NoiseTexture> {
+        programs.all().find(|(_, p)| {
+            let samplers = &p.compiled.interface.samplers;
+            samplers
+                .iter()
+                .any(|s| s.name == "noisetex" && p.compiled.sampled.contains(&s.binding))
+        })?;
+        if let Some(path) = self.pack.property(NOISE_PROPERTY) {
+            match self.noise_image(path) {
+                Ok(noise) => return Some(noise),
+                Err(error) => {
+                    let span = self.property_lines().remove(NOISE_PROPERTY);
+                    let message = format!("`{NOISE_PROPERTY}` is random texels instead: {error}");
+                    self.diagnostics
+                        .push(Diagnostic::new("W1504", message).at(span));
+                }
+            }
+        }
+        let side = self.settings.noise_resolution.unwrap_or(DEFAULT_SIDE);
+        Some(NoiseTexture::random(side))
+    }
+
+    fn noise_image(&self, path: &str) -> Result<NoiseTexture, String> {
+        // Iris takes the pack's `shaders/` as the root of a leading slash.
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let bytes = self
+            .pack
+            .read_binary(path)
+            .ok_or_else(|| format!("the pack has no file `{path}` it can read"))?;
+        NoiseTexture::decode(&bytes).map_err(|e| format!("`{path}`: {e}"))
     }
 
     /// The format of Iris's `<buffer>Format = name`, as the renderer makes
@@ -1499,6 +1537,8 @@ fn is_program_name(name: &str) -> bool {
 
 /// `shaders.properties` keys the renderer doesn't read yet, by prefix, and
 /// what follows from that.
+const NOISE_PROPERTY: &str = "texture.noise";
+
 const IGNORED_PROPERTIES: [(&str, &str); 7] = [
     ("texture.", "custom textures read white"),
     ("flip.", "buffers flip only when a pass writes them"),
