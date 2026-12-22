@@ -65,6 +65,9 @@ const MAX_DRAW_BUFFERS: usize = 8;
 pub struct Lowered {
     pub graph: FrameGraph,
     pub compiled: CompiledGraph,
+    /// [`Self::graph`] for a frame that reads the shadow maps an earlier one
+    /// drew, if the pack has any.
+    pub kept_shadows: Option<FrameGraph>,
     /// What the renderer ignores of the pack, and the copies it reads.
     pub warnings: Vec<Diagnostic>,
     /// The engine passes that draw, in order: every one but `iris:clear`.
@@ -153,6 +156,7 @@ pub fn lower_for(
     l.frame(&programs);
     let mut spans = std::mem::take(&mut l.spans);
     optimize::optimize(&mut l.graph, &mut l.passes, &mut spans);
+    let kept_shadows = optimize::keep_shadows(&mut l.graph);
     let compiled = graph::compile_located(&l.graph, &|i| spans.get(i).cloned().flatten());
     let mut findings = l.diagnostics;
     let compiled = match compiled {
@@ -167,6 +171,7 @@ pub fn lower_for(
         Some(compiled) if findings.iter().all(Diagnostic::is_warning) => Ok(Lowered {
             graph: l.graph,
             compiled,
+            kept_shadows,
             warnings: findings,
             passes: l.passes,
             shadow: l.settings.shadow,

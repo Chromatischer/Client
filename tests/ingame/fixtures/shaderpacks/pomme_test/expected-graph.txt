@@ -7,9 +7,9 @@ resources
   3  colortex2.alt  rgba8unorm    screen       transient
   4  depthtex0      depth32float  screen       transient
   5  depthtex1      depth32float  screen       transient
-  6  shadowtex0     depth32float  1024×1024    transient
+  6  shadowtex0     depth32float  1024×1024    external
   7  shadowtex1     depth32float  1024×1024    transient
-  8  shadowcolor0   rgba8unorm    1024×1024    transient
+  8  shadowcolor0   rgba8unorm    1024×1024    external
   9  swapchain      swapchain     screen       external engine
 
 passes
@@ -34,7 +34,7 @@ passes
        barrier  shadowtex0 DepthAttachment → DepthAttachment
        barrier  shadowcolor0 ColorAttachment → ColorAttachment
   4  shadow_water (shadow)  (engine iris:shadow_water)
-       color    shadowcolor0[0] load keep · store discard · blends
+       color    shadowcolor0[0] load keep · store store · blends
        depth    shadowtex0[0] load keep · store store · test, write
        barrier  shadowtex0 DepthAttachment → DepthAttachment
        barrier  shadowcolor0 ColorAttachment → ColorAttachment

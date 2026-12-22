@@ -408,6 +408,14 @@ impl Camera {
         Self::planes_from_view_projection(self.culling_view_projection(fov))
     }
 
+    /// The directions from the eye along the edges of
+    /// [`Self::frustum_planes`], which lie in what it sees.
+    pub fn frustum_edges(&self) -> [Vec3; 4] {
+        let to_world = self.culling_view_projection(self.culling_fov()).inverse();
+        [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+            .map(|(x, y)| to_world.project_point3(Vec3::new(x, y, 1.0)).normalize())
+    }
+
     fn culling_fov(&self) -> f32 {
         // Vanilla createProjectionMatrixForCulling never culls narrower than
         // the configured base FOV, even when death/fluid effects narrow render

@@ -660,6 +660,7 @@ mod tests {
         world: true,
         native: true,
         iris: false,
+        kept_shadows: false,
         distant: false,
         outline: false,
         post: false,

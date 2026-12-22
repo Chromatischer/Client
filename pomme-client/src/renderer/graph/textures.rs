@@ -79,6 +79,8 @@ pub struct Textures {
     /// How many times they were made. A view made again can have a destroyed
     /// one's handle, so what names a view is good for one generation only.
     generation: u64,
+    /// How many times what they keep between frames was lost.
+    epoch: u64,
     /// Whether they are refused, unmade, if the free GPU memory doesn't fit
     /// them.
     within_budget: bool,
@@ -96,6 +98,18 @@ impl Textures {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// What tells one stretch of frames that find what the last one kept from
+    /// the next, if the textures are made for render size `screen` and
+    /// output size `output`.
+    pub fn epoch(&self, screen: [u32; 2], output: [u32; 2]) -> Option<u64> {
+        (self.made_for == Some((screen, output))).then_some(self.epoch)
+    }
+
+    /// [`Self::epoch`] once they are made.
+    pub fn epoch_now(&self) -> Option<u64> {
+        self.made_for.map(|_| self.epoch)
     }
 
     /// Which of its two textures each history resource is this frame, 0 or
@@ -305,6 +319,7 @@ impl Textures {
         for o in self.owned.iter_mut().filter(|o| o.clear.is_some()) {
             o.uses.fill(Use::Undefined);
         }
+        self.epoch += 1;
     }
 
     /// Frees the textures, which the GPU must be done with, to be made again
@@ -315,6 +330,7 @@ impl Textures {
         }
         self.made_for = None;
         self.generation += 1;
+        self.epoch += 1;
     }
 }
 

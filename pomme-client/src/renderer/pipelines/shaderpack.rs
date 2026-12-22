@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 use pomme_shader::graph::texture;
@@ -130,6 +131,9 @@ pub struct PackFrame {
     pub fog: [f32; 2],
     pub near: f32,
     pub far: f32,
+    /// The planes around what shadow maps drawn this frame are for: the
+    /// camera's frustum, wider if later frames may read them too.
+    pub shadowed: [[f32; 4]; 6],
     /// `eyeBrightness`: the eye's block and sky light, 0..240.
     pub eye_light: [f32; 2],
     pub eye_in_water: bool,
@@ -469,9 +473,10 @@ pub struct PackRenderer {
     pub shadow_casters: ShadowCasters,
     /// Iris's `sky` directive: whether the sky starts with the horizon.
     pub horizon: bool,
-    /// What the last [`Self::prepare`] had the shadow pass draw from, if the
-    /// pack has one.
-    shadow_light: Option<Light>,
+    /// How the shadow maps were last drawn.
+    drawn_shadows: Option<DrawnShadows>,
+    /// The [`Textures::epoch`] of this frame.
+    epoch: Option<u64>,
     previous: Option<Previous>,
     frame_counter: u32,
     started: std::time::Instant,
@@ -884,7 +889,8 @@ impl PackRenderer {
             shadow_settings,
             shadow_casters,
             horizon,
-            shadow_light: None,
+            drawn_shadows: None,
+            epoch: None,
             previous: None,
             frame_counter: 0,
             started: std::time::Instant::now(),
@@ -906,6 +912,7 @@ impl PackRenderer {
         textures: &Textures,
     ) -> Result<(), String> {
         self.turn = textures.turn();
+        self.epoch = textures.epoch_now();
         if self.generation != Some(textures.generation()) {
             for program in self.passes.values_mut().flat_map(|p| &mut p.programs) {
                 program.unbind(device);
@@ -936,6 +943,29 @@ impl PackRenderer {
         Ok(())
     }
 
+    /// Whether the next frame, over textures of [`Textures::epoch`] `epoch`
+    /// with the eye at `eye` and its frustum's edges along `edges`, may read
+    /// the shadow maps as they are.
+    pub fn keeps_shadows(&self, epoch: Option<u64>, eye: DVec3, edges: [Vec3; 4]) -> bool {
+        let Some(drawn) = (self.drawn_shadows).filter(|d| epoch.is_some() && d.epoch == epoch)
+        else {
+            return false;
+        };
+        drawn.at.elapsed() + self.since_last_frame() / 2 < SHADOW_INTERVAL
+            && drawn.shadow_what_is_seen(eye, edges)
+    }
+
+    /// Whether the frame after this one is likely to be soon enough to read
+    /// the shadow maps this one draws.
+    pub fn may_keep_shadows(&self) -> bool {
+        self.since_last_frame() * 3 / 2 < SHADOW_INTERVAL
+    }
+
+    fn since_last_frame(&self) -> Duration {
+        self.last_prepare
+            .map_or(Duration::ZERO, |last| last.elapsed())
+    }
+
     /// `sunPathRotation`, which tilts the sky's sun and moon too.
     pub fn sun_path_rotation(&self) -> f32 {
         self.shadow_settings.sun_path_rotation
@@ -944,11 +974,25 @@ impl PackRenderer {
     /// The light the last shadow pass drew from, `None` if the pack has no
     /// shadow pass.
     pub fn shadow_light(&self) -> Option<Light> {
-        self.shadow_light
+        let drawn = self
+            .drawn_shadows
+            .filter(|_| !self.shadow_frame_buffers.is_empty())?;
+        let ShadowMatrices {
+            model_view,
+            projection,
+        } = drawn.matrices;
+        Some(Light {
+            // The shadow view looks away from the light.
+            toward: model_view.row(2).truncate().normalize(),
+            planes: Camera::planes_from_view_projection(projection * model_view),
+            eye: drawn.camera,
+        })
     }
 
-    /// Fills the frame's uniforms for every program.
-    pub fn prepare(&mut self, frame: usize, data: &PackFrame) {
+    /// Fills the frame's uniforms for every program. A frame that reads the
+    /// shadow maps an earlier one drew has `kept_shadows`.
+    pub fn prepare(&mut self, frame: usize, data: &PackFrame, kept_shadows: bool) {
+        let now = std::time::Instant::now();
         let current = Previous {
             view: data.view,
             projection: data.projection,
@@ -973,17 +1017,24 @@ impl PackRenderer {
             data.view,
             data.projection,
         )));
-        let shadow = shadow_matrices(
-            &self.shadow_settings,
-            shadow_angle(data.sun_angle_degrees),
-            data.camera,
-        );
-        self.shadow_light = (!self.shadow_frame_buffers.is_empty()).then(|| Light {
-            // The shadow view looks away from the light.
-            toward: shadow.model_view.row(2).truncate().normalize(),
-            planes: Camera::planes_from_view_projection(shadow.projection * shadow.model_view),
-            eye: data.camera,
-        });
+        let shadow = match self.drawn_shadows {
+            Some(drawn) if kept_shadows => drawn.seen_from(data.camera),
+            _ => {
+                let matrices = shadow_matrices(
+                    &self.shadow_settings,
+                    shadow_angle(data.sun_angle_degrees),
+                    data.camera,
+                );
+                self.drawn_shadows = Some(DrawnShadows {
+                    matrices,
+                    camera: data.camera,
+                    shadowed: data.shadowed,
+                    at: now,
+                    epoch: self.epoch,
+                });
+                matrices
+            }
+        };
         if let Some(buffer) = self.shadow_frame_buffers.get_mut(frame) {
             buffer.write(bytemuck::bytes_of(&frame_uniform(
                 shadow.model_view,
@@ -991,7 +1042,6 @@ impl PackRenderer {
             )));
         }
 
-        let now = std::time::Instant::now();
         let frame_time = self
             .last_prepare
             .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
@@ -1153,10 +1203,18 @@ struct ShadowMatrices {
     projection: Mat4,
 }
 
+/// How often the shadow maps are drawn again, at most: a frame sooner after
+/// the last drawing reads them as they are. The sun turns a two-hundredth of
+/// a degree in it, and what else moves casts its shadow a frame of a 60 Hz
+/// screen late at worst.
+const SHADOW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// How far the eye may be from where the shadow maps were drawn, in blocks,
+/// for a frame to read them.
+const KEPT_SHADOWS_REACH: f64 = 2.0;
 /// How far around the camera's view the shadow maps have every shadow, in
-/// blocks: what a pack may look up beside the point it shades, to soften a
-/// shadow's edge or keep one off its caster.
-const SHADOW_MARGIN: f32 = 4.0;
+/// blocks: [`KEPT_SHADOWS_REACH`], and what a pack may look up beside the
+/// point it shades, to soften a shadow's edge or keep one off its caster.
+const SHADOW_MARGIN: f32 = 6.0;
 
 /// What a shadow pass has to draw from `light`: what is in its view and casts
 /// into the camera's, inside the planes `view`.
@@ -1165,6 +1223,41 @@ pub fn shadow_casters(light: &Light, view: &[[f32; 4]; 6]) -> Casters {
     Casters {
         toward: light.toward,
         planes: light.planes.into_iter().chain(into_view).collect(),
+    }
+}
+
+/// The shadow maps as a frame drew them.
+#[derive(Clone, Copy)]
+struct DrawnShadows {
+    matrices: ShadowMatrices,
+    /// The eye the matrices and `shadowed` are relative to.
+    camera: DVec3,
+    /// [`PackFrame::shadowed`].
+    shadowed: [[f32; 4]; 6],
+    at: std::time::Instant,
+    /// The [`Textures::epoch`] they were drawn in.
+    epoch: Option<u64>,
+}
+
+impl DrawnShadows {
+    /// Whether the maps have the shadows in the view from `eye` of a frustum
+    /// with its edges along `edges`.
+    fn shadow_what_is_seen(&self, eye: DVec3, edges: [Vec3; 4]) -> bool {
+        eye.distance_squared(self.camera) < KEPT_SHADOWS_REACH * KEPT_SHADOWS_REACH
+            && self.shadowed.iter().all(|&[x, y, z, w]| {
+                // The near and far planes bound no direction.
+                w.abs() > 1e-3 || edges.iter().all(|e| e.dot(Vec3::new(x, y, z)) >= -1e-4)
+            })
+    }
+
+    /// The matrices that take a point relative to `camera` to where the maps
+    /// have it.
+    fn seen_from(&self, camera: DVec3) -> ShadowMatrices {
+        let moved = Mat4::from_translation((camera - self.camera).as_vec3());
+        ShadowMatrices {
+            model_view: self.matrices.model_view * moved,
+            projection: self.matrices.projection,
+        }
     }
 }
 
@@ -1607,6 +1700,53 @@ mod tests {
         assert!(!player.casts(PackShadow::Entity) && player.casts(PackShadow::Player));
         let none = casters(&[("shadowEntities", "false")]);
         assert!(!none.casts(PackShadow::Entity) && !none.casts(PackShadow::Player));
+    }
+
+    #[test]
+    fn kept_shadows_find_each_point_where_it_was_drawn() {
+        let settings = ShadowSettings::default();
+        let camera = DVec3::new(1031.3, 71.62, -88.9);
+        let drawn = DrawnShadows {
+            matrices: shadow_matrices(&settings, 0.1, camera),
+            camera,
+            shadowed: [[0.0; 4]; 6],
+            at: std::time::Instant::now(),
+            epoch: Some(0),
+        };
+        let point = camera + DVec3::new(12.0, -3.0, 40.0);
+        let place = |m: ShadowMatrices, eye: DVec3| {
+            (m.projection * m.model_view).project_point3((point - eye).as_vec3())
+        };
+        let moved = camera + DVec3::new(0.4, -0.1, 3.0);
+        close(
+            place(drawn.seen_from(moved), moved),
+            place(drawn.matrices, camera),
+        );
+    }
+
+    #[test]
+    fn shadow_maps_are_kept_for_what_they_were_drawn_for() {
+        let seen = |fov: f32, yaw: f32| {
+            glam::camera::rh::proj::directx::perspective(fov, 1.6, 0.05, 500.0)
+                * Mat4::from_rotation_y(yaw)
+        };
+        let camera = DVec3::new(1031.3, 71.62, -88.9);
+        let drawn = DrawnShadows {
+            matrices: shadow_matrices(&ShadowSettings::default(), 0.1, camera),
+            camera,
+            shadowed: Camera::planes_from_view_projection(seen(1.4, 0.0)),
+            at: std::time::Instant::now(),
+            epoch: Some(0),
+        };
+        let edges = |yaw: f32| {
+            let to_world = seen(1.2, yaw).inverse();
+            [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+                .map(|(x, y)| to_world.project_point3(Vec3::new(x, y, 1.0)).normalize())
+        };
+        assert!(drawn.shadow_what_is_seen(camera, edges(0.0)));
+        assert!(drawn.shadow_what_is_seen(camera + DVec3::X, edges(0.05)));
+        assert!(!drawn.shadow_what_is_seen(camera, edges(0.3)));
+        assert!(!drawn.shadow_what_is_seen(camera + DVec3::X * 3.0, edges(0.0)));
     }
 
     #[test]

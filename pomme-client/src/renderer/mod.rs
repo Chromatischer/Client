@@ -2739,7 +2739,10 @@ impl Renderer {
                 ..
             })) => (
                 Some(graph::ShaderFrame::sized(frame, size, view)),
-                Some(iris_frame::IrisFrame::new(&mut pack.renderer)),
+                Some(iris_frame::IrisFrame::new(
+                    &mut pack.renderer,
+                    shape.kept_shadows,
+                )),
                 pack.graphs.get(shape),
             ),
             None => (None, None, graphs.get(shape)),
@@ -2899,6 +2902,9 @@ impl Renderer {
             && matches!(self.packs.active(), Some(p @ packs::Active::Iris(_)) if p.fits(device, size));
         shape.native = !map && self.packs.native().is_some_and(|p| p.fits(device, size));
         let eye = self.camera_render_position();
+        let edges = self.camera.frustum_edges();
+        shape.kept_shadows =
+            shape.iris && (self.packs.active()).is_some_and(|p| p.keeps_shadows(size, eye, edges));
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;
         // Distant terrain draws after the chunks' solid and cutout passes:

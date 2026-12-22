@@ -59,6 +59,43 @@ pub(super) fn optimize(
     programs.retain(|p| graph.passes.iter().any(|g| engine(g) == Some(&p.engine)));
 }
 
+/// Makes `graph` keep its shadow maps after the frame, and returns the graph
+/// of a frame that reads them as an earlier one left them: the same without
+/// the passes that draw them. `None` for a pack without shadows.
+pub(super) fn keep_shadows(graph: &mut FrameGraph) -> Option<FrameGraph> {
+    let maps: BTreeSet<ResourceId> = graph
+        .passes
+        .iter()
+        .filter(|p| {
+            Draw::ALL
+                .iter()
+                .any(|d| d.shadow() && engine(p) == Some(d.name()))
+        })
+        .flat_map(written)
+        .collect();
+    // Copies out of the maps too: `shadowtex1`, and snapshots of them.
+    let copied = |p: &Pass| match &p.kind {
+        PassKind::Copy { from, to } if maps.contains(&from.resource) => Some(to.resource),
+        _ => None,
+    };
+    let maps: BTreeSet<ResourceId> = maps
+        .iter()
+        .copied()
+        .chain(graph.passes.iter().filter_map(copied))
+        .collect();
+    if maps.is_empty() {
+        return None;
+    }
+    for id in &maps {
+        graph.resources[id.0 as usize].lifetime = Lifetime::External;
+    }
+    let mut kept = graph.clone();
+    kept.label = format!("{}, shadows kept", kept.label);
+    kept.passes
+        .retain(|p| !written(p).any(|id| maps.contains(&id)));
+    Some(kept)
+}
+
 fn engine(pass: &Pass) -> Option<&str> {
     match &pass.kind {
         PassKind::Engine { name } => Some(name),
@@ -450,6 +487,30 @@ mod tests {
         let mut passes = frame();
         assert!(exchange(&resources, &mut passes, &BTreeSet::new()).is_empty());
         assert_eq!(passes.len(), 3);
+    }
+
+    #[test]
+    fn a_frame_that_keeps_its_shadows_reads_all_it_does_not_draw() {
+        let mut graph = FrameGraph {
+            resources: textures(&[Lifetime::Transient; 3]),
+            passes: vec![
+                pass(Draw::ShadowTerrain.name(), &[], &[0], Some(RED)),
+                copy(0, 1),
+                pass(Draw::Terrain.name(), &[0, 1], &[2], Some(RED)),
+                pass("final", &[2], &[3], Some(RED)),
+            ],
+            ..FrameGraph::default()
+        };
+        let kept = keep_shadows(&mut graph).expect("it has shadows");
+        assert_eq!(names(&kept.passes), [Draw::Terrain.name(), "final"]);
+        for graph in [&graph, &kept] {
+            let lifetimes: Vec<_> = graph.resources.iter().map(|r| r.lifetime).collect();
+            assert_eq!(lifetimes[..2], [Lifetime::External; 2]);
+            assert_eq!(lifetimes[2], Lifetime::Transient);
+            crate::graph::compile(graph).expect("both frames compile");
+        }
+        graph.passes.remove(0);
+        assert!(keep_shadows(&mut graph).is_none());
     }
 
     #[test]
