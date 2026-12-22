@@ -205,11 +205,17 @@ impl Encoder {
 fn encode(section: &Section, occupied: &[bool], fields: &mut Fields, out: &mut [u32]) -> u64 {
     let light = section.light.as_deref();
     let base = section.position * 16;
+    // The sky light of what has none stored.
+    let open = if section.has_sky { 15 } else { 0 };
     let Some(chunk) = &section.chunk else {
         // Above the world or not loaded: open sky, if there is one. Below
         // the world: dark.
-        let open = section.has_sky && (section.above || light.is_none());
-        out.fill(if open { 15 << 16 } else { 0 });
+        let sky = if section.above || light.is_none() {
+            open
+        } else {
+            0
+        };
+        out.fill(u32::from(sky) << 16);
         return 0;
     };
     // Lets the column go before the slow part, for whoever edits it.
@@ -219,7 +225,7 @@ fn encode(section: &Section, occupied: &[bool], fields: &mut Fields, out: &mut [
         .get(section.index)
         .map(|s| s.states.clone())
     else {
-        out.fill(15 << 16);
+        out.fill(u32::from(open) << 16);
         return 0;
     };
     let uniform = states.single_value();
@@ -230,7 +236,7 @@ fn encode(section: &Section, occupied: &[bool], fields: &mut Fields, out: &mut [
             for x in 0..16u32 {
                 let id = uniform.unwrap_or_else(|| states.get(x, y, z));
                 let world = base + IVec3::new(x as i32, y as i32, z as i32);
-                let (sky, block) = light.map_or((15, 0), |l| {
+                let (sky, block) = light.map_or((open, 0), |l| {
                     (
                         l.get_sky_light(world.x, world.y, world.z),
                         l.get_block_light(world.x, world.y, world.z),
@@ -358,15 +364,33 @@ mod tests {
         assert!(sections.iter().all(|s| s.bricks == 0));
     }
 
-    /// The Nether has no sky light above it, also where the column or its
-    /// light hasn't arrived.
+    /// The Nether has no sky light above it, nor in it, also where the
+    /// column, its light or one of its sections is missing.
     #[test]
-    fn a_world_without_sky_is_dark_above() {
+    fn a_world_without_sky_is_dark() {
         let mut chunks = lit();
         chunks.has_sky = false;
-        let above = [IVec3::new(0, 100, 0), IVec3::new(7, 100, 0)];
-        for section in encoded(&chunks, &above) {
+        chunks.light_data.clear();
+        let positions = [[0, 100, 0], [7, 100, 0], [0, -4, 0]].map(IVec3::from);
+        for section in encoded(&chunks, &positions) {
             assert!(matches!(section.voxels, Voxels::Uniform(0)));
+        }
+
+        let mut section = Section {
+            slot: 0,
+            position: IVec3::ZERO,
+            chunk: chunks.get_chunk(&ChunkPos::new(0, 0)),
+            light: None,
+            index: usize::MAX,
+            above: false,
+            has_sky: false,
+        };
+        let mut encoder = Encoder::new(Vec::new());
+        assert!(section.chunk.is_some());
+        for (has_sky, light) in [(false, 0), (true, 15 << 16)] {
+            section.has_sky = has_sky;
+            let voxels = encoder.section(&section).voxels;
+            assert!(matches!(voxels, Voxels::Uniform(voxel) if voxel == light));
         }
     }
 
