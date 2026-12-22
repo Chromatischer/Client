@@ -311,14 +311,22 @@ prepared. A selector is a class, `<source>.*`, `*.<layer>` or `*`:
 
 Each class blends, culls and tests depth as vanilla draws it: solid and
 cutout classes write depth, translucent terrain and eyes only test it, and
-translucent classes blend over the targets. Eyes blend as translucent
-classes do, as vanilla draws them, though `*.additive` selects them.
-Banner patterns draw unblended over the banner, as its other parts do.
-Targets of 32-bit float formats, and of formats the GPU can't blend, are
-written unblended; a GPU without independent blending can't draw a
-blending class into those and other targets at once, and draws vanilla. With `depth = "pomme:depth"`
-the classes test vanilla's depth and never write it; with a texture of the
-pack they test and write it. Without `depth` nothing is depth tested.
+translucent classes blend over the targets. `distant.translucent` writes
+depth, so a pass that draws `*.translucent` into the pack's solid depth
+leaves the surface of distant water in it, though not that of near water;
+where that matters, draw `distant.translucent` in a pass that tests
+`pomme:depth` instead. Eyes blend as translucent classes do, as vanilla
+draws them, though `*.additive` selects them. Banner patterns draw unblended
+over the banner, as its other parts do. Targets of 32-bit float formats, and
+of formats the GPU can't blend, are written unblended; a GPU without
+independent blending can't draw a blending class into those and other
+targets at once, and draws vanilla. With `depth = "pomme:depth"` the classes
+test vanilla's depth and never write it; with a texture of the pack they
+test and write it. Without `depth` nothing is depth tested. Distant terrain
+is brought four depth steps nearer where it tests `pomme:depth`, which holds
+its depth rounded differently; past some 500 blocks, where steps are long, a
+surface a few blocks behind another can show there, so far terrain is better
+drawn with a depth of the pack.
 
 The engine decodes each vertex into a `pomme::geometry::Vertex`, runs the
 program's `vertex` function on it if it has one, and rasterizes
@@ -361,19 +369,28 @@ itself, so `cutoff` is 0.
 
 Distant terrain shares the depth of the pack's pass with everything else:
 `Vertex.clip` is projected like a chunk's, and `view.far` moves out to 1024
-blocks past `frame.distant_distance` while a pack draws it, in
-`pomme:depth` too. As the near plane stays at 0.1, depth is coarse far
-away: its steps are about 0.6 blocks at 1000 blocks from the eye, 2.4 at
-2000 and 10 at 4096. A pack that needs positions there writes them, or
-their distance, into a texture instead of unprojecting the depth.
+blocks past `frame.distant_distance` while a pack draws it, in `pomme:depth`
+too. As the near plane stays at 0.1, depth is coarse far away: its steps are
+about 0.6 blocks at 1000 blocks from the eye, 2.4 at 2000 and 10 at 4096.
+Surfaces closer together than a step may show through each other. A pack
+that needs positions there writes them, or their distance, into a texture
+instead of unprojecting the depth.
 
-Distant fragments nearer than the far side of the loaded chunks' boxes are
-discarded, as in vanilla, so the two meet without overlapping. The test
-uses the fragment's `position` on the camera's screen, whatever
-`Vertex.clip` is, so it holds in a shadow pass too, except for what is
-outside the screen, which may draw below loaded chunks. `position` moved by
-the `vertex` function moves the edge with it. Vanilla fogs distant terrain
-into the sky toward `frame.distant_distance`; a pack does that itself.
+Distant fragments nearer than the far side of the drawn chunks' boxes are
+discarded, so the two meet without overlapping. Vanilla ignores the chunks
+past the render distance here; while a pack draws distant terrain every
+drawn chunk counts, for `pomme:scene` and `pomme:depth` too. Where a far
+chunk is drawn before a nearer one has loaded, the gap between them shows
+the sky until it has. The test uses the fragment's `position` on the
+camera's screen, whatever `Vertex.clip` is, so it holds in a shadow pass
+too, except for what is outside the screen, which may draw below loaded
+chunks. `position` moved by the `vertex` function moves the edge with it.
+Vanilla fogs distant terrain into the sky toward `frame.distant_distance`; a
+pack does that itself, or the land ends in a hard edge.
+
+`*.opaque`, `*.translucent` and `*` select these classes as well. A pack
+that has no fog for them names the classes it draws instead, and one whose
+pass reads 15 textures has to, as it exceeds the limit (`E0703`) with them.
 
 Geometry runs after vanilla's world, which still draws: `pomme:scene` and
 `pomme:depth` hold vanilla's image and depth, for parts of the world the
@@ -493,7 +510,7 @@ freed to make room. A history resource takes the memory of two textures.
 | E0109 | a file is missing or unreadable |
 | E0112 | a path leaves the pack |
 | E0207 | a pass reads a texture, or a layer of one, before any pass writes it this frame |
-| E0211 | a pass reads and writes the same mip of a texture |
+| E0211 | a pass reads and writes the same mip or layer of a texture |
 | E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image or the last frame's texture |
 | E0214 | a mip or layer is out of range; `pomme:depth` has only mip 0 and layer 0 |
 | E0215 | the color targets of one pass differ in size, or follow the frame with sizes written differently (`screen / 2` and `screen * 0.5`) |
