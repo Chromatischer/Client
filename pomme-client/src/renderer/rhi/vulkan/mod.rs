@@ -19,7 +19,7 @@ use super::{
     LoadOp, MAX_COLOR_TARGETS, MemoryLocation, Presented, PushConstants, Rect, RenderPipelineDesc,
     SamplerDesc, ShaderStages, StoreOp, TexelCopy, TextureCopy, TextureDesc, TextureFormat,
     TextureRange, TextureUsages, TextureUse, TextureViewDimension, Topology, VertexFormat,
-    VertexStepMode,
+    VertexStepMode, VolumeCopy,
 };
 use crate::renderer::MAX_FRAMES_IN_FLIGHT;
 
@@ -85,8 +85,10 @@ pub struct Device {
     /// The most sampled textures, each with its sampler, a shader stage
     /// reads and a bind group can hold.
     pub max_samplers: u32,
+    /// The most texels a 3D texture has along an axis.
+    pub max_volume_size: u32,
     /// The largest single memory allocation, in bytes.
-    max_memory_allocation_size: u64,
+    pub max_memory_allocation_size: u64,
     depth_clamp: bool,
     /// `independentBlend` is enabled: a pipeline's color targets may blend
     /// differently.
@@ -249,6 +251,7 @@ impl Device {
             max_texture_array_layers: properties.limits.max_image_array_layers,
             max_texture_size: properties.limits.max_image_dimension2_d,
             max_samplers,
+            max_volume_size: properties.limits.max_image_dimension3_d,
             max_memory_allocation_size,
             depth_clamp: physical_device.get_features().depth_clamp == vk::TRUE,
             independent_blend: physical_device.get_features().independent_blend == vk::TRUE,
@@ -668,6 +671,13 @@ fn allocate(
     linear: bool,
     allocation_scheme: AllocationScheme,
 ) -> Result<Allocation, String> {
+    let most = device.max_memory_allocation_size;
+    if requirements.size > most {
+        return Err(format!(
+            "{label} needs {} bytes of memory; this GPU allocates at most {most} at once",
+            requirements.size
+        ));
+    }
     device
         .allocator()
         .allocate(&AllocationCreateDesc {
@@ -729,16 +739,26 @@ impl Texture {
         let label = desc.label;
         let format = texture_format(desc.format);
         let cube = desc.dimension == TextureViewDimension::Cube;
+        let volume = desc.dimension == TextureViewDimension::D3;
+        let (depth, layers) = if volume {
+            (desc.layers, 1)
+        } else {
+            (1, desc.layers)
+        };
         let info = vk::ImageCreateInfo {
-            image_type: vk::ImageType::Type2D,
+            image_type: if volume {
+                vk::ImageType::Type3D
+            } else {
+                vk::ImageType::Type2D
+            },
             format,
             extent: vk::Extent3D {
                 width: desc.width,
                 height: desc.height,
-                depth: 1,
+                depth,
             },
             mip_levels: desc.mip_levels,
-            array_layers: desc.layers,
+            array_layers: layers,
             samples: vk::SampleCountFlags::Type1,
             tiling: vk::ImageTiling::Optimal,
             usage: texture_usage_flags(desc.usage, desc.format),
@@ -790,12 +810,13 @@ impl Texture {
                     TextureViewDimension::D2 => vk::ImageViewType::Type2D,
                     TextureViewDimension::D2Array => vk::ImageViewType::Type2DArray,
                     TextureViewDimension::Cube => vk::ImageViewType::Cube,
+                    TextureViewDimension::D3 => vk::ImageViewType::Type3D,
                 },
                 format,
                 subresource_range: vk::ImageSubresourceRange {
                     base_mip_level: first_mip,
                     level_count: mips,
-                    layer_count: desc.layers,
+                    layer_count: layers,
                     ..subresource_range(desc.format)
                 },
                 ..Default::default()
@@ -893,6 +914,7 @@ pub fn texture_format(format: TextureFormat) -> vk::Format {
         TextureFormat::Rg16Float => vk::Format::R16G16Sfloat,
         TextureFormat::Rgba16Float => vk::Format::R16G16B16A16Sfloat,
         TextureFormat::R32Float => vk::Format::R32Sfloat,
+        TextureFormat::R32Uint => vk::Format::R32Uint,
         TextureFormat::Rg32Float => vk::Format::R32G32Sfloat,
         TextureFormat::Rgba32Float => vk::Format::R32G32B32A32Sfloat,
         TextureFormat::Rg11b10Float => vk::Format::B10G11R11UfloatPack32,
@@ -1390,13 +1412,20 @@ pub fn try_create_render_pipeline(
 
 pub type TextureTransition = super::TextureTransition<TextureHandle>;
 
+/// Every stage a shader reads in.
+const SHADER_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::VertexShader
+    .union(vk::PipelineStageFlags::FragmentShader)
+    .union(vk::PipelineStageFlags::ComputeShader);
+
 impl TextureUse {
     fn layout(self) -> vk::ImageLayout {
         match self {
             Self::Undefined => vk::ImageLayout::Undefined,
             Self::CopySrc | Self::DepthCopySrc => vk::ImageLayout::TransferSrcOptimal,
             Self::CopyDst | Self::DepthCopyDst => vk::ImageLayout::TransferDstOptimal,
-            Self::ShaderRead | Self::ComputeRead => vk::ImageLayout::ShaderReadOnlyOptimal,
+            Self::ShaderRead | Self::ComputeRead | Self::AnyShaderRead => {
+                vk::ImageLayout::ShaderReadOnlyOptimal
+            }
             Self::Storage => vk::ImageLayout::General,
             Self::ColorAttachment => vk::ImageLayout::ColorAttachmentOptimal,
             Self::Present => vk::ImageLayout::PresentSrcKHR,
@@ -1449,6 +1478,7 @@ impl TextureUse {
                 vk::AccessFlags::ShaderRead,
                 vk::PipelineStageFlags::ComputeShader,
             ),
+            Self::AnyShaderRead => (vk::AccessFlags::ShaderRead, SHADER_STAGES),
             Self::Storage => (
                 vk::AccessFlags::ShaderRead | vk::AccessFlags::ShaderWrite,
                 vk::PipelineStageFlags::ComputeShader,
@@ -1498,6 +1528,7 @@ impl BufferUse {
                 vk::AccessFlags::ShaderRead,
                 vk::PipelineStageFlags::VertexShader | vk::PipelineStageFlags::FragmentShader,
             ),
+            Self::AnyShaderRead => (vk::AccessFlags::ShaderRead, SHADER_STAGES),
             Self::DrawInput => (
                 vk::AccessFlags::IndirectCommandRead
                     | vk::AccessFlags::VertexAttributeRead
@@ -1623,6 +1654,46 @@ impl CommandEncoder {
             image.image,
             TextureUse::CopyDst.layout(),
             &buffer_image_copies(copies),
+        );
+    }
+
+    /// Copies into 3D texture `image`, which must be in
+    /// [`TextureUse::CopyDst`].
+    pub fn copy_buffer_to_volume(
+        &self,
+        buffer: BufferHandle,
+        image: TextureHandle,
+        copies: &[VolumeCopy],
+    ) {
+        let regions: Vec<_> = copies
+            .iter()
+            .map(|copy| vk::BufferImageCopy {
+                buffer_offset: copy.buffer_offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::Color,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D {
+                    x: copy.origin[0] as i32,
+                    y: copy.origin[1] as i32,
+                    z: copy.origin[2] as i32,
+                },
+                image_extent: vk::Extent3D {
+                    width: copy.size[0],
+                    height: copy.size[1],
+                    depth: copy.size[2],
+                },
+            })
+            .collect();
+        self.cmd.copy_buffer_to_image(
+            buffer.0,
+            image.image,
+            TextureUse::CopyDst.layout(),
+            &regions,
         );
     }
 
@@ -1763,7 +1834,7 @@ impl CommandEncoder {
         };
         self.transition_textures(&[transition(TextureUse::Undefined, TextureUse::CopyDst)]);
         self.copy_buffer_to_texture(staging, image, copies);
-        self.transition_textures(&[transition(TextureUse::CopyDst, TextureUse::ShaderRead)]);
+        self.transition_textures(&[transition(TextureUse::CopyDst, TextureUse::AnyShaderRead)]);
     }
 
     /// Begins the pass `desc` describes, with the viewport and scissor

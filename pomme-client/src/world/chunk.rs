@@ -486,6 +486,8 @@ pub struct ChunkStore {
     grid: ChunkGrid,
     height: u32,
     min_y: i32,
+    /// Whether the dimension has sky light, as the overworld does.
+    pub has_sky: bool,
     pub light_data: std::collections::HashMap<(i32, i32), Arc<ChunkLightData>>,
     pub block_entities: BlockEntities,
 }
@@ -508,6 +510,7 @@ impl ChunkStore {
             grid: ChunkGrid::new(view_distance.max(MAX_VIEW_DISTANCE)),
             height,
             min_y,
+            has_sky: true,
             light_data: std::collections::HashMap::new(),
             block_entities: BlockEntities::default(),
         }

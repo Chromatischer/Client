@@ -239,6 +239,7 @@ fn depth_target(resource: ResourceId, load: Option<Load>) -> DepthTarget {
 /// Appends a pack's graph: its textures, shaders and passes, with
 /// its engine images joined to the frame's of the same name.
 fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
+    b.graph.voxels = pack.voxels;
     let mut ids = Vec::new();
     for resource in &pack.resources {
         let id = match &resource.kind {
@@ -564,11 +565,17 @@ impl PackGraphs {
         }
     }
 
-    /// Whether a frame of size `size` has the pack's textures to make and
-    /// the free GPU memory doesn't fit them.
-    pub fn short_of_memory(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+    /// Whether a frame of size `size` has the pack's textures to make, or
+    /// `window` bytes of its voxel window, and the free GPU memory doesn't
+    /// fit them.
+    pub fn short_of_memory(
+        &self,
+        device: &backend::Device,
+        size: [u32; 2],
+        window: Option<u64>,
+    ) -> bool {
         self.textures
-            .short_of_memory(device, &self.pack, size, size)
+            .short_of_memory(device, &self.pack, size, size, window)
     }
 
     /// Forgets what the pack's textures keep between frames, which the GPU

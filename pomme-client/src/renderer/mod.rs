@@ -22,6 +22,7 @@ mod screenshot;
 pub(crate) mod shader;
 pub(crate) mod shader_tools;
 pub(crate) mod util;
+mod voxels;
 mod watch;
 
 pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 3;
@@ -1431,10 +1432,20 @@ impl Renderer {
     /// buffer, in a single coalesced transfer.
     pub fn upload_chunk_meshes(&mut self, meshes: &[ChunkMeshData]) -> chunk::buffer::ChunkUploads {
         self.chunk_buffers.set_eye(self.camera_render_position());
-        self.chunk_buffers.upload_batch(&self.ctx.device, meshes)
+        let uploads = self.chunk_buffers.upload_batch(&self.ctx.device, meshes);
+        // The rest come again.
+        for voxels in self.packs.voxels_mut() {
+            for mesh in &meshes[..uploads.taken] {
+                voxels.mark_meshed(mesh);
+            }
+        }
+        uploads
     }
 
     pub fn remove_chunk_mesh(&mut self, pos: &ChunkPos) {
+        for voxels in self.packs.voxels_mut() {
+            voxels.mark_unloaded(*pos);
+        }
         self.chunk_buffers.remove(pos);
     }
 
@@ -1851,6 +1862,11 @@ impl Renderer {
         // world frame.
         if let Some(packs::Active::Iris(_)) = self.packs.active() {
             self.packs.invalidate(&self.ctx.device);
+        }
+        // So do native packs' voxel windows, whose materials are of the old
+        // models.
+        for pack in self.packs.natives_mut() {
+            pack.forget_voxels(&self.ctx.device);
         }
         self.entity_renderer
             .reload_armor_assets(&self.ctx.device, resources);
@@ -2635,7 +2651,7 @@ impl Renderer {
         let size = [extent.width, extent.height];
         if drawing
             .as_mut()
-            .is_some_and(|d| d.graphs().short_of_memory(&self.ctx.device, size))
+            .is_some_and(|d| d.short_of_memory(&self.ctx.device, size))
         {
             self.packs.free_textures(&self.ctx.device);
         }
@@ -2650,6 +2666,7 @@ impl Renderer {
         );
         let mut tools = std::mem::take(&mut self.tools);
         let view = self.native_view();
+        let mut failed = None;
         let (shader_frame, iris, executor) = match &mut drawing {
             Some(
                 Taken::ClassView(pack)
@@ -2658,8 +2675,30 @@ impl Renderer {
                     ..
                 }),
             ) => {
+                let voxels = match &mode {
+                    RenderMode::World {
+                        block_render,
+                        shadows,
+                        ..
+                    } => pack.update_voxels(
+                        &self.ctx.device,
+                        &encoder,
+                        frame,
+                        &native::VoxelSource {
+                            view: *block_render,
+                            atlas: &self.atlas,
+                            chunks: shadows.chunks,
+                            eye: self.camera_render_position(),
+                        },
+                    ),
+                    RenderMode::MainMenu { .. } => Ok(None),
+                };
+                let voxels = voxels.unwrap_or_else(|e| {
+                    failed = Some(e);
+                    None
+                });
                 let moment = self.packs.clock.frame(std::time::Instant::now());
-                let shader_frame = pack.frame(frame, size, moment, view);
+                let shader_frame = pack.frame(frame, size, moment, view, voxels);
                 (Some(shader_frame), None, pack.graphs().get(shape))
             }
             Some(Taken::Pack(Drawing {
@@ -2672,8 +2711,9 @@ impl Renderer {
             ),
             None => (None, None, graphs.get(shape)),
         };
-        let recorded = match executor {
-            Some((executor, textures)) => {
+        let recorded = match (failed, executor) {
+            (Some(e), _) => Err(e),
+            (None, Some((executor, textures))) => {
                 let mut hooks = frame::VanillaFrame::new(
                     self,
                     &mode,
@@ -2704,14 +2744,10 @@ impl Renderer {
                 }
                 recorded
             }
-            None => Err(format!("no frame graph has shape {shape:?}")),
+            (None, None) => Err(format!("no frame graph has shape {shape:?}")),
         };
         self.vanilla_graphs = graphs;
         self.tools = tools;
-        if let Some(drawing) = drawing {
-            // One that failed draws no further frame.
-            self.packs.restore(&self.ctx.device, drawing, &recorded);
-        }
 
         if recorded.is_ok() {
             // The image is ready to present; grab it first if F2 was pressed.
@@ -2742,7 +2778,12 @@ impl Renderer {
         let t_present = std::time::Instant::now();
         let presented =
             self.frames
-                .submit_and_present(encoder, &self.ctx, &self.swapchain, image_index)?;
+                .submit_and_present(encoder, &self.ctx, &self.swapchain, image_index);
+        if let Some(drawing) = drawing {
+            // One that failed draws no further frame.
+            self.packs.restore(&self.ctx.device, drawing, &recorded);
+        }
+        let presented = presented?;
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(frame);
             self.timed_passes[frame] = self.time_passes;

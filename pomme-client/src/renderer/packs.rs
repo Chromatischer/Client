@@ -40,6 +40,7 @@ use super::native::NativePack;
 use super::pack_cache::CacheFile;
 use super::pipelines::shaderpack::{CANCELLED, PackPrograms, PackRenderer};
 use super::rhi::backend;
+use super::voxels::VoxelWorld;
 use super::watch::Watcher;
 use crate::shaderpack::ShaderPack;
 use crate::shaderpack::block_ids::PackBlockIds;
@@ -294,17 +295,19 @@ pub(super) enum Taken {
 }
 
 impl Taken {
-    pub fn graphs(&mut self) -> &mut PackGraphs {
+    /// Whether a frame of size `size` has something of the pack's to make
+    /// that the free GPU memory doesn't fit.
+    pub fn short_of_memory(&self, device: &backend::Device, size: [u32; 2]) -> bool {
         match self {
             Self::Pack(Drawing {
                 pack: Active::Iris(pack),
                 ..
-            }) => &mut pack.graphs,
+            }) => pack.graphs.short_of_memory(device, size, None),
             Self::Pack(Drawing {
                 pack: Active::Native(pack),
                 ..
             })
-            | Self::ClassView(pack) => pack.graphs(),
+            | Self::ClassView(pack) => pack.short_of_memory(device, size),
         }
     }
 }
@@ -403,9 +406,11 @@ impl Packs {
     }
 
     /// Gives back the pack [`Self::take_drawing`] took and drew a frame
-    /// with, or failed to. A pack built again that drew frees the build
-    /// before; one that failed gives its place back to it, and only without
-    /// one does the next frame draw vanilla.
+    /// with, or failed to, once the frame is submitted: also a failed one's
+    /// commands may use what the pack has, such as its voxel window's copies. A
+    /// pack built again that drew frees the build before; one that failed gives
+    /// its place back to it, and only without one does the next frame draw
+    /// vanilla.
     pub fn restore(
         &mut self,
         device: &backend::Device,
@@ -445,7 +450,13 @@ impl Packs {
         packs.chain(class_view)
     }
 
-    /// Frees the textures of every native pack but the one
+    /// Every native pack's voxel window, to tell of changes in the world:
+    /// also of one that waits under the class view or for its new build.
+    pub fn voxels_mut(&mut self) -> impl Iterator<Item = &mut VoxelWorld> {
+        self.natives_mut().filter_map(NativePack::voxels_mut)
+    }
+
+    /// Frees the textures and voxel windows of every native pack but the one
     /// [`Self::take_drawing`] took, which is short of memory for its own:
     /// the pack under the class view's, the class view's, and those of the
     /// build an edited pack's new one takes over from. Each makes its again
@@ -454,8 +465,7 @@ impl Packs {
     pub fn free_textures(&mut self, device: &backend::Device) {
         let mut idle = self
             .natives_mut()
-            .map(|pack| pack.graphs())
-            .filter(|graphs| graphs.has_textures())
+            .filter(|pack| pack.holds_memory())
             .peekable();
         if idle.peek().is_none() {
             return;
@@ -463,8 +473,8 @@ impl Packs {
         tracing::info!("Short of GPU memory: freeing the shader packs' other textures");
         // Frames in flight may still use them.
         device.wait_idle();
-        for graphs in idle {
-            graphs.free_textures(device);
+        for pack in idle {
+            pack.free_memory(device);
         }
     }
 

@@ -1,0 +1,5 @@
+error[E0703]: a voxel window of 512 × 512 × 512 blocks holds 134217728 voxels; at most 67108864 are allowed
+ --> pomme-shader.toml:7:10
+  |
+7 | voxels = [512, 512, 512]
+  |          ^^^^^^^^^^^^^^^

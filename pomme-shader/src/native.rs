@@ -52,10 +52,18 @@ const MAX_PROGRAMS: usize = 128;
 const MAX_SELECTORS: usize = 32;
 const MAX_DRAWS: usize = 256;
 /// The most textures a pass may sample and write: the sampled images and
-/// storage images every Vulkan device binds per stage. A geometry pass's
-/// classes sample their own too ([`Class::engine_images`]).
+/// storage images every Vulkan device binds per stage. The engine's own
+/// images in the stage count too: a geometry pass's classes'
+/// ([`Class::engine_images`]), and the voxel window's in other passes
+/// ([`EngineBinding::images`]).
 pub const MAX_READS: usize = 16;
 const MAX_WRITES: usize = 4;
+/// The voxel window's size along an axis is a multiple of `VOXEL_STEP`,
+/// four sections, and at most `MAX_VOXEL_AXIS`; all of it holds at most
+/// `MAX_VOXELS`, which take 256 MiB.
+const VOXEL_STEP: i64 = 64;
+const MAX_VOXEL_AXIS: i64 = 512;
+const MAX_VOXELS: u32 = 64 << 20;
 /// Tokens in one size expression. This bounds the expression tree's depth,
 /// nested parentheses or a long flat product alike, so parsing, evaluating
 /// or dropping it can't overflow the stack.
@@ -142,6 +150,7 @@ fn read(source: &dyn PackSource, diagnostics: &mut Vec<Diagnostic>) -> Option<Pa
         manifest: &manifest,
         graph: FrameGraph {
             label: manifest.id.value.clone(),
+            voxels: manifest.voxels,
             ..FrameGraph::default()
         },
         ids: BTreeMap::new(),
@@ -293,6 +302,8 @@ struct Manifest {
     id: Spanned<String>,
     name: Spanned<String>,
     version: Spanned<String>,
+    /// `[engine] voxels`: the voxel window's size.
+    voxels: Option<[u32; 3]>,
     resources: Vec<ResourceDecl>,
     programs: Vec<ProgramDecl>,
     passes: Vec<PassDecl>,
@@ -300,12 +311,11 @@ struct Manifest {
 
 /// Keys of the native format this engine doesn't read yet, with what
 /// brings them.
-const LATER: [(&str, &str); 12] = [
+const LATER: [(&str, &str); 11] = [
     ("options", "pack options"),
     ("ui", "pack options"),
     ("views", "shadow views"),
     ("undrawn", "warnings for undrawn geometry"),
-    ("engine", "engine settings"),
     ("materials", "material tables"),
     ("blend", "blend overrides"),
     ("features", "device features"),
@@ -378,6 +388,7 @@ impl Manifest {
             "name",
             "version",
             "catalog",
+            "engine",
             "resources",
             "programs",
             "pass",
@@ -437,6 +448,13 @@ impl Manifest {
             );
         }
 
+        let voxels = root
+            .get("engine")
+            .and_then(|node| r.table(node, "`engine`", &all))
+            .and_then(|t| {
+                later_keys(r, &t, &["voxels"]);
+                read_voxels(r, t.get("voxels")?, &t.span)
+            });
         let resources = match root.get("resources") {
             Some(node) => r
                 .table(node, "`resources`", &all)
@@ -513,6 +531,7 @@ impl Manifest {
             id: id?,
             name: name?,
             version: version?,
+            voxels,
             resources,
             programs,
             passes,
@@ -549,6 +568,48 @@ fn later_keys(r: &mut Reader, table: &Tbl, allowed: &[&str]) {
         };
         r.push(d);
     }
+}
+
+/// `[engine] voxels`: the voxel window's size in blocks.
+fn read_voxels(r: &mut Reader, node: Node, fallback: &Range<usize>) -> Option<[u32; 3]> {
+    let at = r.range(node, fallback);
+    let axes: Vec<Option<i64>> = node
+        .as_array()
+        .unwrap_or_default()
+        .into_iter()
+        .map(Node::as_integer)
+        .collect();
+    let fits = |v: i64| v % VOXEL_STEP == 0 && (VOXEL_STEP..=MAX_VOXEL_AXIS).contains(&v);
+    let [Some(x), Some(y), Some(z)] = axes[..] else {
+        r.invalid(
+            &at,
+            "`voxels` must be the voxel window's size in blocks, such as `[256, 256, 256]`",
+        );
+        return None;
+    };
+    if ![x, y, z].into_iter().all(fits) {
+        r.invalid(
+            &at,
+            &format!(
+                "each size in `voxels` must be a multiple of {VOXEL_STEP} from {VOXEL_STEP} to {MAX_VOXEL_AXIS}"
+            ),
+        );
+        return None;
+    }
+    // In range: the axes fit `u32` and their product, at most 2^27, too.
+    let size = [x, y, z].map(|v| v as u32);
+    let count: u32 = size.iter().product();
+    if count > MAX_VOXELS {
+        r.push(
+            Diagnostic::new(
+                "E0703",
+                format!("a voxel window of {x} × {y} × {z} blocks holds {count} voxels; at most {MAX_VOXELS} are allowed"),
+            )
+            .at(r.span(at)),
+        );
+        return None;
+    }
+    Some(size)
 }
 
 fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
@@ -1634,6 +1695,10 @@ impl Lowering<'_> {
                 else {
                     return;
                 };
+                let own = EngineBinding::images(self.manifest.voxels.is_some());
+                if !self.images_fit(decl, own, || "the voxel window".to_owned()) {
+                    return;
+                }
                 let bindings = self.bindings(decl, &reads, &writes);
                 let Some((module, bindings)) = bindings else {
                     return;
@@ -1845,28 +1910,10 @@ impl Lowering<'_> {
                 }
             }
         }
-        // Each stage samples the pass's reads and its class's own images.
-        let reads = decl.reads.len();
         for &class in &out {
-            for stage in [Stage::Vertex, Stage::Fragment] {
-                let own = class.engine_images(stage);
-                if reads + own > MAX_READS {
-                    let stage = if stage == Stage::Vertex {
-                        "vertex"
-                    } else {
-                        "fragment"
-                    };
-                    self.diagnostics.push(
-                        Diagnostic::new(
-                            "E0703",
-                            format!(
-                                "pass `{}` reads {reads} textures, and the {stage} stage of class `{}` samples {own} of its own; a stage samples at most {MAX_READS}",
-                                decl.label(),
-                                class.name()
-                            ),
-                        )
-                        .at(self.span(&decl.span)),
-                    );
+            for (stage, name) in [(Stage::Vertex, "vertex"), (Stage::Fragment, "fragment")] {
+                let whose = || format!("the {name} stage of class `{}`", class.name());
+                if !self.images_fit(decl, class.engine_images(stage), whose) {
                     return None;
                 }
             }
@@ -1894,6 +1941,22 @@ impl Lowering<'_> {
             return None;
         }
         ok.then_some(out)
+    }
+
+    /// Whether a stage of pass `decl` can sample the pass's reads and `own`
+    /// images of the engine's, which `whose` samples; E0703 if not.
+    fn images_fit(&mut self, decl: &PassDecl, own: usize, whose: impl Fn() -> String) -> bool {
+        let reads = decl.reads.len();
+        let fit = reads + own <= MAX_READS;
+        if !fit {
+            let message = format!(
+                "pass `{}` reads {reads} textures, and {} samples {own} of its own; a stage samples at most {MAX_READS}",
+                decl.label(),
+                whose()
+            );
+            self.err("E0703", message, &decl.span);
+        }
+        fit
     }
 
     /// The stages of each class geometry pass `decl` draws: the engine's
@@ -1973,6 +2036,7 @@ impl Lowering<'_> {
             pass: decl.label(),
             resources: &resources,
             geometry: true,
+            voxels: self.manifest.voxels.is_some(),
         };
         let mut composer = Composer::new(&library, at.clone());
         composer.root(&program.module.value, module_at)?;
@@ -2346,6 +2410,7 @@ impl Lowering<'_> {
             pass: decl.label(),
             resources: &resources,
             geometry: false,
+            voxels: self.manifest.voxels.is_some(),
         };
         let mut composer = Composer::new(&library, at.clone());
         let module_at = Some(self.span(&module.span));
@@ -2522,6 +2587,7 @@ fn engine_shader(
         pass: &label,
         resources: &resources,
         geometry: false,
+        voxels: false,
     };
     let mut composer = Composer::new(&library, None);
     let compiled = composer

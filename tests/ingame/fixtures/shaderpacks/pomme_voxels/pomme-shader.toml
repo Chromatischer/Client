@@ -1,0 +1,64 @@
+# Shows the voxel window beside the world it holds: the left third is the
+# frame as vanilla drew it, the middle the same view marched through the
+# voxels and lit by a sky they shadow, one ray per pixel and frame averaged
+# over time, and the right whether both agree: green where a ray hits what
+# the depth has, blue where both miss, yellow where only vanilla drew
+# something, or something nearer (grass, entities, colored glass, what is
+# past the window), red where only the voxels have something or have it
+# nearer, and magenta where skipping empty boxes finds
+# something else than visiting every voxel. The bar at the bottom fills as
+# the window does.
+format = 1
+id = "pomme_voxels"
+name = "Pomme voxels test"
+version = "0.1.0"
+catalog = "1.0"
+
+[engine]
+voxels = [256, 256, 256]
+
+[resources.hits]
+kind = "texture"
+format = "rgba32float"
+size = "screen"
+history = true
+
+[resources.light]
+kind = "texture"
+format = "rgba16float"
+size = "screen"
+history = true
+
+[resources.image]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[[pass]]
+name = "trace"
+kind = "compute"
+module = "src/trace.wgsl"
+entry = "trace"
+writes = ["hits"]
+dispatch = { invocations = "hits" }
+
+[[pass]]
+name = "light"
+kind = "compute"
+module = "src/light.wgsl"
+entry = "gather"
+reads = ["hits", "hits.previous", "light.previous"]
+writes = ["light"]
+dispatch = { invocations = "light" }
+
+[[pass]]
+name = "show"
+kind = "fullscreen"
+module = "src/show.wgsl"
+entry = "show"
+reads = ["pomme:scene", "pomme:depth", "hits", "light"]
+color = ["image"]
+
+[[pass]]
+kind = "present"
+source = "image"

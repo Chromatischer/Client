@@ -12,7 +12,7 @@ use crate::classes::{Class, Source};
 pub const VERSION: &str = "1.0";
 
 /// The modules packs may import.
-const MODULES: [(&str, &str); 7] = [
+const MODULES: [(&str, &str); 9] = [
     ("pomme::frame", include_str!("frame.wgsl")),
     ("pomme::samplers", include_str!("samplers.wgsl")),
     ("pomme::color", include_str!("color.wgsl")),
@@ -20,18 +20,27 @@ const MODULES: [(&str, &str); 7] = [
     ("pomme::pass", include_str!("pass.wgsl")),
     ("pomme::view", include_str!("view.wgsl")),
     ("pomme::geometry", include_str!("geometry.wgsl")),
+    ("pomme::voxels", include_str!("voxels.wgsl")),
+    ("pomme::textures", include_str!("textures.wgsl")),
 ];
 
 /// Whether a shader of a geometry pass, or of another pass if not
 /// `geometry`, may import catalog module `name`: the full-screen input and
-/// the pass constants belong to full-screen and compute passes, the
-/// geometry classes' types and bindings to geometry passes.
+/// the pass constants belong to full-screen and compute passes, as does the
+/// voxel window, and the geometry classes' types and bindings to geometry
+/// passes.
 pub fn available(name: &str, geometry: bool) -> bool {
     match name {
-        "pomme::fullscreen" | "pomme::pass" => !geometry,
+        "pomme::fullscreen" | "pomme::pass" | "pomme::voxels" | "pomme::textures" => !geometry,
         "pomme::geometry" => geometry,
         _ => true,
     }
+}
+
+/// Whether catalog module `name` is only there for packs that ask for the
+/// voxel window.
+pub fn needs_voxels(name: &str) -> bool {
+    matches!(name, "pomme::voxels" | "pomme::textures")
 }
 
 /// The source of catalog module `name`.
@@ -186,6 +195,29 @@ impl Frame {
     }
 }
 
+/// `pomme::voxels::VoxelWindow` as the engine fills its uniform buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoxelWindow {
+    pub origin: [i32; 3],
+    pub pending: u32,
+}
+
+impl VoxelWindow {
+    /// Bytes of the uniform block.
+    pub const SIZE: usize = 16;
+
+    /// The uniform block's bytes.
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let [x, y, z] = self.origin.map(|v| v as u32);
+        let mut out = [0; Self::SIZE];
+        let words = [x, y, z, self.pending];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+        out
+    }
+}
+
 /// `pomme::pass::PassConstants`' bytes for a target of `size` texels.
 pub fn pass_constants(size: [u32; 2]) -> [u8; 16] {
     let [w, h] = size.map(|v| v.max(1) as f32);
@@ -251,6 +283,19 @@ mod tests {
         assert_eq!(bytes[144..148], (-3i32).to_le_bytes());
         assert_eq!(bytes[156..160], 2.0f32.to_le_bytes());
         assert_eq!(bytes[232..236], 3.0f32.to_le_bytes());
+    }
+
+    /// The engine writes `VoxelWindow` where naga lays the WGSL struct out.
+    #[test]
+    fn the_voxel_window_block_matches_its_wgsl() {
+        let source = include_str!("voxels.wgsl")
+            .replace("#import pomme::view::view", include_str!("view.wgsl"));
+        let (offsets, size) = layout(&source, "VoxelWindow");
+        assert_eq!(size, VoxelWindow::SIZE);
+        assert_eq!(
+            offsets,
+            [("origin".to_owned(), 0), ("pending".to_owned(), 12)]
+        );
     }
 
     /// A still point keeps its place in the last frame while the eye moves,

@@ -17,10 +17,11 @@ use pomme_shader::ir::{
 use super::textures::{Textures, texture_format};
 use crate::renderer::pipelines::shaderpack::PackBinding;
 use crate::renderer::rhi::{self, backend};
+use crate::renderer::voxels::{self, VoxelFrame};
 use crate::renderer::{MAX_FRAMES_IN_FLIGHT, geometry, util};
 
 /// What shader passes read about the frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ShaderFrame {
     /// The frame in flight, whose uniform buffer this frame writes.
     pub in_flight: usize,
@@ -32,6 +33,8 @@ pub struct ShaderFrame {
     pub index: u32,
     /// The camera geometry passes draw from.
     pub view: catalog::View,
+    /// The voxel window, for a graph that asks for one.
+    pub voxels: Option<VoxelFrame>,
 }
 
 impl ShaderFrame {
@@ -46,6 +49,7 @@ impl ShaderFrame {
             delta: 0.0,
             index: 0,
             view,
+            voxels: None,
         }
     }
 }
@@ -112,13 +116,27 @@ enum Pipeline {
     Compute(backend::ComputePipeline),
 }
 
-/// Group 0, the engine's values: the frame's and the view's uniform buffer
-/// per frame in flight, and the catalog's samplers.
+/// Group 0, the engine's values: per frame in flight, and the catalog's
+/// samplers.
 struct EngineGroup {
-    buffers: Vec<backend::Buffer>,
-    views: Vec<backend::Buffer>,
-    groups: Vec<backend::BindGroup>,
+    layout: backend::BindGroupLayout,
+    /// The layout geometry passes have instead, if any do.
+    geometry_layout: Option<backend::BindGroupLayout>,
+    frames: Vec<EngineFrame>,
     samplers: Vec<backend::Sampler>,
+}
+
+/// What group 0 has for one frame in flight: the uniform buffers of the
+/// frame, the view and the voxel window if the graph has one, and the group
+/// over them, made with the window's textures and buffers.
+struct EngineFrame {
+    frame: backend::Buffer,
+    view: backend::Buffer,
+    window: Option<backend::Buffer>,
+    group: Option<(Option<voxels::Bindings>, backend::BindGroup)>,
+    /// The group without the voxel window, for geometry passes, over
+    /// [`EngineGroup::geometry_layout`].
+    geometry: Option<backend::BindGroup>,
 }
 
 /// A geometry pass's GPU objects: group 1, its reads, and a pipeline per
@@ -165,6 +183,11 @@ pub struct Gpu {
     /// Group 0's layout, which every shader pass's pipeline layout starts
     /// with.
     engine_layout: Option<backend::BindGroupLayout>,
+    /// Geometry passes' in a graph with a voxel window. They can't import
+    /// `pomme::voxels`, and with what the engine's draws bind, the window
+    /// would be more storage buffers and textures than every Vulkan device
+    /// binds.
+    geometry_layout: Option<backend::BindGroupLayout>,
     engine: Option<EngineGroup>,
     /// Per IR pass, its GPU objects if it runs a shader.
     passes: Vec<Option<ShaderPass>>,
@@ -199,7 +222,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let engine = *self
             .engine_layout
-            .get_or_insert_with(|| EngineGroup::layout(device));
+            .get_or_insert_with(|| EngineGroup::layout(device, graph.voxels.is_some()));
         self.passes.resize_with(graph.passes.len(), || None);
         for (index, pass) in graph.passes.iter().enumerate() {
             if self.passes[index].is_some() {
@@ -228,6 +251,13 @@ impl Gpu {
             let sources = self
                 .sources
                 .get_or_insert_with(|| SourceLayouts::new(device));
+            let engine = if graph.voxels.is_some() {
+                *self
+                    .geometry_layout
+                    .get_or_insert_with(|| EngineGroup::layout(device, false))
+            } else {
+                engine
+            };
             let made =
                 GeometryPass::new(device, cache, engine, sources, graph, pass, formats, cancel)
                     .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
@@ -304,6 +334,8 @@ impl Gpu {
             None => self.engine.insert(EngineGroup::new(
                 device,
                 self.engine_layout.expect("made with the pipelines"),
+                self.geometry_layout,
+                graph.voxels.is_some(),
             )?),
         };
         let values = catalog::Frame {
@@ -313,8 +345,7 @@ impl Gpu {
             delta: frame.delta,
             index: frame.index,
         };
-        engine.buffers[frame.in_flight].write(&values.to_bytes());
-        engine.views[frame.in_flight].write(&frame.view.to_bytes());
+        engine.prepare(device, frame, &values)?;
         if let Some(sources) = &self.sources
             && self.empty_group.is_none()
         {
@@ -395,13 +426,16 @@ impl Gpu {
         let Some(group) = pass.group.get(self.turn) else {
             return Vec::new();
         };
+        let Some(values) = engine.geometry_group(in_flight) else {
+            return Vec::new();
+        };
         pass.draws
             .iter()
             .map(|d| {
                 let binding = PackBinding {
                     pipeline: d.pipeline,
                     variant: d.variant,
-                    sets: [engine.groups[in_flight], group, empty],
+                    sets: [values, group, empty],
                 };
                 (d.class, binding)
             })
@@ -432,12 +466,15 @@ impl Gpu {
         let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
             return;
         };
-        let (Pipeline::Render(pipeline), Some(group)) = (&pass.pipeline, pass.group.get(self.turn))
-        else {
+        let (Pipeline::Render(pipeline), Some(values), Some(group)) = (
+            &pass.pipeline,
+            engine.group(in_flight),
+            pass.group.get(self.turn),
+        ) else {
             return;
         };
         render.set_pipeline(pipeline);
-        render.set_bind_groups(0, &[engine.groups[in_flight], group]);
+        render.set_bind_groups(0, &[values, group]);
         render.set_push_constants(
             rhi::ShaderStages::FRAGMENT,
             0,
@@ -459,9 +496,11 @@ impl Gpu {
         let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
             return;
         };
-        let (Pipeline::Compute(pipeline), Some(group)) =
-            (&pass.pipeline, pass.group.get(self.turn))
-        else {
+        let (Pipeline::Compute(pipeline), Some(values), Some(group)) = (
+            &pass.pipeline,
+            engine.group(frame.in_flight),
+            pass.group.get(self.turn),
+        ) else {
             return;
         };
         let Some(counts) = dispatch_counts(graph, index, frame) else {
@@ -469,7 +508,7 @@ impl Gpu {
         };
         encoder.dispatch_groups(
             pipeline,
-            &[engine.groups[frame.in_flight], group],
+            &[values, group],
             &catalog::pass_constants(target),
             counts,
         );
@@ -495,7 +534,10 @@ impl Gpu {
         if let Some(engine) = self.engine.take() {
             engine.destroy(device);
         }
-        if let Some(layout) = self.engine_layout.take() {
+        for layout in [self.engine_layout.take(), self.geometry_layout.take()]
+            .into_iter()
+            .flatten()
+        {
             layout.destroy(device);
         }
     }
@@ -567,34 +609,52 @@ fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
     [w, h, 1.0 / w, 1.0 / h]
 }
 
+/// Group 0's entries, [`EngineBinding`]s at their numbers, those of the
+/// voxel window only if `voxels`: they are the last ones.
+fn engine_entries(voxels: bool) -> Vec<rhi::BindGroupLayoutEntry> {
+    use rhi::BindGroupLayoutEntry as Entry;
+    let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
+    // Geometry passes can't import `pomme::voxels`.
+    let traced = rhi::ShaderStages::FRAGMENT | rhi::ShaderStages::COMPUTE;
+    EngineBinding::ALL
+        .iter()
+        .filter(|b| voxels || !b.needs_voxels())
+        .map(|b| match b {
+            EngineBinding::Frame | EngineBinding::View => Entry::uniform(all),
+            EngineBinding::LinearClamp
+            | EngineBinding::NearestClamp
+            | EngineBinding::LinearRepeat
+            | EngineBinding::NearestRepeat => Entry::sampler(all),
+            EngineBinding::Voxels | EngineBinding::BlocksAlbedo => Entry::texture(traced),
+            EngineBinding::VoxelSlots | EngineBinding::VoxelMaterials | EngineBinding::Sprites => {
+                Entry::storage(traced)
+            }
+            EngineBinding::VoxelWindow => Entry::uniform(traced),
+        })
+        .collect()
+}
+
 impl EngineGroup {
-    fn layout(device: &backend::Device) -> backend::BindGroupLayout {
-        backend::create_bind_group_layout(device, &Self::entries())
+    fn layout(device: &backend::Device, voxels: bool) -> backend::BindGroupLayout {
+        backend::create_bind_group_layout(device, &engine_entries(voxels))
     }
 
-    fn entries() -> Vec<rhi::BindGroupLayoutEntry> {
-        let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
-        EngineBinding::ALL
-            .iter()
-            .map(|b| match b {
-                EngineBinding::Frame | EngineBinding::View => {
-                    rhi::BindGroupLayoutEntry::uniform(all)
-                }
-                _ => rhi::BindGroupLayoutEntry::sampler(all),
-            })
-            .collect()
-    }
-
-    /// The group over `layout`, [`Self::layout`]'s.
-    fn new(device: &backend::Device, layout: backend::BindGroupLayout) -> Result<Self, String> {
+    /// The buffers and samplers of groups over `layout`, [`Self::layout`]'s
+    /// for `voxels`, and over `geometry_layout`, that without them.
+    fn new(
+        device: &backend::Device,
+        layout: backend::BindGroupLayout,
+        geometry_layout: Option<backend::BindGroupLayout>,
+        voxels: bool,
+    ) -> Result<Self, String> {
         // Filled as it is made, so a failure frees what was made.
         let mut group = Self {
-            buffers: Vec::new(),
-            views: Vec::new(),
-            groups: Vec::new(),
+            layout,
+            geometry_layout,
+            frames: Vec::new(),
             samplers: Vec::new(),
         };
-        match group.fill(device, layout) {
+        match group.fill(device, voxels) {
             Ok(()) => Ok(group),
             Err(e) => {
                 group.destroy(device);
@@ -603,31 +663,112 @@ impl EngineGroup {
         }
     }
 
-    fn fill(
-        &mut self,
-        device: &backend::Device,
-        layout: backend::BindGroupLayout,
-    ) -> Result<(), String> {
-        for binding in &EngineBinding::ALL[1..5] {
-            // Every mip a texture has: linear ones blend between them,
-            // nearest ones take the nearest.
-            let desc = match binding {
-                EngineBinding::LinearClamp => rhi::SamplerDesc::LINEAR.with_mips(16),
-                EngineBinding::LinearRepeat => rhi::SamplerDesc::LINEAR_REPEAT.with_mips(16),
-                EngineBinding::NearestClamp => rhi::SamplerDesc {
-                    lod_max_clamp: 16.0,
-                    ..rhi::SamplerDesc::NEAREST
-                },
-                EngineBinding::NearestRepeat | EngineBinding::Frame | EngineBinding::View => {
-                    rhi::SamplerDesc {
-                        lod_max_clamp: 16.0,
-                        ..rhi::SamplerDesc::NEAREST_REPEAT
-                    }
-                }
-            };
+    fn fill(&mut self, device: &backend::Device, voxels: bool) -> Result<(), String> {
+        // Every mip a texture has: linear ones blend between them, nearest
+        // ones take the nearest.
+        let nearest = |desc| rhi::SamplerDesc {
+            lod_max_clamp: 16.0,
+            ..desc
+        };
+        // In `EngineBinding`'s order.
+        for desc in [
+            rhi::SamplerDesc::LINEAR.with_mips(16),
+            nearest(rhi::SamplerDesc::NEAREST),
+            rhi::SamplerDesc::LINEAR_REPEAT.with_mips(16),
+            nearest(rhi::SamplerDesc::NEAREST_REPEAT),
+        ] {
             self.samplers
                 .push(backend::try_create_sampler(device, &desc)?);
         }
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            self.frames.push(EngineFrame::new(device, voxels)?);
+        }
+        Ok(())
+    }
+
+    /// Writes `frame`'s values, and makes its group if it isn't made over
+    /// this voxel window. The frame's fence has been waited for, so nothing
+    /// reads the group it replaces.
+    fn prepare(
+        &mut self,
+        device: &backend::Device,
+        frame: &ShaderFrame,
+        values: &catalog::Frame,
+    ) -> Result<(), String> {
+        let slot = &mut self.frames[frame.in_flight];
+        slot.frame.write(&values.to_bytes());
+        slot.view.write(&frame.view.to_bytes());
+        if let Some(window) = &mut slot.window {
+            let Some(voxels) = &frame.voxels else {
+                return Err("the frame has no voxel window".to_owned());
+            };
+            window.write(&voxels.window.to_bytes());
+        }
+        let voxels = slot.window.as_ref().and(frame.voxels).map(|v| v.bindings);
+        if slot.group.as_ref().is_some_and(|(over, _)| *over == voxels) {
+            return Ok(());
+        }
+        if let Some((_, old)) = slot.group.take() {
+            old.destroy(device);
+        }
+        use backend::BindingResource as R;
+        let [linear_clamp, nearest_clamp, linear_repeat, nearest_repeat] =
+            std::array::from_fn(|i| R::Sampler(self.samplers[i]));
+        // In `EngineBinding`'s order.
+        let mut resources = vec![
+            R::uniform(&slot.frame, catalog::Frame::SIZE as u64),
+            linear_clamp,
+            nearest_clamp,
+            linear_repeat,
+            nearest_repeat,
+            R::uniform(&slot.view, catalog::View::SIZE as u64),
+        ];
+        if let Some(layout) = self.geometry_layout
+            && slot.geometry.is_none()
+        {
+            let bindings: Vec<(u32, R)> = (0..).zip(resources.iter().copied()).collect();
+            slot.geometry = Some(device.create_bind_group(layout, &bindings));
+        }
+        if let (Some(v), Some(window)) = (voxels, &slot.window) {
+            resources.extend([
+                v.voxels,
+                v.slots,
+                v.materials,
+                R::uniform(window, catalog::VoxelWindow::SIZE as u64),
+                v.blocks_albedo,
+                v.sprites,
+            ]);
+        }
+        let bindings: Vec<(u32, R)> = (0..).zip(resources).collect();
+        slot.group = Some((voxels, device.create_bind_group(self.layout, &bindings)));
+        Ok(())
+    }
+
+    /// The group frame `in_flight` last prepared.
+    fn group(&self, in_flight: usize) -> Option<backend::BindGroup> {
+        self.frames[in_flight].group.map(|(_, group)| group)
+    }
+
+    /// The same for geometry passes.
+    fn geometry_group(&self, in_flight: usize) -> Option<backend::BindGroup> {
+        match self.geometry_layout {
+            Some(_) => self.frames[in_flight].geometry,
+            None => self.group(in_flight),
+        }
+    }
+
+    fn destroy(self, device: &backend::Device) {
+        for frame in self.frames {
+            frame.destroy(device);
+        }
+        for sampler in self.samplers {
+            sampler.destroy(device);
+        }
+    }
+}
+
+impl EngineFrame {
+    fn new(device: &backend::Device, voxels: bool) -> Result<Self, String> {
         let uniform = |label, size: usize| {
             backend::Buffer::try_new(
                 device,
@@ -637,43 +778,48 @@ impl EngineGroup {
                 rhi::MemoryLocation::Host,
             )
         };
-        for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            self.buffers
-                .push(uniform("pack frame", catalog::Frame::SIZE)?);
-            self.views.push(uniform("pack view", catalog::View::SIZE)?);
-            let (Some(buffer), Some(view)) = (self.buffers.last(), self.views.last()) else {
-                continue;
-            };
-            let bindings: Vec<(u32, backend::BindingResource)> = std::iter::once(
-                backend::BindingResource::uniform(buffer, catalog::Frame::SIZE as u64),
-            )
-            .chain(
-                self.samplers
-                    .iter()
-                    .map(|s| backend::BindingResource::Sampler(*s)),
-            )
-            .chain([backend::BindingResource::uniform(
-                view,
-                catalog::View::SIZE as u64,
-            )])
-            .enumerate()
-            .map(|(i, r)| (i as u32, r))
-            .collect();
-            self.groups
-                .push(device.create_bind_group(layout, &bindings));
+        let mut made = Vec::new();
+        for (label, size) in [
+            ("pack frame", catalog::Frame::SIZE),
+            ("pack view", catalog::View::SIZE),
+            ("pack voxel window", catalog::VoxelWindow::SIZE),
+        ]
+        .into_iter()
+        .take(if voxels { 3 } else { 2 })
+        {
+            match uniform(label, size) {
+                Ok(buffer) => made.push(buffer),
+                Err(e) => {
+                    for buffer in made {
+                        buffer.destroy(device);
+                    }
+                    return Err(e);
+                }
+            }
         }
-        Ok(())
+        let window = made.drain(2..).next();
+        let view = made.remove(1);
+        Ok(Self {
+            frame: made.remove(0),
+            view,
+            window,
+            group: None,
+            geometry: None,
+        })
     }
 
     fn destroy(self, device: &backend::Device) {
-        for group in self.groups {
+        for group in [self.group.map(|(_, group)| group), self.geometry]
+            .into_iter()
+            .flatten()
+        {
             group.destroy(device);
         }
-        for buffer in self.buffers.into_iter().chain(self.views) {
+        for buffer in [Some(self.frame), Some(self.view), self.window]
+            .into_iter()
+            .flatten()
+        {
             buffer.destroy(device);
-        }
-        for sampler in self.samplers {
-            sampler.destroy(device);
         }
     }
 }
@@ -1004,6 +1150,43 @@ impl GeometryPass {
 mod tests {
     use super::*;
 
+    /// What every Vulkan device binds per stage at least:
+    /// maxPerStageDescriptor{SampledImages, Samplers, StorageBuffers,
+    /// UniformBuffers, StorageImages}; maxPerStageResources is 128.
+    fn fit(entries: &[rhi::BindGroupLayoutEntry], stage: rhi::ShaderStages) -> bool {
+        use rhi::BindingType as B;
+        let seen = entries.iter().filter(|e| e.visibility.contains(stage));
+        let count = |ty: B| seen.clone().filter(|e| e.ty == ty).count();
+        let limits = [
+            (B::Texture, 16),
+            (B::Sampler, 16),
+            (B::StorageBuffer, 4),
+            (B::UniformBuffer, 12),
+            (B::StorageTexture, 4),
+        ];
+        limits.iter().all(|(ty, max)| count(*ty) <= *max) && seen.clone().count() <= 128
+    }
+
+    /// The same for full-screen and compute passes, whose group 0 has the
+    /// images [`EngineBinding::images`] counts, with a voxel window and
+    /// without.
+    #[test]
+    fn engine_bindings_fit_the_guaranteed_limits() {
+        for voxels in [false, true] {
+            let engine = engine_entries(voxels);
+            let images = engine.iter().filter(|e| e.ty == rhi::BindingType::Texture);
+            assert_eq!(images.count(), EngineBinding::images(voxels));
+            let cap = pomme_shader::native::MAX_READS - EngineBinding::images(voxels);
+            for stage in [rhi::ShaderStages::FRAGMENT, rhi::ShaderStages::COMPUTE] {
+                for reads in [cap, cap + 1] {
+                    let reading = vec![rhi::BindGroupLayoutEntry::texture(stage); reads];
+                    let entries = [&engine[..], &reading].concat();
+                    assert_eq!(fit(&entries, stage), reads == cap, "{reads} reads");
+                }
+            }
+        }
+    }
+
     /// Every class's pipeline binds the engine images `Class::engine_images`
     /// counts, and at the most reads the compiler allows for it stays
     /// within what every Vulkan device binds per stage; one more read
@@ -1013,15 +1196,6 @@ mod tests {
         use pomme_shader::ir::Stage;
         use pomme_shader::native::MAX_READS;
         use rhi::BindingType as B;
-        // maxPerStageDescriptor{SampledImages, Samplers, StorageBuffers,
-        // UniformBuffers, StorageImages}; maxPerStageResources is 128.
-        let limits = [
-            (B::Texture, 16),
-            (B::Sampler, 16),
-            (B::StorageBuffer, 4),
-            (B::UniformBuffer, 12),
-            (B::StorageTexture, 4),
-        ];
         let stages = [
             (Stage::Vertex, rhi::ShaderStages::VERTEX),
             (Stage::Fragment, rhi::ShaderStages::FRAGMENT),
@@ -1049,17 +1223,14 @@ mod tests {
                 .min()
                 .unwrap_or(MAX_READS);
             for reads in [cap, cap + 1] {
-                let entries: Vec<_> = EngineGroup::entries()
+                // Without the voxel window, also in a pack that has one.
+                let entries: Vec<_> = engine_entries(false)
                     .into_iter()
                     .chain(read_entries(reads))
                     .chain(records.iter().copied())
                     .chain(texture.iter().copied())
                     .collect();
-                let fits = stages.iter().all(|(_, flag)| {
-                    let seen = seen(&entries, *flag);
-                    let count = |ty: B| seen.iter().filter(|e| e.ty == ty).count();
-                    limits.iter().all(|(ty, max)| count(*ty) <= *max) && seen.len() <= 128
-                });
+                let fits = stages.iter().all(|(_, flag)| fit(&entries, *flag));
                 assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
             }
         }

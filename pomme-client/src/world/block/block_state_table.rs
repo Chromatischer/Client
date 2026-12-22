@@ -29,6 +29,11 @@ impl BlockStateTable {
         Self { slot, table }
     }
 
+    /// Whether both are the same protocol's table.
+    pub(crate) fn is_same(self, other: Self) -> bool {
+        std::ptr::eq(self.table, other.table)
+    }
+
     #[cfg(test)]
     pub(crate) fn native() -> Self {
         Self::for_protocol(pomme_protocol::version::NATIVE.protocol)

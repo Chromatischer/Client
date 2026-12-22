@@ -670,6 +670,138 @@ fn history_resources_count_twice() {
     assert_eq!(codes(&format!("{many}{DRAW}"), OK), ["E0703"]);
 }
 
+/// The voxel fixture pack: compute and full-screen passes that read the
+/// window, the block materials and the atlas, and history textures.
+#[test]
+fn the_voxel_fixture_pack_builds() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/ingame/fixtures/shaderpacks/pomme_voxels");
+    let source = FolderSource::open(&path).expect("the fixture opens");
+    let pack = native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)));
+    let graph = &pack.graph;
+    assert_eq!(graph.voxels, Some([256, 256, 256]));
+    let PassKind::Compute { shader, .. } = pass(graph, "trace").kind else {
+        panic!("trace is a compute pass");
+    };
+    let engine: Vec<EngineBinding> = graph
+        .shader(shader)
+        .bindings
+        .iter()
+        .filter_map(|b| match b.source {
+            BindingSource::Engine(engine) => Some(engine),
+            _ => None,
+        })
+        .collect();
+    use EngineBinding::*;
+    assert_eq!(
+        engine,
+        [
+            View,
+            Voxels,
+            VoxelSlots,
+            VoxelMaterials,
+            VoxelWindow,
+            BlocksAlbedo,
+            Sprites
+        ]
+    );
+}
+
+/// The window's size is three multiples of 64 up to 512, holding at most
+/// 64 Mi voxels, and leaves two fewer textures for passes to read.
+#[test]
+fn voxel_window_limits_are_checked() {
+    let engine = |voxels: &str| codes(&format!("[engine]\nvoxels = {voxels}\n{DRAW}"), OK);
+    for good in ["[64, 64, 64]", "[512, 256, 512]"] {
+        assert_eq!(engine(good), [""; 0], "{good}");
+    }
+    for bad in [
+        "256",
+        "[256, 256]",
+        "[256, 256, 256, 256]",
+        "[256, 256, \"256\"]",
+        "[0, 64, 64]",
+        "[-64, 64, 64]",
+        "[96, 64, 64]",
+        "[576, 64, 64]",
+        "[9223372036854775807, 64, 64]",
+    ] {
+        assert_eq!(engine(bad), ["E0106"], "{bad}");
+    }
+    assert_eq!(engine("[512, 512, 512]"), ["E0703"]);
+    let reading = |reads: usize| {
+        let names: Vec<String> = (0..reads).map(|i| format!("t{i}")).collect();
+        let textures: String = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "[resources.{n}]\nkind = \"texture\"\nformat = \"r8unorm\"\nsize = [1, 1]\npersistent = true\n"
+                )
+            })
+            .collect();
+        let color = "color = [\"output\"]";
+        let draw = DRAW.replace(color, &format!("reads = {names:?}\n{color}"));
+        codes(
+            &format!("[engine]\nvoxels = [64, 64, 64]\n{textures}{draw}"),
+            OK,
+        )
+    };
+    assert_eq!(reading(14), [""; 0]);
+    assert_eq!(reading(15), ["E0703"]);
+    assert_eq!(reading(17), ["E0703"]);
+    assert_eq!(
+        codes(&format!("[engine]\nshadows = 1\n{DRAW}"), OK),
+        ["E0102"]
+    );
+}
+
+/// `pomme::textures` needs the window as `pomme::voxels` does, and geometry
+/// passes have neither, which is what they are told with or without one.
+#[test]
+fn voxel_modules_are_for_packs_and_passes_that_have_them() {
+    let imports = |module: &str| format!("#import {module}\n{OK}");
+    let refused = |manifest: &str, wgsl: &str| {
+        let source = memory(&[
+            ("pomme-shader.toml", &format!("{HEADER}{manifest}")),
+            ("src/main.wgsl", wgsl),
+        ]);
+        let found = native::build(&source).expect_err("it is refused");
+        assert_eq!(found.iter().map(|d| d.code).collect::<Vec<_>>(), ["E0303"]);
+        native::render(&found, &source)
+    };
+    let text = refused(DRAW, &imports("pomme::textures::sprite_color"));
+    assert!(text.contains("voxels = [256, 256, 256]"), "{text}");
+
+    let geometry = r#"
+[resources.output]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.solid]
+module = "src/main.wgsl"
+surface = "surface"
+
+[[pass]]
+name = "draw"
+kind = "geometry"
+program = "solid"
+draw = ["terrain.opaque"]
+color = ["output"]
+
+[[pass]]
+kind = "present"
+source = "output"
+"#;
+    let surface = "#import pomme::geometry::Surface\n#import pomme::voxels::voxel_kind\n\
+        fn surface(s: Surface) -> @location(0) vec4f { return vec4f(f32(voxel_kind(0u))); }\n";
+    for engine in ["", "[engine]\nvoxels = [64, 64, 64]\n"] {
+        let text = refused(&format!("{engine}{geometry}"), surface);
+        assert!(text.contains("not geometry passes"), "{text}");
+        assert!(!text.contains("help"), "{text}");
+    }
+}
+
 /// The geometry fixture pack: a depth-only geometry pass, geometry passes
 /// into a G-buffer, over the pack's depth and over `pomme:depth`, sampling
 /// the first's depth, then a full-screen pass over the results.

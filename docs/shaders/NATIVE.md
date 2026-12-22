@@ -34,6 +34,9 @@ name = "Example"
 version = "0.1.0"
 catalog = "1.0"              # the `pomme::*` modules the pack is written against
 
+[engine]                     # optional: what the pack asks of the engine
+voxels = [256, 256, 256]     # the blocks around the eye, for `pomme::voxels` (see below)
+
 [resources.bright]           # a texture the pack owns; the name is a WGSL identifier
 kind = "texture"
 format = "rgba16float"       # see the list below
@@ -148,16 +151,89 @@ frame: history and the last camera stay as the pack's own last frame left
 them. `tests/ingame/fixtures/shaderpacks/pomme_history` accumulates a noisy
 image this way.
 
+### The voxel window
+
+`[engine] voxels = [x, y, z]` gives the pack's full-screen and compute
+passes the blocks around the eye, as many along each axis, to march rays
+through. Each size is a multiple of 64 from 64 to 512, and all of it at most
+64 Mi blocks. A block takes four bytes of GPU memory, so 256³ take 64 MiB. A
+pack that doesn't ask pays nothing.
+
+The window is a box of whole 16³ sections with the eye's in its middle. It
+fills nearest first over the frames after the pack starts or the eye moves:
+a worker thread encodes 96 sections at a time, and a frame uploads what is
+done. A changed block or light arrives the same way, some frames after the
+world's own geometry has it. What the window doesn't hold yet reads as air
+under an open sky, and `voxel_window.pending` counts the sections it waits
+for.
+
+`pomme::voxels` works in window positions, in blocks from the window's
+lowest corner; `voxel_position` gives them for eye-relative ones:
+
+```wgsl
+#import pomme::view::unproject
+#import pomme::voxels::{voxel_box, voxel_exit, voxel_inside, voxel_kind, voxel_position, voxel_state, VOXEL_OPAQUE}
+
+/// How far the ray from the eye through `uv` gets before a full block.
+fn distance(uv: vec2f) -> f32 {
+    let start = voxel_position(vec3f(0.0));
+    let direction = normalize(unproject(uv, 0.5));
+    var v = vec3<i32>(floor(start));
+    var distance = 0.0;
+    for (var i = 0u; i < 256u && voxel_inside(v); i++) {
+        let box = voxel_box(v);
+        if (box.occupied && voxel_kind(voxel_state(v)) == VOXEL_OPAQUE) {
+            return distance;
+        }
+        let exit = voxel_exit(box, start, direction);
+        v = exit.voxel;
+        distance = exit.distance;
+    }
+    return -1.0;
+}
+```
+
+`voxel_box` gives a block that isn't empty alone, and for an empty one a box
+of nothing but empty blocks around it, at best 64 blocks wide, which a ray
+leaves in one step. The boxes come with the voxels, so they always match
+them.
+
+A block state's `VoxelMaterial` is made from its shape, model and name:
+
+| Kind | Blocks |
+|---|---|
+| `VOXEL_EMPTY` | air, and what has no collision: grass, flowers, torches |
+| `VOXEL_OPAQUE` | full solid blocks, and lava |
+| `VOXEL_PARTIAL` | slabs, stairs, fences: the eighths of the block that are solid, in `octants` |
+| `VOXEL_CUTOUT` | full blocks with holes in their texture: leaves, glass |
+| `VOXEL_TINTED` | colored glass, ice, slime: light passes, keeping `transmission` |
+| `VOXEL_WATER` | water, and plants in it |
+
+The rest of it is `emission` (0 to 15) and `emission_color`, `transmission`,
+and the `tint` of the faces in `tinted_faces`. An empty block that gives
+light, as a torch does, is `occupied` in its box too. `voxel_revision` is a
+number that changes whenever a section does, for what a pack keeps of one
+from frame to frame. Entities, block entities' models, the sub-block shape
+of partial blocks and the colors of biomes aren't in the window.
+
+`pomme::textures` has the block atlas: `sprite_color(sprite, uv)` with
+`voxel_face_sprite(state, face)` and `voxel_face_uv(face, p)` gives a
+voxel's texels. `tests/ingame/fixtures/shaderpacks/pomme_voxels` marches the
+window beside the world vanilla drew and lights it through a history
+texture.
+
 `mips = "full"` needs a fixed size: on a texture sized by the frame, the
 chain's length changes with the window, and filling it needs `mips` passes,
 which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
 Limits: 128 resources, a history resource counting as two, 128 passes and
-128 programs, 16 reads (in a geometry pass, less the textures its classes
-sample themselves: one, their own texture, so 15) and 4 writes
-a pass, 32 `draw` selectors a geometry pass and 256 class draws in all
-geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
+128 programs, 4 writes a pass and 16 reads, less what the engine samples in
+the same stage (15 in a geometry pass, whose classes sample a texture of
+their own; 14 in the other passes of a pack with a voxel window, which bind
+it and the block atlas),
+32 `draw` selectors a geometry pass and 256 class draws in all geometry
+passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
 at most 65,535 workgroups per axis a dispatch. A pass can't be named
 `present`, which names the present pass.
 
@@ -258,6 +334,8 @@ The catalog:
 | `pomme::fullscreen` | `Input`: `frag` (pixel centre) and `uv` ((0, 0) at the top left); not in geometry passes |
 | `pomme::pass` | `target_size()`: the pass's first target, or a compute pass's first write; not in geometry passes |
 | `pomme::view` | `view`: `view_projection` and its inverse, `eye`, `origin`, `near`, `far`, and since the last frame `previous_view_projection` and the eye's `motion`; `unproject(uv, depth)`, a pixel's eye-relative position; `reproject(position)`, where the last frame saw a still point, as uv and depth |
+| `pomme::voxels` | with `[engine] voxels`, not in geometry passes: `voxel_window` (`origin`, `pending`), `voxel_size()`, `voxel_position(position)`, `voxel_inside(v)`, `voxel_loaded(v)`, `voxel_state(v)`, `voxel_sky_light(v)`, `voxel_block_light(v)`, `voxel_revision(v)`, `voxel_box(v)`, `voxel_exit(box, start, direction)`, `voxel_kind(state)`, `voxel_material(state)`, `voxel_face_sprite(state, face)`, `voxel_face_uv(face, p)`, and the `VOXEL_*` kinds |
+| `pomme::textures` | with `[engine] voxels`, not in geometry passes: `blocks_albedo`, `sprites`, `sprite_color(sprite, uv)`, sRGB-encoded |
 | `pomme::geometry` | geometry passes only: `Vertex`, `Surface`, `project`, `sample_albedo`, `cutout`, the `CLASS_*`, `FLAG_FLUID`, `STATE_NONE` and `SPRITE_NONE` constants |
 
 Positions in geometry passes are eye-relative world space: a point's world
@@ -299,7 +377,8 @@ turns it on or off:
   Page Up and Page Down the channel. A depth shows as distance from the
   eye, white from 64 blocks. NaN and infinity show magenta. A persistent
   resource and the last frame of a history one, `<name>.previous`, show
-  what the last frame left also before any pass uses them.
+  what the last frame left also before any pass uses them. The voxel window
+  isn't one of them.
 
 The class view, the passes and the resources are native packs' only: with an
 Iris pack drawing, the panel says so, a view asked for is refused, and the
@@ -319,7 +398,8 @@ textures would not fit the GPU memory that is free is refused before they are
 made, where the driver reports its budget. When memory is short, the sets of
 packs that aren't drawing are freed first, such as that of the build an edit
 replaces, and made again if their pack draws again, without the contents a
-history or persistent resource held. The set of the pack that draws is never
+history or persistent resource held; their voxel windows go with them, and
+fill again. The set of the pack that draws is never
 freed to make room. A history resource takes the memory of two textures.
 
 ## Diagnostics
@@ -346,7 +426,7 @@ freed to make room. A history resource takes the memory of two textures.
 | E0220 | the present pass is missing, repeated or not last |
 | E0301 | WGSL doesn't parse; type errors name the source types |
 | E0302 | WGSL doesn't validate: operands, arguments and returns are explained with their source types and expressions |
-| E0303 | an `#import` can't be resolved, or names a catalog module the pass kind doesn't have |
+| E0303 | an `#import` can't be resolved, or names a catalog module the pass kind doesn't have or `[engine]` doesn't ask for |
 | E0310 | a directive other than `#import` |
 | E0311 | modules import each other in a cycle |
 | E0402 | a shader uses a resource its pass doesn't read or write |

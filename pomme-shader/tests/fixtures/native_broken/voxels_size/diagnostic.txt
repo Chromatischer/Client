@@ -1,0 +1,5 @@
+error[E0106]: each size in `voxels` must be a multiple of 64 from 64 to 512
+ --> pomme-shader.toml:7:10
+  |
+7 | voxels = [256, 100, 256]
+  |          ^^^^^^^^^^^^^^^

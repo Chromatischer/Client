@@ -25,6 +25,9 @@ pub struct FrameGraph {
     pub passes: Vec<Pass>,
     /// What full-screen, compute and geometry passes run.
     pub shaders: Vec<ShaderModule>,
+    /// The voxels along each axis of the window around the eye that
+    /// `pomme::voxels` gives its shaders, if it asks for one.
+    pub voxels: Option<[u32; 3]>,
 }
 
 impl FrameGraph {
@@ -461,18 +464,64 @@ pub enum EngineBinding {
     NearestRepeat,
     /// `pomme::view::view`.
     View,
+    /// `pomme::voxels`' window texture, its sections, the block states'
+    /// materials and where the window is. These and what follows are bound
+    /// only for a graph that asks for [`FrameGraph::voxels`].
+    Voxels,
+    VoxelSlots,
+    VoxelMaterials,
+    VoxelWindow,
+    /// `pomme::textures`' block atlas and its sprites' rectangles.
+    BlocksAlbedo,
+    Sprites,
 }
 
 impl EngineBinding {
     /// Every engine binding, at its binding number.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::Frame,
         Self::LinearClamp,
         Self::NearestClamp,
         Self::LinearRepeat,
         Self::NearestRepeat,
         Self::View,
+        Self::Voxels,
+        Self::VoxelSlots,
+        Self::VoxelMaterials,
+        Self::VoxelWindow,
+        Self::BlocksAlbedo,
+        Self::Sprites,
     ];
+
+    /// Whether it is bound only for a graph with [`FrameGraph::voxels`].
+    pub fn needs_voxels(self) -> bool {
+        match self {
+            Self::Frame
+            | Self::LinearClamp
+            | Self::NearestClamp
+            | Self::LinearRepeat
+            | Self::NearestRepeat
+            | Self::View => false,
+            Self::Voxels
+            | Self::VoxelSlots
+            | Self::VoxelMaterials
+            | Self::VoxelWindow
+            | Self::BlocksAlbedo
+            | Self::Sprites => true,
+        }
+    }
+
+    /// The engine's sampled images the stages of a full-screen or compute
+    /// pass bind, besides the pass's reads, in a graph with
+    /// [`FrameGraph::voxels`] if `voxels`: what
+    /// [`crate::classes::Class::engine_images`] is for a geometry pass's.
+    pub fn images(voxels: bool) -> usize {
+        Self::ALL
+            .iter()
+            .filter(|b| voxels || !b.needs_voxels())
+            .filter(|b| matches!(b, Self::Voxels | Self::BlocksAlbedo))
+            .count()
+    }
 }
 
 /// A resource, or part of one, as a pass touches it.

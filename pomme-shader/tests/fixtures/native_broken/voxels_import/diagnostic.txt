@@ -1,0 +1,6 @@
+error[E0303]: `pomme::voxels` needs the voxel window, which the pack doesn't ask for
+ --> src/main.wgsl:1:1
+  |
+1 | #import pomme::voxels::voxel_state
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: add `[engine]` with `voxels = [256, 256, 256]`, its size in blocks, to the manifest
