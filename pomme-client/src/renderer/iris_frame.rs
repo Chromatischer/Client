@@ -203,6 +203,11 @@ impl VanillaFrame<'_, '_> {
                     _ => OPAQUE,
                 };
                 for &layer in layers {
+                    if layer == Layer::Cutout
+                        && let Some(cutout) = &binding.variant
+                    {
+                        render.set_pipeline(cutout);
+                    }
                     r.terrain()
                         .draw(render, frame, layer, view, Some(TERRAIN_RECORDS_SET));
                 }

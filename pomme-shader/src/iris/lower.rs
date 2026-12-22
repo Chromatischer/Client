@@ -92,6 +92,9 @@ pub struct ProgramPass {
 pub struct PassProgram {
     /// Shared by the passes that draw with the same program.
     pub compiled: Arc<CompiledProgram>,
+    /// The program with the alpha test of terrain's cutout layer, unless the
+    /// solid layer's, in `compiled`, is the same.
+    pub cutout: Option<Arc<CompiledProgram>>,
     /// The `gbuffers_*` programs of its pass it stands for: both of the
     /// sky's if the pack has one program for them.
     pub fills: Vec<Gbuffers>,
@@ -301,13 +304,20 @@ impl Draw {
         }
     }
 
-    /// Iris's alpha test for the vanilla render type it draws.
+    /// Iris's alpha test (`ShaderKey`) for the vanilla render type it draws,
+    /// the solid layer's for terrain.
     fn alpha_test(self) -> AlphaTest {
         match self {
             Self::ShadowTerrain | Self::Terrain | Self::Sky => AlphaTest::OFF,
-            Self::EntityEyes => AlphaTest::NON_ZERO,
+            Self::EntityEyes | Self::Water => AlphaTest::NON_ZERO,
             _ => AlphaTest::ONE_TENTH,
         }
+    }
+
+    /// [`Draw::alpha_test`] for terrain's cutout layer, a program of its own
+    /// so that the solid layer keeps its early depth writes.
+    fn cutout_alpha_test(self) -> Option<AlphaTest> {
+        (self.cast() == Self::Terrain).then_some(AlphaTest::HALF)
     }
 
     /// Whether it writes the depth it tests: the sky and eyes don't.
@@ -334,6 +344,7 @@ impl Draw {
 /// point.
 struct Program {
     compiled: Arc<CompiledProgram>,
+    cutout: Option<Arc<CompiledProgram>>,
     fills: Vec<Gbuffers>,
     span: Span,
     /// Its draw buffers, checked: the directive's, else one per
@@ -528,11 +539,16 @@ impl<'a> Lowering<'a> {
                 } else {
                     Targets::Colortex
                 };
-                let compiled =
-                    text.and_then(|t| self.compile(t, geometry, draw.alpha_test(), targets));
-                let Some(mut p) = compiled else {
+                let Some(text) = text else {
                     continue;
                 };
+                let cutout = draw
+                    .cutout_alpha_test()
+                    .and_then(|alpha| self.compiled(&text, geometry, alpha));
+                let Some(mut p) = self.compile(text, geometry, draw.alpha_test(), targets) else {
+                    continue;
+                };
+                p.cutout = cutout.filter(|c| !Arc::ptr_eq(c, &p.compiled));
                 match list
                     .iter_mut()
                     .find(|q: &&mut Program| q.path() == p.path())
@@ -608,6 +624,7 @@ impl<'a> Lowering<'a> {
         self.check_samplers(&compiled, &span);
         Some(Program {
             compiled,
+            cutout: None,
             fills: Vec::new(),
             span,
             buffers,
@@ -622,6 +639,7 @@ impl<'a> Lowering<'a> {
         geometry: Geometry,
         alpha: AlphaTest,
     ) -> Option<Arc<CompiledProgram>> {
+        let alpha = text.alpha_test.unwrap_or(alpha);
         let known = self
             .compiled
             .iter()
@@ -1353,6 +1371,7 @@ impl<'a> Lowering<'a> {
             }
             drawn.push(PassProgram {
                 compiled: Arc::clone(&p.compiled),
+                cutout: p.cutout.clone(),
                 fills: p.fills.clone(),
                 color: p.buffers.iter().filter_map(|&b| target(self, b)).collect(),
                 depth: depth.as_ref().map(|d| d.target.resource),
@@ -1472,6 +1491,7 @@ impl<'a> Lowering<'a> {
             draw: None,
             programs: vec![PassProgram {
                 compiled: Arc::clone(&p.compiled),
+                cutout: None,
                 fills: Vec::new(),
                 color: color.iter().map(|c| c.target.resource).collect(),
                 depth: None,

@@ -6,9 +6,9 @@ use std::sync::atomic::AtomicBool;
 use pomme_shader::describe::describe;
 use pomme_shader::graph::{LoadOp, StoreOp, Use};
 use pomme_shader::ir::*;
-use pomme_shader::iris::ShaderPack;
 use pomme_shader::iris::lower::{Draw, FINAL, Limits, Lowered, lower, lower_for, render};
 use pomme_shader::iris::programs::Gbuffers;
+use pomme_shader::iris::{CompiledProgram, ShaderPack};
 
 const OVERWORLD: &str = "minecraft:overworld";
 
@@ -324,6 +324,61 @@ fn water_drops_its_back_faces_but_for_fluid_sides() {
         assert!(!other.vertex.contains("pomme_two_sided"), "{draw:?}");
         assert!(!other.fragment.contains("gl_FrontFacing"), "{draw:?}");
     }
+}
+
+/// Terrain's cutout layer has holes, its solid layer no `discard`, and a
+/// pack's own alpha test is both layers'.
+#[test]
+fn terrain_layers_are_alpha_tested_apart() {
+    const FRAGMENT: &str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+    let files = |properties| {
+        [
+            ("gbuffers_water.vsh", VERTEX),
+            ("gbuffers_water.fsh", FRAGMENT),
+            ("gbuffers_terrain.vsh", VERTEX),
+            ("gbuffers_terrain.fsh", FRAGMENT),
+            ("shadow.vsh", VERTEX),
+            ("shadow.fsh", FRAGMENT),
+            ("shaders.properties", properties),
+        ]
+    };
+    let tests = |pack: &ShaderPack, draw: Draw| -> (String, Option<String>) {
+        let lowered = lowered(pack);
+        let pass = lowered.passes.iter().find(|p| p.draw == Some(draw));
+        let program = &pass.unwrap().programs[0];
+        let test = |c: &CompiledProgram| {
+            let (_, test) = c
+                .interface
+                .fragment
+                .split_once("pomme_alpha_test() {")
+                .unwrap();
+            test.split_once('}').unwrap().0.trim().to_owned()
+        };
+        if let Some(cutout) = &program.cutout {
+            assert_eq!(cutout.vertex, program.compiled.vertex);
+            assert_eq!(cutout.sampled, program.compiled.sampled);
+        }
+        (test(&program.compiled), program.cutout.as_deref().map(test))
+    };
+    let greater = |alpha: &str| format!("if (!(pomme_FragData0.a > {alpha})) discard;");
+
+    let defaults = pack("alpha-defaults", &files(""));
+    for draw in [Draw::Terrain, Draw::ShadowTerrain] {
+        assert_eq!(
+            tests(&defaults, draw),
+            (String::new(), Some(greater("0.5"))),
+            "{draw:?}"
+        );
+    }
+    assert_eq!(tests(&defaults, Draw::Water), (greater("0.0001"), None));
+    assert_eq!(tests(&defaults, Draw::ShadowWater), (greater("0.1"), None));
+
+    let own = pack(
+        "alpha-own",
+        &files("alphaTest.gbuffers_terrain = GREATER 0.3\nalphaTest.shadow = off\n"),
+    );
+    assert_eq!(tests(&own, Draw::Terrain), (greater("0.3"), None));
+    assert_eq!(tests(&own, Draw::ShadowTerrain), (String::new(), None));
 }
 
 /// Entities and block entities cast through their own shadow programs, or

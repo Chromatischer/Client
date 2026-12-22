@@ -185,8 +185,8 @@ struct Sampled {
 struct Program {
     pipeline: rhi::backend::RenderPipeline,
     /// A second pipeline state: the sky's additive one for the sun, moon and
-    /// stars, or `gbuffers_entities_translucent`'s back-face culled one for
-    /// `entityTranslucentCull`.
+    /// stars, `gbuffers_entities_translucent`'s back-face culled one for
+    /// `entityTranslucentCull`, or terrain's for its cutout layer.
     variant: Option<rhi::backend::RenderPipeline>,
     layout: rhi::backend::PipelineLayout,
     uniform_layout: rhi::backend::BindGroupLayout,
@@ -745,6 +745,10 @@ fn build(
         depth_clamp: draw == Some(Draw::Sky),
         ..rhi::RenderPipelineDesc::new(&compiled.path, vertex, fragment, vertex_buffers)
     };
+    let cutout = program
+        .cutout
+        .as_ref()
+        .map(|c| bytemuck::cast_slice(&c.fragment));
     let variant = match draw {
         Some(Draw::Sky) => Some(rhi::RenderPipelineDesc {
             blend: Some(rhi::BlendState::OVERLAY),
@@ -754,7 +758,10 @@ fn build(
             cull_mode: rhi::CullMode::Back,
             ..desc
         }),
-        _ => None,
+        _ => cutout.map(|fragment_shader| rhi::RenderPipelineDesc {
+            fragment_shader,
+            ..desc
+        }),
     };
     let pipelines = rhi::backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
         .and_then(|pipeline| {
