@@ -53,7 +53,10 @@ pub enum Geometry {
 const FRAME: &str = "
 layout(std140, set = 0, binding = 1) uniform PommeFrame {
     mat4 pomme_view;
+    mat4 pomme_view_inverse;
     mat4 pomme_projection;
+    mat4 pomme_projection_inverse;
+    mat4 pomme_view_projection;
     vec4 pomme_eye;
     ivec4 pomme_anchor;
     vec4 pomme_atlas_size;
@@ -87,13 +90,18 @@ struct pomme_FogParameters {
 };
 pomme_FogParameters pomme_Fog;
 
-void pomme_matrices(mat4 model_view, mat4 projection) {
+void pomme_matrices(
+    mat4 model_view, mat4 model_view_inverse,
+    mat4 projection, mat4 projection_inverse,
+    mat4 model_view_projection
+) {
     pomme_ModelViewMatrix = model_view;
-    pomme_ModelViewMatrixInverse = inverse(model_view);
+    pomme_ModelViewMatrixInverse = model_view_inverse;
     pomme_ProjectionMatrix = projection;
-    pomme_ProjectionMatrixInverse = inverse(projection);
-    pomme_ModelViewProjectionMatrix = projection * model_view;
-    pomme_NormalMatrix = transpose(inverse(mat3(model_view)));
+    pomme_ProjectionMatrixInverse = projection_inverse;
+    pomme_ModelViewProjectionMatrix = model_view_projection;
+    // The inverse of an affine matrix has its linear part's in place.
+    pomme_NormalMatrix = transpose(mat3(model_view_inverse));
     pomme_TextureMatrix[0] = mat4(1.0);
     // OptiFine's lightmap matrix: 0..240 light coordinates to texel centres.
     pomme_TextureMatrix[1] = mat4(
@@ -111,7 +119,19 @@ const mat4 pomme_screen_projection = mat4(
     vec4(0.0, 2.0, 0.0, 0.0),
     vec4(0.0, 0.0, 1.0, 0.0),
     vec4(-1.0, -1.0, 0.0, 1.0));
+const mat4 pomme_screen_projection_inverse = mat4(
+    vec4(0.5, 0.0, 0.0, 0.0),
+    vec4(0.0, 0.5, 0.0, 0.0),
+    vec4(0.0, 0.0, 1.0, 0.0),
+    vec4(0.5, 0.5, 0.0, 1.0));
 ";
+
+/// The arguments of `pomme_matrices` for what draws with the frame's own
+/// matrices, inverted once on the CPU, and for a full-screen pass.
+const FRAME_MATRICES: &str = "pomme_view, pomme_view_inverse, pomme_projection, \
+     pomme_projection_inverse, pomme_view_projection";
+const SCREEN_MATRICES: &str = "mat4(1.0), mat4(1.0), pomme_screen_projection, \
+     pomme_screen_projection_inverse, pomme_screen_projection";
 
 /// Built-in functions naga's GLSL frontend lacks, both stages.
 const POLYFILLS: &str = "
@@ -162,32 +182,33 @@ impl Geometry {
 
 impl Preludes {
     pub fn new(geometry: Geometry, lighting: TerrainLighting) -> Self {
+        // A model-view matrix of a draw's own, where it isn't the frame's.
         let (inputs, setup, model_view) = match geometry {
             Geometry::Terrain | Geometry::Water => {
-                (terrain_inputs(), terrain_setup(lighting), "pomme_view")
+                (terrain_inputs(), terrain_setup(lighting), None)
             }
             Geometry::Entity => (
                 ENTITY_INPUTS.to_owned(),
                 ENTITY_SETUP.to_owned(),
-                ENTITY_MODEL_VIEW,
+                Some(ENTITY_MODEL_VIEW),
             ),
             Geometry::BlockEntity => (
                 BLOCK_ENTITY_INPUTS.to_owned(),
                 ENTITY_SETUP.to_owned(),
-                ENTITY_MODEL_VIEW,
+                Some(ENTITY_MODEL_VIEW),
             ),
             Geometry::Sky => (
                 format!("{SKY_DRAW}{SKY_INPUTS}"),
                 SKY_SETUP.to_owned(),
-                "pomme_view * pomme_sky_pose",
+                Some("pomme_view * pomme_sky_pose"),
             ),
             Geometry::Particle => (
                 PARTICLE_INPUTS.to_owned(),
                 PARTICLE_SETUP.to_owned(),
-                "pomme_view * pomme_eye_offset()",
+                Some("pomme_view * pomme_eye_offset()"),
             ),
             Geometry::FullScreen | Geometry::Final => {
-                (String::new(), FULL_SCREEN_SETUP.to_owned(), "mat4(1.0)")
+                (String::new(), FULL_SCREEN_SETUP.to_owned(), None)
             }
         };
         let stage = match geometry {
@@ -209,11 +230,23 @@ impl Preludes {
         } else {
             ""
         };
-        let (fragment_view, projection) = if geometry.is_geometry() {
-            ("pomme_view", "pomme_projection")
+        let matrices = if geometry.is_geometry() {
+            FRAME_MATRICES
         } else {
-            ("mat4(1.0)", "pomme_screen_projection")
+            SCREEN_MATRICES
         };
+        let set_matrices = |matrices: &str| format!("    pomme_matrices({matrices});\n");
+        let vertex_matrices = model_view.map_or_else(
+            || set_matrices(matrices),
+            |model_view| {
+                let matrices = set_matrices(
+                    "pomme_model_view, inverse(pomme_model_view), pomme_projection, \
+                     pomme_projection_inverse, pomme_projection * pomme_model_view",
+                );
+                format!("    mat4 pomme_model_view = {model_view};\n{matrices}")
+            },
+        );
+        let fragment_matrices = set_matrices(matrices);
         let flip = if geometry == Geometry::Final {
             "    gl_Position.y = -gl_Position.y;\n"
         } else {
@@ -225,7 +258,7 @@ impl Preludes {
             ),
             // Iris reads the lightmap coordinate as TexCoord2 too.
             vertex_main: format!(
-                "\nvoid main() {{\n{stage}{setup}    pomme_MultiTexCoord2 = pomme_MultiTexCoord1;\n    pomme_matrices({model_view}, {projection});\n    pomme_attributes();\n    pack_main();\n{GL_DEPTH}{flip}}}\n"
+                "\nvoid main() {{\n{stage}{setup}    pomme_MultiTexCoord2 = pomme_MultiTexCoord1;\n{vertex_matrices}    pomme_attributes();\n    pack_main();\n{GL_DEPTH}{flip}}}\n"
             ),
             attributes: if matches!(geometry, Geometry::Terrain | Geometry::Water) {
                 &[("mc_Entity", "pomme_mc_Entity")]
@@ -234,7 +267,7 @@ impl Preludes {
             },
             fragment_decls: format!("{FRAME}{MATRICES}{POLYFILLS}{fragment_inputs}"),
             fragment_main: format!(
-                "\nvoid main() {{\n{stage}    pomme_matrices({fragment_view}, {projection});\n    pack_main();\n    pomme_alpha_test();\n}}\n"
+                "\nvoid main() {{\n{stage}{fragment_matrices}    pack_main();\n    pomme_alpha_test();\n}}\n"
             ),
         }
     }

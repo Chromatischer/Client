@@ -173,6 +173,7 @@ pub fn condition(text: &str, macros: &BTreeMap<String, String>) -> bool {
     };
     expr.eval(&mut Context {
         lookup: &|name| Some(Value::Int(i32::from(macros.contains_key(name)))),
+        lines: &[],
         frame_time: 0.0,
         smooth: &mut [],
         missing: Vec::new(),

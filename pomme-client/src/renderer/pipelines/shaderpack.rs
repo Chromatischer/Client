@@ -4,7 +4,7 @@
 //! clears, copies, barriers and render passes; [`PackRenderer`] binds a
 //! program into the one it opened.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,7 +24,7 @@ use crate::renderer::{MAX_FRAMES_IN_FLIGHT, util};
 use crate::shaderpack::block_ids::PackBlockIds;
 use crate::shaderpack::directives::ShadowSettings;
 use crate::shaderpack::expr::Value;
-use crate::shaderpack::glsl::translate::{SamplerKind, UniformType};
+use crate::shaderpack::glsl::translate::{SamplerKind, Translated, Uniform, UniformType};
 use crate::shaderpack::lower::{Draw, Lowered, PassProgram};
 use crate::shaderpack::programs::Gbuffers;
 use crate::shaderpack::uniforms::CustomUniforms;
@@ -158,7 +158,10 @@ pub struct PackWorld {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniform {
     view: [f32; 16],
+    view_inverse: [f32; 16],
     projection: [f32; 16],
+    projection_inverse: [f32; 16],
+    view_projection: [f32; 16],
     eye: [f32; 4],
     anchor: [i32; 4],
     atlas_size: [f32; 4],
@@ -187,7 +190,6 @@ struct Program {
     layout: rhi::backend::PipelineLayout,
     uniform_layout: rhi::backend::BindGroupLayout,
     sampler_layout: rhi::backend::BindGroupLayout,
-    uniform_buffers: Vec<rhi::backend::Buffer>,
     uniform_sets: Vec<rhi::backend::BindGroup>,
     /// The program's textures, over the generation of them
     /// [`PackRenderer::bind_textures`] last saw.
@@ -278,20 +280,14 @@ fn destroy_passes(device: &rhi::backend::Device, passes: &mut Passes) {
 }
 
 impl Program {
-    /// Gives a program its uniform buffers, and its uniform sets over them
-    /// and `frame_buffers`, one per frame in flight.
+    /// Makes the program's uniform sets over `block`'s buffers and
+    /// `frame_buffers`, one per frame in flight.
     fn bind_uniforms(
         &mut self,
         device: &rhi::backend::Device,
+        block: &Block,
         frame_buffers: &[rhi::backend::Buffer],
     ) {
-        let uniform_size = u64::from(self.compiled.interface.uniform_size);
-        self.uniform_buffers = util::create_per_frame_host_buffers(
-            device,
-            uniform_size,
-            rhi::BufferUsages::UNIFORM,
-            "pack_uniforms",
-        );
         self.uniform_sets = (0..MAX_FRAMES_IN_FLIGHT)
             .map(|frame| {
                 device.create_bind_group(
@@ -300,8 +296,8 @@ impl Program {
                         (
                             0,
                             rhi::backend::BindingResource::uniform(
-                                &self.uniform_buffers[frame],
-                                uniform_size,
+                                &block.buffers[frame],
+                                u64::from(self.compiled.interface.uniform_size),
                             ),
                         ),
                         (
@@ -323,7 +319,6 @@ impl Program {
             variant.destroy(device);
         }
         self.layout.destroy(device);
-        util::destroy_buffers(device, &mut self.uniform_buffers);
         util::destroy_bind_groups(device, self.uniform_sets.drain(..));
         util::destroy_bind_groups(device, self.sampler_set);
         self.uniform_layout.destroy(device);
@@ -431,6 +426,7 @@ impl StandIns {
 /// read.
 pub struct PackRenderer {
     passes: Passes,
+    uniforms: Uniforms,
     stand_ins: StandIns,
     /// The [`Textures::generation`] the programs' sampler sets name.
     generation: Option<u64>,
@@ -754,7 +750,6 @@ fn build(
         layout,
         uniform_layout,
         sampler_layout,
-        uniform_buffers: Vec::new(),
         uniform_sets: Vec::new(),
         sampler_set: None,
         own_pass: None,
@@ -838,6 +833,7 @@ impl PackRenderer {
         } else {
             Vec::new()
         };
+        let mut uniforms = Uniforms::default();
         for pass in passes.values_mut() {
             // A shadow program reads `PommeFrame` as the sun or moon sees it.
             let frames = if shadow(pass) {
@@ -846,11 +842,13 @@ impl PackRenderer {
                 &frame_buffers
             };
             for program in &mut pass.programs {
-                program.bind_uniforms(device, frames);
+                let block = uniforms.block(device, &program.compiled.interface, &custom);
+                program.bind_uniforms(device, block, frames);
             }
         }
         Self {
             passes,
+            uniforms,
             stand_ins: StandIns::new(device, lightmap),
             generation: None,
             frame_buffers,
@@ -932,7 +930,10 @@ impl PackRenderer {
         let flat_shade = (data.world.cardinal_light.table().up * 255.0).round() / 255.0;
         let frame_uniform = |view: Mat4, projection: Mat4| FrameUniform {
             view: view.to_cols_array(),
+            view_inverse: view.inverse().to_cols_array(),
             projection: projection.to_cols_array(),
+            projection_inverse: projection.inverse().to_cols_array(),
+            view_projection: (projection * view).to_cols_array(),
             eye: data.eye.extend(0.0).to_array(),
             anchor: data.anchor.extend(0).to_array(),
             atlas_size: [data.atlas_size as f32, data.atlas_size as f32, 0.0, 0.0],
@@ -984,11 +985,11 @@ impl PackRenderer {
             },
             eye_brightness_smooth,
         );
-        self.custom.evaluate(&|name| values.get(name), frame_time);
-        for program in self.passes.values_mut().flat_map(|p| &mut p.programs) {
-            let bytes = values.block(&program.compiled, &self.custom);
-            program.uniform_buffers[frame].write(&bytes);
-        }
+        self.uniforms.name_biomes(&data.world.biome_names);
+        let biomes = &self.uniforms.biomes;
+        let builtin = |name: &str| values.get(name).or_else(|| constant(name, biomes));
+        self.custom.evaluate(&builtin, frame_time);
+        self.uniforms.write(frame, &self.custom, &values);
         self.previous = Some(current);
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
@@ -1088,6 +1089,7 @@ impl PackRenderer {
 
     pub fn destroy(&mut self, device: &rhi::backend::Device) {
         destroy_passes(device, &mut self.passes);
+        self.uniforms.destroy(device);
         self.stand_ins.destroy(device);
         util::destroy_buffers(device, &mut self.frame_buffers);
         util::destroy_buffers(device, &mut self.shadow_frame_buffers);
@@ -1217,9 +1219,172 @@ struct Previous {
 }
 
 /// A frame's values for Iris's uniforms, by name.
-struct UniformValues {
-    values: BTreeMap<&'static str, Value>,
+struct UniformValues(BTreeMap<&'static str, Value>);
+
+/// The uniform blocks of a pack's programs. What a program declares is
+/// looked up once, when the pack loads, and programs that declare the same
+/// share a block: one include with every uniform makes them all alike.
+#[derive(Default)]
+struct Uniforms {
+    /// Every uniform some program declares, once.
+    named: Vec<Named>,
+    blocks: Vec<Block>,
+    /// Each biome's id by the upper-case path of its name, for `BIOME_*`,
+    /// and the names they came from.
+    biomes: HashMap<String, i32>,
     biome_names: Arc<[String]>,
+    /// Scratch for a block's bytes.
+    bytes: Vec<u8>,
+}
+
+struct Named {
+    name: String,
+    /// Its place among the pack's custom uniforms, which come before the
+    /// built-in ones.
+    custom: Option<usize>,
+    value: Option<Value>,
+}
+
+/// One std140 layout of uniforms and its buffer for each frame in flight.
+struct Block {
+    layout: Vec<Uniform>,
+    size: u32,
+    /// The place in [`Uniforms::named`] of each of `layout`.
+    named: Vec<usize>,
+    buffers: Vec<rhi::backend::Buffer>,
+}
+
+impl Uniforms {
+    /// The block of `interface`'s uniforms, made if no program had it.
+    fn block(
+        &mut self,
+        device: &rhi::backend::Device,
+        interface: &Translated,
+        custom: &CustomUniforms,
+    ) -> &Block {
+        let (layout, size) = (&interface.uniforms, interface.uniform_size);
+        let known = self
+            .blocks
+            .iter()
+            .position(|b| b.size == size && b.layout == *layout);
+        let index = known.unwrap_or_else(|| {
+            let named = layout.iter().map(|u| self.name(&u.name, custom)).collect();
+            self.blocks.push(Block {
+                layout: layout.clone(),
+                size,
+                named,
+                buffers: util::create_per_frame_host_buffers(
+                    device,
+                    u64::from(size),
+                    rhi::BufferUsages::UNIFORM,
+                    "pack_uniforms",
+                ),
+            });
+            self.blocks.len() - 1
+        });
+        &self.blocks[index]
+    }
+
+    /// The place of uniform `name` in [`Self::named`].
+    fn name(&mut self, name: &str, custom: &CustomUniforms) -> usize {
+        let known = self.named.iter().position(|n| n.name == name);
+        known.unwrap_or_else(|| {
+            self.named.push(Named {
+                name: name.to_owned(),
+                custom: custom.place(name),
+                value: None,
+            });
+            self.named.len() - 1
+        })
+    }
+
+    fn name_biomes(&mut self, names: &Arc<[String]>) {
+        if Arc::ptr_eq(&self.biome_names, names) {
+            return;
+        }
+        self.biomes.clear();
+        for (id, name) in names.iter().enumerate() {
+            let path = name.rsplit(':').next().unwrap_or(name);
+            // The first of two namespaces' same path.
+            self.biomes
+                .entry(path.to_ascii_uppercase())
+                .or_insert(id as i32);
+        }
+        self.biome_names = Arc::clone(names);
+    }
+
+    /// Writes every block for `frame`: the pack's custom uniforms, then
+    /// the built-in `values`. A uniform neither has reads zero.
+    fn write(&mut self, frame: usize, custom: &CustomUniforms, values: &UniformValues) {
+        for named in &mut self.named {
+            named.value = match named.custom {
+                Some(place) => custom.value(place),
+                None => values
+                    .get(&named.name)
+                    .or_else(|| constant(&named.name, &self.biomes)),
+            };
+        }
+        for block in &mut self.blocks {
+            self.bytes.clear();
+            self.bytes.resize(block.size as usize, 0);
+            for (uniform, &named) in block.layout.iter().zip(&block.named) {
+                if let Some(value) = self.named[named].value {
+                    write_uniform(&mut self.bytes, uniform, value);
+                }
+            }
+            block.buffers[frame].write(&self.bytes);
+        }
+    }
+
+    fn destroy(&mut self, device: &rhi::backend::Device) {
+        for block in &mut self.blocks {
+            util::destroy_buffers(device, &mut block.buffers);
+        }
+    }
+}
+
+/// Writes `value` where `uniform` is in the std140 block `bytes`, unless
+/// their types don't fit.
+fn write_uniform(bytes: &mut [u8], uniform: &Uniform, value: Value) {
+    let mut put = |data: &[u8]| {
+        let at = uniform.offset as usize;
+        let end = (at + data.len()).min(bytes.len());
+        bytes[at..end].copy_from_slice(&data[..end - at]);
+    };
+    if let (UniformType::Mat4, Value::Mat4(m)) = (uniform.ty, value) {
+        put(bytemuck::cast_slice(&m.to_cols_array()));
+        return;
+    }
+    let Some((components, _)) = value.components() else {
+        return;
+    };
+    let floats = components.to_array();
+    let ints = floats.map(|v| v as i32);
+    match uniform.ty {
+        UniformType::Float => put(&value.as_f32().to_le_bytes()),
+        UniformType::Int | UniformType::UInt | UniformType::Bool => {
+            put(&value.as_i32().to_le_bytes());
+        }
+        UniformType::Vec2 => put(bytemuck::cast_slice(&floats[..2])),
+        UniformType::Vec3 => put(bytemuck::cast_slice(&floats[..3])),
+        UniformType::Vec4 => put(bytemuck::cast_slice(&floats)),
+        UniformType::IVec2 => put(bytemuck::cast_slice(&ints[..2])),
+        UniformType::IVec3 => put(bytemuck::cast_slice(&ints[..3])),
+        UniformType::IVec4 => put(bytemuck::cast_slice(&ints)),
+        UniformType::Mat2 | UniformType::Mat3 | UniformType::Mat4 => {}
+    }
+}
+
+/// One of Iris's named constants: a biome's id in `biomes`, a precipitation
+/// or a biome category.
+fn constant(name: &str, biomes: &HashMap<String, i32>) -> Option<Value> {
+    if let Some(biome) = name.strip_prefix("BIOME_") {
+        return biomes.get(biome).copied().map(Value::Int);
+    }
+    CONSTANTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| Value::Int(*v))
 }
 
 /// Iris's precipitation and biome-category constants.
@@ -1366,76 +1531,12 @@ impl UniformValues {
             "shadowProjectionInverse",
             Value::Mat4(shadow.projection.inverse()),
         );
-        Self {
-            values,
-            biome_names: Arc::clone(&data.world.biome_names),
-        }
+        Self(values)
     }
 
-    /// A built-in uniform or constant, by name.
+    /// A built-in uniform, by name.
     fn get(&self, name: &str) -> Option<Value> {
-        if let Some(value) = self.values.get(name) {
-            return Some(*value);
-        }
-        if let Some(biome) = name.strip_prefix("BIOME_") {
-            let id = self.biome_names.iter().position(|n| {
-                n.rsplit(':')
-                    .next()
-                    .is_some_and(|path| path.eq_ignore_ascii_case(biome))
-            })?;
-            return Some(Value::Int(id as i32));
-        }
-        CONSTANTS
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| Value::Int(*v))
-    }
-
-    /// `compiled`'s uniforms block, std140, from the values it declares:
-    /// the pack's custom uniforms first, then the built-in ones.
-    fn block(&self, compiled: &CompiledProgram, custom: &CustomUniforms) -> Vec<u8> {
-        let mut bytes = vec![0u8; compiled.interface.uniform_size as usize];
-        for uniform in &compiled.interface.uniforms {
-            let name = uniform.name.as_str();
-            let Some(value) = custom.get(name).or_else(|| self.get(name)) else {
-                continue;
-            };
-            let floats = |n: usize| {
-                value
-                    .components()
-                    .map(|(c, _)| bytemuck::cast_slice::<f32, u8>(&c.to_array()[..n]).to_vec())
-            };
-            let ints = |n: usize| {
-                value.components().map(|(c, _)| {
-                    let ints = c.to_array().map(|v| v as i32);
-                    bytemuck::cast_slice::<i32, u8>(&ints[..n]).to_vec()
-                })
-            };
-            let data = match (uniform.ty, value) {
-                (UniformType::Mat4, Value::Mat4(m)) => {
-                    Some(bytemuck::cast_slice(&m.to_cols_array()).to_vec())
-                }
-                (UniformType::Float, _) => Some(value.as_f32().to_le_bytes().to_vec()),
-                (UniformType::Int | UniformType::Bool, _) => {
-                    Some(value.as_i32().to_le_bytes().to_vec())
-                }
-                (UniformType::UInt, _) => Some((value.as_i32() as u32).to_le_bytes().to_vec()),
-                (UniformType::Vec2, _) => floats(2),
-                (UniformType::Vec3, _) => floats(3),
-                (UniformType::Vec4, _) => floats(4),
-                (UniformType::IVec2, _) => ints(2),
-                (UniformType::IVec3, _) => ints(3),
-                (UniformType::IVec4, _) => ints(4),
-                _ => None,
-            };
-            let Some(data) = data else {
-                continue;
-            };
-            let at = uniform.offset as usize;
-            let end = (at + data.len()).min(bytes.len());
-            bytes[at..end].copy_from_slice(&data[..end - at]);
-        }
-        bytes
+        self.0.get(name).copied()
     }
 }
 

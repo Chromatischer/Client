@@ -85,6 +85,8 @@ pub enum BinOp {
 pub enum Expr {
     Literal(Value),
     Variable(String),
+    /// An earlier `shaders.properties` line's value, by its place.
+    Line(usize),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
@@ -96,6 +98,8 @@ pub enum Expr {
 /// What an expression reads while evaluating.
 pub struct Context<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<Value>,
+    /// The values [`Expr::Line`] reads.
+    pub lines: &'a [Value],
     /// Seconds since the last evaluation, for `smooth`.
     pub frame_time: f32,
     /// Each `smooth` call's value, by slot; `None` before its first frame.
@@ -128,6 +132,24 @@ impl Expr {
         }
     }
 
+    /// Makes each variable `line` knows the place of read that line.
+    pub fn bind(&mut self, line: &dyn Fn(&str) -> Option<usize>) {
+        match self {
+            Self::Variable(name) => {
+                if let Some(place) = line(name) {
+                    *self = Self::Line(place);
+                }
+            }
+            Self::Literal(_) | Self::Line(_) => {}
+            Self::Neg(e) | Self::Not(e) | Self::Component(e, _) => e.bind(line),
+            Self::Binary(_, a, b) => {
+                a.bind(line);
+                b.bind(line);
+            }
+            Self::Call(_, args, _) => args.iter_mut().for_each(|e| e.bind(line)),
+        }
+    }
+
     pub fn eval(&self, cx: &mut Context) -> Value {
         match self {
             Self::Literal(v) => *v,
@@ -135,6 +157,7 @@ impl Expr {
                 cx.missing.push(name.clone());
                 Value::Int(0)
             }),
+            Self::Line(place) => cx.lines.get(*place).copied().unwrap_or(Value::Int(0)),
             Self::Neg(e) => match e.eval(cx) {
                 Value::Int(i) => Value::Int(i.wrapping_neg()),
                 v => map(v, |c| -c),
@@ -583,6 +606,7 @@ mod tests {
         let mut smooth = vec![None; slots];
         expr.eval(&mut Context {
             lookup: &lookup,
+            lines: &[],
             frame_time: 0.05,
             smooth: &mut smooth,
             missing: Vec::new(),
@@ -662,6 +686,7 @@ mod tests {
                 let lookup = |_: &str| Some(Value::Float(target));
                 expr.eval(&mut Context {
                     lookup: &lookup,
+                    lines: &[],
                     frame_time,
                     smooth: &mut state,
                     missing: Vec::new(),
