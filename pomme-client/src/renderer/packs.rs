@@ -653,7 +653,11 @@ impl Packs {
                     if let Some(looked) = looked {
                         let _ = looked.recv();
                     }
-                    NativePack::load(path)
+                    if cancel.load(Ordering::Relaxed) {
+                        Err("cancelled".to_owned())
+                    } else {
+                        NativePack::load(path)
+                    }
                 }
                 Origin::ClassView => class_view::load(),
             };

@@ -130,7 +130,9 @@ fn look(pack: &Path, most: usize) -> (u64, usize) {
     let mut visited = 0;
     let mut entries: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
     let mut folders = vec![pack.to_path_buf()];
-    'look: while let Some(folder) = folders.pop() {
+    'look: while visited < most
+        && let Some(folder) = folders.pop()
+    {
         let Ok(listing) = std::fs::read_dir(&folder) else {
             continue;
         };

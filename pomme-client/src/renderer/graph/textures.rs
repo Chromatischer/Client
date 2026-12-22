@@ -310,15 +310,20 @@ fn texture_bytes(graph: &FrameGraph, screen: [u32; 2], output: [u32; 2]) -> Vec<
 }
 
 /// The new device memory `textures` of these sizes take where the allocator
-/// has `space`: small ones fill what it holds first, and one too large to
-/// share a memory block always takes its own.
-fn new_memory(textures: &[u64], space: DeviceSpace) -> u64 {
-    let (small, large): (Vec<u64>, Vec<u64>) = textures
-        .iter()
-        .copied()
-        .partition(|bytes| *bytes <= space.largest);
-    let sum = |sizes: Vec<u64>| sizes.into_iter().fold(0, u64::saturating_add);
-    sum(large).saturating_add(sum(small).saturating_sub(space.free))
+/// has `space`. Largest first, each goes in the smallest free range that
+/// holds it whole; one that fits none, or is too large to share a memory
+/// block, takes new memory.
+fn new_memory(mut textures: Vec<u64>, mut space: DeviceSpace) -> u64 {
+    textures.sort_unstable_by_key(|bytes| std::cmp::Reverse(*bytes));
+    let mut new = 0u64;
+    for bytes in textures {
+        let ranges = space.free.iter_mut().filter(|free| **free >= bytes);
+        match ranges.min() {
+            Some(free) if bytes <= space.largest => *free -= bytes,
+            _ => new = new.saturating_add(bytes),
+        }
+    }
+    new
 }
 
 /// Whether the textures `graph` owns can be made at render size `screen`
@@ -334,7 +339,7 @@ fn has_memory(
         return Ok(());
     };
     let textures = texture_bytes(graph, screen, output);
-    let bytes = new_memory(&textures, device.texture_space());
+    let bytes = new_memory(textures, device.texture_space());
     fits_budget(bytes, budget.budget, budget.usage)
 }
 
@@ -539,16 +544,34 @@ mod tests {
 
     #[test]
     fn small_textures_fill_what_the_allocator_holds() {
-        let space = DeviceSpace {
-            free: 100,
+        let space = |free: &[u64]| DeviceSpace {
+            free: free.to_vec(),
             largest: 256,
         };
-        assert_eq!(new_memory(&[30, 40], space), 0);
-        assert_eq!(new_memory(&[60, 256], space), 216);
-        // One past a memory block's size can't use the free space.
-        assert_eq!(new_memory(&[257, 40], space), 257);
-        assert_eq!(new_memory(&[257, 40], DeviceSpace::default()), 297);
-        assert_eq!(new_memory(&[u64::MAX, u64::MAX], space), u64::MAX);
+        assert_eq!(new_memory(vec![30, 40], space(&[100])), 0);
+        assert_eq!(new_memory(vec![60, 256], space(&[100])), 256);
+        // One past a memory block's size can't share one.
+        assert_eq!(new_memory(vec![257, 40], space(&[300])), 257);
+        assert_eq!(new_memory(vec![257, 40], DeviceSpace::default()), 297);
+        assert_eq!(
+            new_memory(vec![u64::MAX, u64::MAX], space(&[100])),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn a_texture_needs_one_free_range_that_holds_it_whole() {
+        let space = |free: &[u64]| DeviceSpace {
+            free: free.to_vec(),
+            largest: 256,
+        };
+        // 120 free, but in holes none of which is large enough.
+        assert_eq!(new_memory(vec![100], space(&[40, 40, 40])), 100);
+        assert_eq!(new_memory(vec![30, 30, 30], space(&[40, 40])), 30);
+        // Whatever their order, each finds the range it needs.
+        assert_eq!(new_memory(vec![50, 90], space(&[100, 60])), 0);
+        assert_eq!(new_memory(vec![50, 90], space(&[60, 100])), 0);
+        assert_eq!(new_memory(vec![50, 90, 20], space(&[100, 60])), 20);
     }
 
     #[test]
