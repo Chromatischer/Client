@@ -981,6 +981,17 @@ impl SourceLayouts {
     }
 }
 
+/// Brings distant terrain nearer where a pass tests `pomme:depth`, whose
+/// distant depth the composite reprojected from the distant projection
+/// (`distant_blit.frag`): it is up to a few of the format's steps off what
+/// the same quad has in the camera's, and without this a fifth of the
+/// pixels fail the test. No larger than that takes: a step is blocks long
+/// far away, and surfaces behind by less than the bias pass too.
+const DISTANT_TEST_BIAS: rhi::DepthBias = rhi::DepthBias {
+    constant: -4,
+    slope: 0.0,
+};
+
 /// How `class` rasterizes: as vanilla draws its geometry, with depth only
 /// tested if the pass doesn't write its depth, and none without a depth
 /// target. The variant culls back faces.
@@ -1029,10 +1040,12 @@ fn class_desc<'a>(
         Class::ParticleCutout => (CullMode::None, particle, None),
         Class::ParticleTranslucent => (CullMode::None, particle, Some(BlendState::TRANSLUCENT)),
     };
+    let distant = matches!(class, Class::DistantOpaque | Class::DistantTranslucent);
     let desc = rhi::RenderPipelineDesc {
         cull_mode,
         depth: depth.map(|write| DepthState {
             write: state.write && write,
+            bias: (distant && !write).then_some(DISTANT_TEST_BIAS),
             ..state
         }),
         blend,
@@ -1260,6 +1273,22 @@ mod tests {
                 let fits = stages.iter().all(|(_, flag)| fit(&entries, *flag));
                 assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
             }
+        }
+    }
+
+    /// Only distant terrain that tests a depth it doesn't write is brought
+    /// nearer: in the pack's own depth every class rasterizes alike.
+    #[test]
+    fn only_tested_distant_terrain_is_biased() {
+        for class in Class::ALL {
+            let bias = |depth| {
+                let base = rhi::RenderPipelineDesc::new("", &[], &[], &[]);
+                let (desc, _) = class_desc(class, depth, base);
+                desc.depth.and_then(|d| d.bias).is_some()
+            };
+            let distant = class.source() == pomme_shader::classes::Source::Distant;
+            assert_eq!(bias(Some(false)), distant, "{}", class.name());
+            assert!(!bias(Some(true)) && !bias(None), "{}", class.name());
         }
     }
 }
