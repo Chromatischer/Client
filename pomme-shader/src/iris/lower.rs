@@ -17,7 +17,8 @@
 //!   `shadowtex1` and its `shadowcolor` buffers.
 //! - Buffers are cleared at the start of each frame, both copies, unless the
 //!   pack keeps them, in passes that draw nothing (`iris:clear`). `colortex0`
-//!   clears to the engine's fog color by default.
+//!   clears to the engine's fog color by default. [`super::optimize`] then
+//!   takes out the clears and copies no pixel depends on.
 //! - Geometry programs, the full-screen programs and `final` are engine passes
 //!   (`iris:terrain`, `iris:composite1`...) with the accesses their samplers
 //!   and draw buffers make. The engine binds what else they sample (the atlas,
@@ -42,6 +43,7 @@ use super::glsl::compile::CompileError;
 use super::glsl::translate::TranslateError;
 use super::include::IncludeError;
 use super::noise::{DEFAULT_SIDE, NoiseTexture};
+use super::optimize::{self, CLEAR};
 use super::prelude::Geometry;
 use super::programs::{Gbuffers, Stage};
 use super::{CompiledProgram, PackError, ProgramText, ShaderPack};
@@ -64,6 +66,9 @@ const MAX_DRAW_BUFFERS: usize = 8;
 pub struct Lowered {
     pub graph: FrameGraph,
     pub compiled: CompiledGraph,
+    /// [`Self::graph`] for a frame that reads the shadow maps an earlier one
+    /// drew, if the pack has any.
+    pub kept_shadows: Option<FrameGraph>,
     /// What the renderer ignores of the pack, and the copies it reads.
     pub warnings: Vec<Diagnostic>,
     /// The engine passes that draw, in order: every one but `iris:clear`.
@@ -156,7 +161,9 @@ pub fn lower_for(
     l.resources(&programs);
     let noise = l.noise(&programs);
     l.frame(&programs);
-    let spans = std::mem::take(&mut l.spans);
+    let mut spans = std::mem::take(&mut l.spans);
+    optimize::optimize(&mut l.graph, &mut l.passes, &mut spans);
+    let kept_shadows = optimize::keep_shadows(&mut l.graph);
     let compiled = graph::compile_located(&l.graph, &|i| spans.get(i).cloned().flatten());
     let mut findings = l.diagnostics;
     let compiled = match compiled {
@@ -171,6 +178,7 @@ pub fn lower_for(
         Some(compiled) if findings.iter().all(Diagnostic::is_warning) => Ok(Lowered {
             graph: l.graph,
             compiled,
+            kept_shadows,
             warnings: findings,
             passes: l.passes,
             shadow: l.settings.shadow,
@@ -1193,7 +1201,7 @@ impl<'a> Lowering<'a> {
                         write: true,
                         load: Some(Load::Clear(ClearValue::Depth(1.0))),
                     }),
-                    ..named(&name, "iris:clear")
+                    ..named(&name, CLEAR)
                 },
                 None,
             );
@@ -1214,7 +1222,7 @@ impl<'a> Lowering<'a> {
                     load: Some(Load::Clear(value)),
                     blends: false,
                 }],
-                ..named(&name, "iris:clear")
+                ..named(&name, CLEAR)
             },
             None,
         );

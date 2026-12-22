@@ -1,9 +1,11 @@
 pub mod atlas;
 pub(crate) mod block_lighter;
 pub mod buffer;
+pub(crate) mod casters;
 pub mod mesh_columns;
 pub mod mesh_source;
 pub mod mesher;
 pub mod moving_blocks;
 pub mod occlusion_graph;
+pub(crate) mod rock_light;
 pub(crate) mod tlsf;

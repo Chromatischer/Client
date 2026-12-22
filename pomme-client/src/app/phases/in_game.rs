@@ -43,7 +43,8 @@ use crate::renderer::chunk::buffer::section_bit;
 use crate::renderer::chunk::mesh_columns::MeshColumns;
 use crate::renderer::chunk::mesh_source::MeshSource;
 use crate::renderer::chunk::mesher::{BiomeClimate, ChunkMeshData, MeshDispatcher};
-use crate::renderer::chunk::occlusion_graph::{self, section_mask};
+use crate::renderer::chunk::occlusion_graph::{self, VisibilitySet, section_mask};
+use crate::renderer::chunk::rock_light::Light;
 use crate::renderer::distant::gpu::View as DistantView;
 use crate::renderer::entity_model::{lerp, triangle_wave};
 use crate::renderer::pipelines::block_entity;
@@ -473,15 +474,19 @@ pub struct GameState {
     /// any geometry, uploaded — vanilla's "not `UNCOMPILED`", where an empty
     /// mesh counts too. The level load gate waits on the camera's bit.
     pub compiled: HashMap<ChunkPos, u32>,
-    /// Highest upload epoch each section's visibility was sent from; mirrors
-    /// the buffer's per-section geometry gate so a stale bulk can't re-stale
-    /// an edited section's visibility.
-    pub section_vis_epoch: HashMap<(ChunkPos, i32), u64>,
+    /// Each section's visibility as the walker has it, and the highest upload
+    /// epoch it was sent from; mirrors the buffer's per-section geometry gate
+    /// so a stale bulk can't re-stale an edited section's visibility.
+    pub section_vis: HashMap<(ChunkPos, i32), (u64, VisibilitySet)>,
+    /// Whether one of them changed since the last walk was asked for.
+    pub section_vis_changed: bool,
     pub mesh_gate: MeshGate,
     pub vis_valid: bool,
     /// Camera 8-block bucket that last triggered an occlusion walk — movement,
     /// not rotation, drives recomputes (vanilla's cadence).
     pub last_vis_cam: (i32, i32, i32),
+    /// The light the last walk was asked with.
+    pub last_vis_light: Option<Light>,
     /// Whether a walk is in flight; its result is applied a few frames later.
     pub vis_walk_pending: bool,
     /// Bumped when the level is cleared, so an older walk's result is dropped.
@@ -763,10 +768,12 @@ impl GameState {
             in_view_masks: HashMap::new(),
             walker: occlusion_graph::Walker::spawn(),
             compiled: HashMap::new(),
-            section_vis_epoch: HashMap::new(),
+            section_vis: HashMap::new(),
+            section_vis_changed: false,
             mesh_gate: MeshGate::default(),
             vis_valid: false,
             last_vis_cam: (i32::MIN, i32::MIN, i32::MIN),
+            last_vis_light: None,
             vis_walk_pending: false,
             vis_generation: 0,
             chunk_occlusion_enabled: true,
@@ -1876,7 +1883,7 @@ impl GameState {
         self.walker.update(clear);
         self.vis_generation += 1;
         self.vis_walk_pending = false;
-        self.section_vis_epoch.clear();
+        self.section_vis.clear();
         self.clear_visibility();
         self.vis_valid = false;
     }
@@ -2087,9 +2094,11 @@ impl GameState {
         }
         let pos = mesh.pos;
         for (si, vis) in std::mem::take(&mut mesh.visibility) {
-            let e = self.section_vis_epoch.entry((pos, si)).or_insert(0);
-            if mesh.upload_epoch >= *e {
-                *e = mesh.upload_epoch;
+            let unknown = (0, VisibilitySet::unknown());
+            let known = self.section_vis.entry((pos, si)).or_insert(unknown);
+            if mesh.upload_epoch >= known.0 {
+                self.section_vis_changed |= known.1 != vis;
+                *known = (mesh.upload_epoch, vis);
                 self.walker
                     .update(occlusion_graph::Update::Section { pos, si, vis });
             }
@@ -2160,10 +2169,11 @@ impl GameState {
             }
             self.in_view_masks = result.in_view;
             self.vis_valid = true;
-            renderer.set_chunk_visibility(result.draw);
+            renderer.set_chunk_visibility(result.draw, result.lit_through);
         }
 
-        // Schedule the next walk on 8-block movement, chunk loads, or an
+        // Schedule the next walk on 8-block movement, chunk loads, sections
+        // that opened or closed, a turn of a shader pack's light, or an
         // invalidated result (`!vis_valid`, e.g. the F3+O toggle forcing a
         // recompute while stationary), one in flight.
         let eye = renderer.camera_render_position();
@@ -2172,10 +2182,21 @@ impl GameState {
             (eye.y / 8.0).floor() as i32,
             (eye.z / 8.0).floor() as i32,
         );
+        let light = renderer.shadow_light();
+        let relit = match (&light, &self.last_vis_light) {
+            (Some(light), Some(last)) => light.turned_since(last),
+            (light, last) => light.is_some() != last.is_some(),
+        };
         if !self.vis_walk_pending
-            && (!self.vis_valid || cam_bucket != self.last_vis_cam || loads_happened)
+            && (!self.vis_valid
+                || cam_bucket != self.last_vis_cam
+                || loads_happened
+                || self.section_vis_changed
+                || relit)
         {
             self.last_vis_cam = cam_bucket;
+            self.last_vis_light = light;
+            self.section_vis_changed = false;
             self.vis_walk_pending = true;
             self.walker.walk(occlusion_graph::Walk {
                 generation: self.vis_generation,
@@ -2186,6 +2207,7 @@ impl GameState {
                 min_y: self.chunk_store.min_y(),
                 section_count: self.chunk_store.section_count(),
                 occlusion: self.chunk_occlusion_enabled,
+                light,
             });
         }
     }

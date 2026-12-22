@@ -32,6 +32,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use glam::{DVec3, Vec3};
+
 use super::class_view;
 use super::clock::Clock;
 use super::graph::textures::texture_format;
@@ -80,6 +82,19 @@ impl Active {
         match self {
             Self::Iris(iris) => iris.graphs.fits(device, size),
             Self::Native(native) => native.fits(device, size),
+        }
+    }
+
+    /// Whether an Iris pack's next frame, of size `size` with the eye at
+    /// `eye` and its frustum's edges along `edges`, may read the shadow maps
+    /// its last ones did.
+    pub fn keeps_shadows(&self, size: [u32; 2], eye: DVec3, edges: [Vec3; 4]) -> bool {
+        match self {
+            Self::Iris(iris) => {
+                let epoch = iris.graphs.shadow_epoch(size);
+                iris.renderer.keeps_shadows(epoch, eye, edges)
+            }
+            Self::Native(_) => false,
         }
     }
 
@@ -828,7 +843,10 @@ impl Packs {
                         .map_err(|e| e.to_string())
                         .and_then(|files| {
                             let lowered = lower_iris(&files, &dimension, &device, cancel)?;
-                            let graphs = PackGraphs::iris(lowered.graph.clone())?;
+                            let graphs = PackGraphs::iris(
+                                lowered.graph.clone(),
+                                lowered.kept_shadows.as_ref(),
+                            )?;
                             graphs.check_textures(&device)?;
                             Ok((files, lowered, graphs))
                         });

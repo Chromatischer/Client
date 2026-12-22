@@ -28,6 +28,10 @@ pub struct FrameGraph {
     /// The voxels along each axis of the window around the eye that
     /// `pomme::voxels` gives its shaders, if it asks for one.
     pub voxels: Option<[u32; 3]>,
+    /// Pairs of like [`Lifetime::External`] textures that change places
+    /// after every frame, so the next one finds each one's contents in the
+    /// other.
+    pub exchanges: Vec<[ResourceId; 2]>,
 }
 
 impl FrameGraph {

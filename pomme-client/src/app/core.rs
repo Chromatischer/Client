@@ -786,7 +786,7 @@ impl GameState {
             self.mesh_gate.remove(mask, sections as u32);
         }
         for si in 0..sections {
-            self.section_vis_epoch.remove(&(pos, si));
+            self.section_vis.remove(&(pos, si));
         }
         self.walker.update(VisUpdate::Unload { pos, sections });
     }

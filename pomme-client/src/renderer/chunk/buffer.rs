@@ -3,9 +3,10 @@ use std::mem::offset_of;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 
-use super::mesher::{ChunkAABB, ChunkMeshData, PackedVertex, QuadRecord, SectionMesh};
+use super::casters::Casters;
+use super::mesher::{ChunkAABB, ChunkMeshData, FACINGS, PackedVertex, QuadRecord, SectionMesh};
 use super::tlsf::Tlsf;
 use crate::position::{BlockPos, ChunkPos};
 use crate::renderer::rhi::IndirectDrawFeatures;
@@ -99,9 +100,13 @@ const CULL_BINDINGS: &[rhi::BindGroupLayoutEntry] = &[
     rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::COMPUTE),
     rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::COMPUTE),
 ];
-/// A draw count per arena, then an index count per arena.
-const COUNTS_SIZE: u64 = (2 * MAX_ARENAS * size_of::<u32>()) as u64;
+/// A draw count per arena, an index count per arena, then the sections drawn.
+const COUNTS: usize = 2 * MAX_ARENAS + 1;
+const COUNTS_SIZE: u64 = (COUNTS * size_of::<u32>()) as u64;
 const FRUSTUM_SIZE: u64 = size_of::<FrustumData>() as u64;
+/// The most planes a view is culled against: a shadow view's frustum, and
+/// those around the light's beams through the camera's ([`super::casters`]).
+const MAX_PLANES: usize = 6 + super::casters::MAX_BEAM_PLANES;
 /// Column slots the visibility masks start with room for.
 const INITIAL_COLUMNS: usize = 1 << 14;
 /// The least meta slots an arena's segment holds; segments grow by doubling
@@ -224,7 +229,13 @@ pub(crate) struct ChunkMeta {
     /// for none.
     uploaded_ms: u32,
     _pad: u32,
+    /// How many of the solid then of the cutout indices each facing has, but
+    /// for those facing no one way, which are the rest.
+    facing_index_counts: [[u32; FACINGS - 1]; 2],
 }
+
+/// `cull.comp`'s `MAX_RUNS`: the most draws it makes of one section's layer.
+const MAX_RUNS: usize = 3;
 
 impl ChunkMeta {
     /// An instance entry for a draw outside the chunk arenas: just the
@@ -310,6 +321,23 @@ pub const CHUNK_VERTEX_BUFFERS: [rhi::VertexBufferLayout<'static>; 2] = [
     },
 ];
 
+/// A column's visible sections, a bit each, as `cull.comp` reads them.
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ColumnVisibility {
+    camera: u32,
+    /// Those a shadow pass's light may reach through rock
+    /// ([`super::rock_light`]).
+    lit_through: u32,
+}
+
+impl ColumnVisibility {
+    const UNKNOWN: Self = Self {
+        camera: u32::MAX,
+        lit_through: u32::MAX,
+    };
+}
+
 /// `VkDrawIndexedIndirectCommand`.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -329,7 +357,11 @@ fn origin_dvec(origin: [i32; 3]) -> DVec3 {
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrustumData {
-    planes: [[f32; 4]; 6],
+    /// The first `plane_count` are set, the view's frustum first.
+    planes: [[f32; 4]; MAX_PLANES],
+    /// For a shadow pass, the direction toward the light, and how close to
+    /// its beam through the eye the planes after the frustum's don't count.
+    light: [f32; 4],
     /// Meta slots to walk: every segment, headroom included.
     chunk_count: u32,
     /// Camera block position (the render anchor as integers); the cull
@@ -339,11 +371,14 @@ struct FrustumData {
     frac: [f32; 3],
     /// Milliseconds since the store was made, for the fade.
     now_ms: u32,
-    /// Whether the columns' occlusion masks apply.
-    use_visibility: u32,
+    /// Whether the view is a shadow pass's, not the camera's.
+    shadow: u32,
     /// How long a section fades in.
     fade_ms: u32,
-    _pad: [u32; 2],
+    plane_count: u32,
+    /// The facings a shadow pass's light sees the front of, a bit each in the
+    /// order a section's indices have them.
+    lit_facings: u32,
     /// Per arena, where its segment starts and how many sections it holds,
     /// four to a row as std140 lays `uint` arrays out.
     arena_base: [[u32; 4]; MAX_ARENAS / 4],
@@ -351,8 +386,8 @@ struct FrustumData {
 }
 
 // The sizes `cull.comp` lays these out at.
-const _: () = assert!(size_of::<ChunkMeta>() == 80);
-const _: () = assert!(size_of::<FrustumData>() == 2192);
+const _: () = assert!(size_of::<ChunkMeta>() == 128);
+const _: () = assert!(size_of::<FrustumData>() == 2352);
 
 /// The columns with uploaded sections, each in a slot the visibility masks
 /// and the metas refer to it by.
@@ -748,6 +783,8 @@ pub(crate) struct SectionAlloc {
     /// Leading indices belonging to the solid (no-discard) pass; the rest are
     /// cutout.
     solid_index_count: u32,
+    /// [`SectionMesh::facing_index_counts`].
+    facing_index_counts: [[u32; FACINGS]; 2],
     /// Translucent water indices, stored right after the opaque ones in the
     /// same index allocation and drawn in a separate blended pass.
     translucent_index_count: u32,
@@ -797,6 +834,9 @@ impl SectionAlloc {
             section: self.section_index as u32,
             uploaded_ms: self.uploaded_ms,
             _pad: 0,
+            facing_index_counts: self
+                .facing_index_counts
+                .map(|[z, y, x, _, east, up, south]| [z, y, x, east, up, south]),
         }
     }
 }
@@ -851,6 +891,7 @@ impl SectionAlloc {
             first_index: 0,
             index_count: 6,
             solid_index_count: 6,
+            facing_index_counts: [[6, 0, 0, 0, 0, 0, 0], [0; FACINGS]],
             translucent_index_count: 0,
             idx_len: 6,
             vertex_offset: 0,
@@ -1446,9 +1487,10 @@ pub struct ChunkBufferStore {
     /// the CPU visibility graph. A column absent here defaults to fully
     /// visible, so freshly-loaded-but-not-yet-graphed columns still draw.
     chunk_visibility: Arc<HashMap<ChunkPos, u32>>,
+    lit_through: Arc<HashMap<ChunkPos, u32>>,
     /// The masks by column slot, as the cull reads them, and the frame slots
     /// still to receive them.
-    column_visibility: Vec<u32>,
+    column_visibility: Vec<ColumnVisibility>,
     visibility_pending: u32,
     /// Per frame slot, the metas and the column masks the culls read.
     meta_buffers: Vec<rhi::backend::Buffer>,
@@ -1483,7 +1525,7 @@ pub struct ChunkBufferStore {
     fade_ms: u32,
     /// Post-cull section draw count read back from the GPU (lags a few frames);
     /// exposed for the debug overlay so occlusion's effect is visible.
-    last_draw_count: u32,
+    last_section_count: u32,
     /// Indices the last cull's draws of every layer covered.
     last_index_count: u32,
 
@@ -1577,6 +1619,7 @@ impl ChunkBufferStore {
             add_arena_failures: 0,
             lists: Lists::default(),
             chunk_visibility: Arc::default(),
+            lit_through: Arc::default(),
             column_visibility: Vec::new(),
             visibility_pending: 0,
             bare_uploads: HashMap::new(),
@@ -1604,7 +1647,7 @@ impl ChunkBufferStore {
             cull_layout,
             fade_enabled: false,
             fade_ms: crate::ui::menu::DEFAULT_CHUNK_FADE_MS,
-            last_draw_count: 0,
+            last_section_count: 0,
             last_index_count: 0,
             frame_seq: 0,
             pending_free: VecDeque::new(),
@@ -1614,7 +1657,7 @@ impl ChunkBufferStore {
     /// Sections drawn last time this frame slot ran (post frustum + occlusion
     /// cull). Read back from the GPU count buffer, so it lags a few frames.
     pub fn sections_drawn(&self) -> u32 {
-        self.last_draw_count
+        self.last_section_count
     }
 
     /// Triangles the last cull drew, every layer.
@@ -1728,6 +1771,7 @@ impl ChunkBufferStore {
             vtx_off: u32,
             idx_off: u32,
             solid_index_count: u32,
+            facing_index_counts: [[u32; FACINGS]; 2],
             aabb: ChunkAABB,
             origin: [i32; 3],
         }
@@ -1883,6 +1927,7 @@ impl ChunkBufferStore {
                     vtx_off,
                     idx_off,
                     solid_index_count: sec.solid_index_count,
+                    facing_index_counts: sec.facing_index_counts,
                     aabb: sec.aabb,
                     origin: [
                         mesh.pos.x * 16,
@@ -2009,6 +2054,7 @@ impl ChunkBufferStore {
                     first_index: p.idx_off,
                     index_count: p.indices.len() as u32,
                     solid_index_count: p.solid_index_count,
+                    facing_index_counts: p.facing_index_counts,
                     translucent_index_count: p.translucent_indices.len() as u32,
                     idx_len: p.index_len,
                     vertex_offset: p.vtx_off as i32,
@@ -2063,10 +2109,11 @@ impl ChunkBufferStore {
         let slot = self.lists.columns.slot_or_insert(pos) as usize;
         if self.column_visibility.len() <= slot {
             // The buffers may still hold a mask from before a clear.
-            self.column_visibility.resize(slot + 1, u32::MAX);
+            self.column_visibility
+                .resize(slot + 1, ColumnVisibility::UNKNOWN);
             self.visibility_pending = MAX_FRAMES_IN_FLIGHT as u32;
         }
-        let mask = self.chunk_visibility.get(&pos).copied().unwrap_or(u32::MAX);
+        let mask = self.visibility_of(&pos);
         if self.column_visibility[slot] != mask {
             self.column_visibility[slot] = mask;
             self.visibility_pending = MAX_FRAMES_IN_FLIGHT as u32;
@@ -2772,38 +2819,55 @@ impl ChunkBufferStore {
         self.fade_ms = fade_ms;
     }
 
-    /// Push the CPU visibility graph's per-column visible-section masks.
+    /// Push the CPU visibility graph's per-column masks, of the sections the
+    /// camera may see and those a shadow pass's light may reach through rock.
     /// Columns not present default to fully visible, so the cull only omits
     /// sections the graph proved occluded.
-    pub fn set_chunk_visibility(&mut self, vis: Arc<HashMap<ChunkPos, u32>>) {
+    pub fn set_chunk_visibility(
+        &mut self,
+        vis: Arc<HashMap<ChunkPos, u32>>,
+        lit_through: Arc<HashMap<ChunkPos, u32>>,
+    ) {
         self.chunk_visibility = vis;
+        self.lit_through = lit_through;
         for (slot, column) in self.lists.columns.iter() {
-            self.column_visibility[slot as usize] = self
-                .chunk_visibility
-                .get(&column.pos)
-                .copied()
-                .unwrap_or(u32::MAX);
+            self.column_visibility[slot as usize] = self.visibility_of(&column.pos);
         }
         self.visibility_pending = MAX_FRAMES_IN_FLIGHT as u32;
     }
 
-    /// The cull's view of the frame: the camera, the clock and the segments.
+    fn visibility_of(&self, pos: &ChunkPos) -> ColumnVisibility {
+        ColumnVisibility {
+            camera: self.chunk_visibility.get(pos).copied().unwrap_or(u32::MAX),
+            lit_through: self.lit_through.get(pos).copied().unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The cull's view of the frame, a shadow pass's with `casters`: the
+    /// camera, the clock and the segments.
     fn frustum_data(
         &self,
         frustum: &[[f32; 4]; 6],
+        casters: Option<&Casters>,
         anchor: DVec3,
         eye: DVec3,
-        use_visibility: bool,
     ) -> FrustumData {
+        let mut planes = [[0.0; 4]; MAX_PLANES];
+        let beams = casters.map_or(&[][..], |c| &c.beams);
+        let plane_count = frustum.len() + beams.len();
+        planes[..frustum.len()].copy_from_slice(frustum);
+        planes[frustum.len()..plane_count].copy_from_slice(beams);
         let mut data = FrustumData {
-            planes: *frustum,
+            planes,
+            light: casters.map_or([0.0; 4], |c| c.toward.extend(c.around_eye).to_array()),
             chunk_count: self.lists.slots(),
             cam_block: anchor.as_ivec3().to_array(),
             frac: (eye - anchor).as_vec3().to_array(),
             now_ms: self.now_ms(),
-            use_visibility: u32::from(use_visibility),
+            shadow: u32::from(casters.is_some()),
             fade_ms: self.fade_ms,
-            _pad: [0; 2],
+            plane_count: plane_count as u32,
+            lit_facings: casters.map_or(0, |c| facings_toward(c.toward)),
             arena_base: [[0; 4]; MAX_ARENAS / 4],
             arena_len: [[0; 4]; MAX_ARENAS / 4],
         };
@@ -2857,23 +2921,22 @@ impl ChunkBufferStore {
         }
 
         // This frame slot's GPU work has completed (fence-waited at frame
-        // start), so its readback holds the previous cull's totals: per layer,
-        // the draws per arena then the indices per arena.
-        (self.last_draw_count, self.last_index_count) = self.count_readbacks[frame].read(|bytes| {
-            let words: &[u32] = bytemuck::cast_slice(bytes);
-            let (layers, _) = words.as_chunks::<{ 2 * MAX_ARENAS }>();
-            let mut draws = 0;
-            let mut indices = 0;
-            for (layer, counts) in layers.iter().enumerate() {
-                let (per_arena, per_arena_indices) = counts.split_at(MAX_ARENAS);
-                if layer != Layer::Translucent as usize {
-                    draws += per_arena.iter().sum::<u32>();
+        // start), so its readback holds the previous cull's totals.
+        (self.last_section_count, self.last_index_count) =
+            self.count_readbacks[frame].read(|bytes| {
+                let words: &[u32] = bytemuck::cast_slice(bytes);
+                let (layers, _) = words.as_chunks::<COUNTS>();
+                let mut sections = 0;
+                let mut indices = 0;
+                for (layer, counts) in layers.iter().enumerate() {
+                    if layer != Layer::Translucent as usize {
+                        sections += counts[2 * MAX_ARENAS];
+                    }
+                    indices += counts[MAX_ARENAS..2 * MAX_ARENAS].iter().sum::<u32>();
                 }
-                indices += per_arena_indices.iter().sum::<u32>();
-            }
-            (draws, indices)
-        });
-        let data = self.frustum_data(frustum, anchor, eye, true);
+                (sections, indices)
+            });
+        let data = self.frustum_data(frustum, None, anchor, eye);
         self.camera.cull(
             encoder,
             &self.compute_pipeline,
@@ -2904,22 +2967,21 @@ impl ChunkBufferStore {
         self.fade_enabled = true;
     }
 
-    /// Culls every section, the camera's occluded ones too, against a shader
-    /// pack's shadow view `frustum`, after this frame's
-    /// [`Self::dispatch_cull`].
+    /// Culls the sections for a shader pack's shadow pass, which draws
+    /// `casters`, after this frame's [`Self::dispatch_cull`].
     pub fn dispatch_shadow_cull(
         &mut self,
         device: &rhi::backend::Device,
         encoder: &rhi::backend::CommandEncoder,
         frame: usize,
-        frustum: &[[f32; 4]; 6],
+        casters: &Casters,
         anchor: DVec3,
         eye: DVec3,
     ) {
         if self.lists.columns.is_empty() {
             return;
         }
-        let data = self.frustum_data(frustum, anchor, eye, false);
+        let data = self.frustum_data(&casters.view, Some(casters), anchor, eye);
         // Both culls write the sections' fade.
         encoder.transition_buffers(rhi::BufferUse::StorageWrite, rhi::BufferUse::StorageWrite);
         let shadow = self.shadow.get_or_insert_with(|| {
@@ -2982,8 +3044,8 @@ impl ChunkBufferStore {
             if let Some(set) = records {
                 pass.set_bind_group(set, arena.records);
             }
-            let max_draws = segment.metas.len() as u32;
-            let offset = u64::from(segment.base * stride);
+            let max_draws = (segment.metas.len() * MAX_RUNS) as u32;
+            let offset = u64::from(segment.base * stride) * MAX_RUNS as u64;
             if self.indirect_draw.count {
                 let count_offset = (id * size_of::<u32>()) as u64;
                 pass.draw_indexed_indirect_count(
@@ -3026,6 +3088,17 @@ impl ChunkBufferStore {
     }
 }
 
+/// The facings ([`FACINGS`]) with their front toward `light`, a bit each.
+fn facings_toward(light: Vec3) -> u32 {
+    // Those the light all but grazes count both ways.
+    const GRAZE: f32 = 0.02;
+    let seen = [-light.z, -light.y, -light.x, 1.0, light.x, light.y, light.z];
+    (0..)
+        .zip(seen)
+        .filter(|(_, toward)| *toward > -GRAZE)
+        .fold(0, |bits, (facing, _)| bits | 1 << facing)
+}
+
 /// Per frame slot, a meta buffer of `draws` slots.
 fn meta_buffers(device: &rhi::backend::Device, draws: usize) -> Vec<rhi::backend::Buffer> {
     util::create_per_frame_host_buffers(
@@ -3040,7 +3113,7 @@ fn meta_buffers(device: &rhi::backend::Device, draws: usize) -> Vec<rhi::backend
 fn visibility_buffers(device: &rhi::backend::Device, columns: usize) -> Vec<rhi::backend::Buffer> {
     util::create_per_frame_host_buffers(
         device,
-        (columns * size_of::<u32>()) as u64,
+        (columns * size_of::<ColumnVisibility>()) as u64,
         rhi::BufferUsages::STORAGE,
         "column_visibility",
     )
@@ -3298,7 +3371,7 @@ impl DrawList {
         layout: rhi::backend::BindGroupLayout,
         meta: &[rhi::backend::Buffer],
         visibility: &[rhi::backend::Buffer],
-        draws: usize,
+        sections: usize,
     ) -> Self {
         let count = |name: &str| {
             util::create_per_frame_host_buffers(
@@ -3325,15 +3398,15 @@ impl DrawList {
                 count("draw_count_water"),
             ],
         };
-        this.regrow(device, draws);
+        this.regrow(device, sections);
         this.bind(device, layout, meta, visibility);
         this
     }
 
-    /// Remakes the per-frame indirect buffers to hold `draws`; the caller
-    /// binds after.
-    fn regrow(&mut self, device: &rhi::backend::Device, draws: usize) {
-        let size = (draws * size_of::<DrawCommand>()) as u64;
+    /// Remakes the per-frame indirect buffers to hold every draw of
+    /// `sections`; the caller binds after.
+    fn regrow(&mut self, device: &rhi::backend::Device, sections: usize) {
+        let size = (sections * MAX_RUNS * size_of::<DrawCommand>()) as u64;
         for (buffers, name) in self.draws.iter_mut().zip([
             "indirect_cmds",
             "indirect_cmds_cutout",
@@ -3424,6 +3497,13 @@ mod tests {
     use std::collections::hash_map::Entry;
 
     use super::*;
+
+    #[test]
+    fn light_meets_the_facings_turned_toward_it() {
+        // West and up, along no z: facings -X and +Y, any, and both z ones.
+        let light = Vec3::new(-0.6, 0.8, 0.0);
+        assert_eq!(facings_toward(light), 0b110_1101);
+    }
 
     #[test]
     fn arenas_hold_whole_quads_and_a_record_each() {
@@ -3541,6 +3621,7 @@ mod tests {
 
     #[test]
     fn segments_lie_back_to_back_with_headroom() {
+        const META: usize = size_of::<ChunkMeta>();
         let mut lists = Lists::default();
         let pos = ChunkPos::new(0, 0);
         lists.list(pos, -64, [0, 1], 0);
@@ -3563,16 +3644,16 @@ mod tests {
         // slots included, for each frame slot in flight.
         let mut writes = Vec::new();
         lists.write_pending(|offset, metas| writes.push((offset, metas.len())));
-        assert_eq!(writes, [(0, 128), (128 * 80, 64), (192 * 80, 64)]);
+        assert_eq!(writes, [(0, 128), (128 * META, 64), (192 * META, 64)]);
         for _ in 1..MAX_FRAMES_IN_FLIGHT {
             lists.write_pending(|_, _| {});
         }
         lists.remove_sections(0, |s| s.section_index != 2);
         writes.clear();
         lists.write_pending(|offset, metas| writes.push((offset, metas.len())));
-        assert_eq!(writes, [(192 * 80, 1)]);
+        assert_eq!(writes, [(192 * META, 1)]);
         lists.write_pending(|offset, metas| writes.push((offset, metas.len())));
-        assert_eq!(writes, [(192 * 80, 1), (192 * 80, 1)]);
+        assert_eq!(writes, [(192 * META, 1), (192 * META, 1)]);
     }
 
     fn need(vertices: u64) -> Need {

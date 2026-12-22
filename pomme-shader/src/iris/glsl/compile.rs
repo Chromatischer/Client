@@ -51,7 +51,15 @@ pub fn compile_using(
     })?;
     // Packs draw in OpenGL's orientation; naga's default flips `gl_Position.y`
     // into Vulkan's, which would turn every pass, full-screen ones too.
-    let mut options = naga::back::spv::Options::default();
+    //
+    // Its guards against endless loops and division by zero are WGSL's, not
+    // GLSL's: the counter in every loop keeps drivers from unrolling it, and
+    // an offset table indexed inside then lives in memory.
+    let mut options = naga::back::spv::Options {
+        force_loop_bounding: false,
+        emit_int_div_checks: false,
+        ..naga::back::spv::Options::default()
+    };
     options
         .flags
         .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);

@@ -23,6 +23,10 @@ struct ChunkMeta {
     uint section;
     uint uploaded_ms;
     uint pad;
+    // Of the solid then the cutout indices, how many face -Z, -Y, -X, +X, +Y
+    // and +Z. They lie in that order, those facing no one way between -X and
+    // +X.
+    uint facing_index_counts[2 * 6];
 };
 
 struct DrawCmd {
@@ -38,7 +42,13 @@ layout(set = 0, binding = 0) buffer MetaBuf {
 };
 
 layout(set = 0, binding = 1) uniform FrustumBuf {
-    vec4 planes[6];
+    // `MAX_PLANES`, the first `plane_count` of them set: the view's frustum,
+    // then for a shadow pass those around the light's beams through the
+    // camera's view.
+    vec4 planes[15];
+    // For a shadow pass, the direction toward the light, and how close to its
+    // beam through the eye a section needn't be in the others.
+    vec4 light;
     // Meta slots to walk: every arena's segment, headroom included.
     uint chunk_count;
     // Camera block position plus the eye's small offset from it; the
@@ -51,14 +61,15 @@ layout(set = 0, binding = 1) uniform FrustumBuf {
     float frac_y;
     float frac_z;
     uint now_ms;
-    // Whether the occlusion masks apply (the camera view) or not (a shadow
-    // view, which draws occluded sections too).
-    uint use_visibility;
+    // Whether the view is a shader pack's shadow pass, not the camera's.
+    uint shadow;
     // How long a section fades in (`SectionRenderDispatcher` fade-in), 0 for
     // none.
     uint fade_ms;
-    uint pad1;
-    uint pad2;
+    uint plane_count;
+    // The facings the shadow pass's light sees the front of, a bit each as
+    // `visible_facings` has them.
+    uint lit_facings;
     // Per arena, where its segment of meta slots and draws starts and how
     // many sections it holds; the rest of the segment is headroom.
     uvec4 arena_base[64];
@@ -89,15 +100,30 @@ layout(set = 0, binding = 7) buffer WaterCountBuf {
     uint water_draw_counts[];
 };
 
-// Per column slot, the occlusion graph's mask of visible sections.
+struct ColumnVisibility {
+    // The sections the camera may see.
+    uint camera;
+    // Those the shadow pass's light may reach through rock.
+    uint lit_through;
+};
+
+// Per column slot.
 layout(set = 0, binding = 8) readonly buffer VisibilityBuf {
-    uint column_visibility[];
+    ColumnVisibility column_visibility[];
 };
 
 const uint SOLID = 0u;
 const uint CUTOUT = 1u;
 const uint WATER = 2u;
 const uint MAX_ARENAS = 256u;
+// After a layer's draw counts and index totals per arena, how many sections
+// they draw.
+const uint SECTIONS = 2u * MAX_ARENAS;
+// The most draws of one layer a section takes, `MAX_RUNS`.
+const uint MAX_RUNS = 3u;
+const uint ALL_FACINGS = 127u;
+// Hidden indices worth drawing to save a draw.
+const uint SMALL_GAP = 96u;
 
 // Emit one indexed draw covering [first..first+count) for this section into
 // its arena's draws of `layer`. The per-instance attributes (origin + fade)
@@ -112,16 +138,78 @@ void emit(ChunkMeta m, uint base, uint count, uint first, uint idx, uint layer) 
     d.first_index = first;
     d.vertex_offset = m.vertex_offset;
     d.first_instance = idx;
+    uint at = base * MAX_RUNS;
     if (layer == SOLID) {
-        draws[base + atomicAdd(draw_counts[m.arena], 1u)] = d;
+        draws[at + atomicAdd(draw_counts[m.arena], 1u)] = d;
         atomicAdd(draw_counts[indices], count);
     } else if (layer == CUTOUT) {
-        cutout_draws[base + atomicAdd(cutout_draw_counts[m.arena], 1u)] = d;
+        cutout_draws[at + atomicAdd(cutout_draw_counts[m.arena], 1u)] = d;
         atomicAdd(cutout_draw_counts[indices], count);
     } else {
-        water_draws[base + atomicAdd(water_draw_counts[m.arena], 1u)] = d;
+        water_draws[at + atomicAdd(water_draw_counts[m.arena], 1u)] = d;
         atomicAdd(water_draw_counts[indices], count);
     }
+}
+
+// Which facings of a section between `mn` and `mx` from the eye it may see,
+// a bit each in the order their indices lie.
+uint visible_facings(vec3 mn, vec3 mx) {
+    // A shader pack may sway a quad, by less than a block.
+    const float SWAY = 1.0;
+    // One may also bend the world down with the distance, which shows the tops
+    // of what stands above the eye.
+    vec2 far = max(abs(mn.xz), abs(mx.xz));
+    float bend = dot(far, far) / 256.0;
+    uint seen = 8u;
+    if (mx.z > -SWAY) seen |= 1u;
+    if (mx.y > -SWAY) seen |= 2u;
+    if (mx.x > -SWAY) seen |= 4u;
+    if (mn.x < SWAY) seen |= 16u;
+    if (mn.y < SWAY + bend) seen |= 32u;
+    if (mn.z < SWAY) seen |= 64u;
+    return seen;
+}
+
+// Emit the draws of an opaque layer's `count` indices from `first` that lie
+// in the facings `seen`, one for each run of them.
+void emit_facings(ChunkMeta m, uint base, uint count, uint first, uint idx, uint layer, uint seen) {
+    uint others = count;
+    for (uint i = 0u; i < 6u; i++) others -= m.facing_index_counts[layer * 6u + i];
+    uint run = 0u;
+    for (uint facing = 0u; facing < 7u; facing++) {
+        uint n = facing == 3u ? others
+            : m.facing_index_counts[layer * 6u + (facing < 3u ? facing : facing - 1u)];
+        if ((seen & (1u << facing)) != 0u || (run != 0u && n <= SMALL_GAP)) {
+            run += n;
+        } else {
+            emit(m, base, run, first, idx, layer);
+            first += run + n;
+            run = 0u;
+        }
+    }
+    emit(m, base, run, first, idx, layer);
+}
+
+// Whether what lies between `mn` and `mx` is beyond one of the planes from
+// `first` up to `last`.
+bool beyond(uint first, uint last, vec3 mn, vec3 mx) {
+    for (uint i = first; i < last; i++) {
+        vec4 p = planes[i];
+        float d = p.x * (p.x >= 0.0 ? mx.x : mn.x)
+                + p.y * (p.y >= 0.0 ? mx.y : mn.y)
+                + p.z * (p.z >= 0.0 ? mx.z : mn.z)
+                + p.w;
+        if (d < 0.0) return true;
+    }
+    return false;
+}
+
+// Whether it may come as close to the light's beam through the eye as
+// `light` has it.
+bool around_eye(vec3 mn, vec3 mx) {
+    vec3 middle = (mn + mx) * 0.5;
+    vec3 aside = middle - light.xyz * dot(middle, light.xyz);
+    return length(aside) <= light.w + length(mx - mn) * 0.5;
 }
 
 void main() {
@@ -133,9 +221,9 @@ void main() {
     uint base = arena_base[m.arena >> 2][m.arena & 3u];
     // A slot in the segment's headroom holds a section that has gone.
     if (idx - base >= arena_len[m.arena >> 2][m.arena & 3u]) return;
-    if (use_visibility != 0u && (column_visibility[m.column] & (1u << m.section)) == 0u) {
-        return;
-    }
+    ColumnVisibility visible = column_visibility[m.column];
+    uint section = 1u << m.section;
+    if (shadow == 0u && (visible.camera & section) == 0u) return;
 
     ivec3 cam = ivec3(cam_x, cam_y, cam_z);
     vec3 frac = vec3(frac_x, frac_y, frac_z);
@@ -151,18 +239,25 @@ void main() {
     vec3 mn = rel + m.aabb_min.xyz;
     vec3 mx = rel + m.aabb_max.xyz;
 
-    for (int i = 0; i < 6; i++) {
-        vec4 p = planes[i];
-        float d = p.x * (p.x >= 0.0 ? mx.x : mn.x)
-                + p.y * (p.y >= 0.0 ? mx.y : mn.y)
-                + p.z * (p.z >= 0.0 ? mx.z : mn.z)
-                + p.w;
-        if (d < 0.0) return;
-    }
+    if (beyond(0u, 6u, mn, mx)) return;
+    if (beyond(6u, plane_count, mn, mx) && !around_eye(mn, mx)) return;
 
     // Indices split solid first, then cutout, then water.
     uint solid_count = m.solid_index_count;
-    emit(m, base, solid_count, m.first_index, idx, SOLID);
-    emit(m, base, m.index_count - solid_count, m.first_index + solid_count, idx, CUTOUT);
+    uint cutout_count = m.index_count - solid_count;
+    uint solid_facings = ALL_FACINGS;
+    uint cutout_facings = ALL_FACINGS;
+    if (shadow == 0u) {
+        solid_facings = visible_facings(mn, mx);
+        cutout_facings = solid_facings;
+    } else if ((visible.lit_through & section) == 0u) {
+        // A pack's shadow pass draws both sides of everything, but light that
+        // comes through air meets the front of solid blocks first.
+        solid_facings = lit_facings;
+    }
+    emit_facings(m, base, solid_count, m.first_index, idx, SOLID, solid_facings);
+    emit_facings(m, base, cutout_count, m.first_index + solid_count, idx, CUTOUT, cutout_facings);
+    if (solid_count != 0u) atomicAdd(draw_counts[SECTIONS], 1u);
+    if (cutout_count != 0u) atomicAdd(cutout_draw_counts[SECTIONS], 1u);
     emit(m, base, m.water_index_count, m.first_index + m.index_count, idx, WATER);
 }

@@ -4,15 +4,19 @@
 //! clears, copies, barriers and render passes; [`PackRenderer`] binds a
 //! program into the one it opened.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use glam::{DVec3, IVec2, IVec3, Mat4, Vec3, Vec4};
 use pomme_shader::graph::texture;
 use pomme_shader::ir::{FrameGraph, PassKind, ResourceId, ResourceKind};
 
+use crate::renderer::camera::Camera;
 use crate::renderer::chunk::atlas::TextureAtlas;
+use crate::renderer::chunk::casters::{self, Casters};
+use crate::renderer::chunk::rock_light::Light;
 use crate::renderer::geometry::Source;
 use crate::renderer::graph::owned_places;
 use crate::renderer::graph::textures::{Textures, texture_format};
@@ -24,7 +28,7 @@ use crate::renderer::{MAX_FRAMES_IN_FLIGHT, util};
 use crate::shaderpack::block_ids::PackBlockIds;
 use crate::shaderpack::directives::ShadowSettings;
 use crate::shaderpack::expr::Value;
-use crate::shaderpack::glsl::translate::{SamplerKind, UniformType};
+use crate::shaderpack::glsl::translate::{SamplerKind, Translated, Uniform, UniformType};
 use crate::shaderpack::lower::{Draw, Lowered, PassProgram};
 use crate::shaderpack::noise::NoiseTexture;
 use crate::shaderpack::programs::Gbuffers;
@@ -131,6 +135,9 @@ pub struct PackFrame {
     pub fog: [f32; 2],
     pub near: f32,
     pub far: f32,
+    /// The planes around what shadow maps drawn this frame are for: the
+    /// camera's frustum, wider if later frames may read them too.
+    pub shadowed: [[f32; 4]; 6],
     /// `eyeBrightness`: the eye's block and sky light, 0..240.
     pub eye_light: [f32; 2],
     pub eye_in_water: bool,
@@ -162,7 +169,10 @@ pub struct PackWorld {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniform {
     view: [f32; 16],
+    view_inverse: [f32; 16],
     projection: [f32; 16],
+    projection_inverse: [f32; 16],
+    view_projection: [f32; 16],
     eye: [f32; 4],
     anchor: [i32; 4],
     atlas_size: [f32; 4],
@@ -191,14 +201,10 @@ struct Program {
     layout: rhi::backend::PipelineLayout,
     uniform_layout: rhi::backend::BindGroupLayout,
     sampler_layout: rhi::backend::BindGroupLayout,
-    uniform_buffers: Vec<rhi::backend::Buffer>,
     uniform_sets: Vec<rhi::backend::BindGroup>,
-    /// The program's textures, over the generation of them
-    /// [`PackRenderer::bind_textures`] last saw.
-    sampler_set: Option<rhi::backend::BindGroup>,
-    /// The render pass a sky program's runs of draws open, over its own
-    /// targets.
-    own_pass: Option<OwnPass>,
+    /// What names the pack's textures, for each [`Textures::turn`], over the
+    /// generation of them [`PackRenderer::bind_textures`] last saw.
+    bound: [Option<Bound>; 2],
     compiled: Arc<CompiledProgram>,
     /// The `gbuffers_*` programs of its pass it stands for.
     fills: Vec<Gbuffers>,
@@ -208,6 +214,14 @@ struct Program {
     /// What each of the interface's samplers reads of the graph, in its
     /// order.
     samplers: Vec<Option<Sampled>>,
+}
+
+/// A program's bindings that name the pack's textures.
+struct Bound {
+    samplers: rhi::backend::BindGroup,
+    /// The render pass a sky program's runs of draws open, over its own
+    /// targets.
+    own_pass: Option<OwnPass>,
 }
 
 struct OwnPass {
@@ -282,20 +296,14 @@ fn destroy_passes(device: &rhi::backend::Device, passes: &mut Passes) {
 }
 
 impl Program {
-    /// Gives a program its uniform buffers, and its uniform sets over them
-    /// and `frame_buffers`, one per frame in flight.
+    /// Makes the program's uniform sets over `block`'s buffers and
+    /// `frame_buffers`, one per frame in flight.
     fn bind_uniforms(
         &mut self,
         device: &rhi::backend::Device,
+        block: &Block,
         frame_buffers: &[rhi::backend::Buffer],
     ) {
-        let uniform_size = u64::from(self.compiled.interface.uniform_size);
-        self.uniform_buffers = util::create_per_frame_host_buffers(
-            device,
-            uniform_size,
-            rhi::BufferUsages::UNIFORM,
-            "pack_uniforms",
-        );
         self.uniform_sets = (0..MAX_FRAMES_IN_FLIGHT)
             .map(|frame| {
                 device.create_bind_group(
@@ -304,8 +312,8 @@ impl Program {
                         (
                             0,
                             rhi::backend::BindingResource::uniform(
-                                &self.uniform_buffers[frame],
-                                uniform_size,
+                                &block.buffers[frame],
+                                u64::from(self.compiled.interface.uniform_size),
                             ),
                         ),
                         (
@@ -321,15 +329,24 @@ impl Program {
             .collect();
     }
 
+    fn own_pass(&self, turn: usize) -> Option<&OwnPass> {
+        self.bound[turn].as_ref()?.own_pass.as_ref()
+    }
+
+    /// Drops what names the pack's textures, which the GPU must be done with.
+    fn unbind(&mut self, device: &rhi::backend::Device) {
+        let bound = self.bound.iter_mut().filter_map(Option::take);
+        util::destroy_bind_groups(device, bound.map(|b| b.samplers));
+    }
+
     fn destroy(mut self, device: &rhi::backend::Device) {
         self.pipeline.destroy(device);
         if let Some(variant) = self.variant {
             variant.destroy(device);
         }
         self.layout.destroy(device);
-        util::destroy_buffers(device, &mut self.uniform_buffers);
         util::destroy_bind_groups(device, self.uniform_sets.drain(..));
-        util::destroy_bind_groups(device, self.sampler_set);
+        self.unbind(device);
         self.uniform_layout.destroy(device);
         self.sampler_layout.destroy(device);
     }
@@ -457,9 +474,12 @@ impl StandIns {
 /// read.
 pub struct PackRenderer {
     passes: Passes,
+    uniforms: Uniforms,
     stand_ins: StandIns,
     /// The [`Textures::generation`] the programs' sampler sets name.
     generation: Option<u64>,
+    /// The [`Textures::turn`] this frame draws in.
+    turn: usize,
     frame_buffers: Vec<rhi::backend::Buffer>,
     /// `PommeFrame` seen from the sun or moon, if the pack has a shadow
     /// pass.
@@ -479,9 +499,10 @@ pub struct PackRenderer {
     pub shadow_casters: ShadowCasters,
     /// Iris's `sky` directive: whether the sky starts with the horizon.
     pub horizon: bool,
-    /// The shadow view's projection times model-view, from the last
-    /// [`Self::prepare`].
-    shadow_view_projection: Mat4,
+    /// How the shadow maps were last drawn.
+    drawn_shadows: Option<DrawnShadows>,
+    /// The [`Textures::epoch`] of this frame.
+    epoch: Option<u64>,
     previous: Option<Previous>,
     frame_counter: u32,
     started: std::time::Instant,
@@ -789,10 +810,8 @@ fn build(
         layout,
         uniform_layout,
         sampler_layout,
-        uniform_buffers: Vec::new(),
         uniform_sets: Vec::new(),
-        sampler_set: None,
-        own_pass: None,
+        bound: [None, None],
         compiled: Arc::clone(compiled),
         fills: program.fills.clone(),
         color: program.color.iter().filter_map(|id| place(*id)).collect(),
@@ -874,6 +893,7 @@ impl PackRenderer {
         } else {
             Vec::new()
         };
+        let mut uniforms = Uniforms::default();
         for pass in passes.values_mut() {
             // A shadow program reads `PommeFrame` as the sun or moon sees it.
             let frames = if shadow(pass) {
@@ -882,13 +902,16 @@ impl PackRenderer {
                 &frame_buffers
             };
             for program in &mut pass.programs {
-                program.bind_uniforms(device, frames);
+                let block = uniforms.block(device, &program.compiled.interface, &custom);
+                program.bind_uniforms(device, block, frames);
             }
         }
         Self {
             passes,
+            uniforms,
             stand_ins: StandIns::new(device, lightmap, noise.as_ref()),
             generation: None,
+            turn: 0,
             frame_buffers,
             shadow_frame_buffers,
             empty_layout: layouts.empty,
@@ -902,7 +925,8 @@ impl PackRenderer {
             shadow_settings,
             shadow_casters,
             horizon,
-            shadow_view_projection: Mat4::IDENTITY,
+            drawn_shadows: None,
+            epoch: None,
             previous: None,
             frame_counter: 0,
             started: std::time::Instant::now(),
@@ -913,37 +937,69 @@ impl PackRenderer {
         }
     }
 
-    /// Makes every program's sampler set over `textures` before the frame
-    /// records, unless they are made: again only once the textures are, as
-    /// after a resize, which also starts the `previous*` uniforms anew. The
-    /// GPU is then done with the old sets, as the textures' remaking waited
-    /// for it.
+    /// Makes every program's sampler set over `textures` for their turn
+    /// before the frame records, unless they are made: again only once the
+    /// textures are, as after a resize, which also starts the `previous*`
+    /// uniforms anew. The GPU is then done with the old sets, as the
+    /// textures' remaking waited for it.
     pub fn bind_textures(
         &mut self,
         device: &rhi::backend::Device,
         textures: &Textures,
     ) -> Result<(), String> {
-        if self.generation == Some(textures.generation()) {
-            return Ok(());
+        self.turn = textures.turn();
+        self.epoch = textures.epoch_now();
+        if self.generation != Some(textures.generation()) {
+            for program in self.passes.values_mut().flat_map(|p| &mut p.programs) {
+                program.unbind(device);
+            }
+            self.generation = Some(textures.generation());
+            self.previous = None;
         }
         for (name, pass) in &mut self.passes {
             for program in &mut pass.programs {
-                util::destroy_bind_groups(device, program.sampler_set.take());
+                if program.bound[self.turn].is_some() {
+                    continue;
+                }
                 let lacks = || format!("pass `{name}` names a texture the graph lacks");
                 let bindings = self
                     .stand_ins
                     .bindings(device, program, textures)
                     .ok_or_else(lacks)?;
-                program.sampler_set =
-                    Some(device.create_bind_group(program.sampler_layout, &bindings));
-                if pass.draw == Some(Draw::Sky) {
-                    program.own_pass = Some(OwnPass::new(program, textures).ok_or_else(lacks)?);
-                }
+                let own_pass = match pass.draw {
+                    Some(Draw::Sky) => Some(OwnPass::new(program, textures).ok_or_else(lacks)?),
+                    _ => None,
+                };
+                program.bound[self.turn] = Some(Bound {
+                    samplers: device.create_bind_group(program.sampler_layout, &bindings),
+                    own_pass,
+                });
             }
         }
-        self.generation = Some(textures.generation());
-        self.previous = None;
         Ok(())
+    }
+
+    /// Whether the next frame, over textures of [`Textures::epoch`] `epoch`
+    /// with the eye at `eye` and its frustum's edges along `edges`, may read
+    /// the shadow maps as they are.
+    pub fn keeps_shadows(&self, epoch: Option<u64>, eye: DVec3, edges: [Vec3; 4]) -> bool {
+        let Some(drawn) = (self.drawn_shadows).filter(|d| epoch.is_some() && d.epoch == epoch)
+        else {
+            return false;
+        };
+        drawn.at.elapsed() + self.since_last_frame() / 2 < SHADOW_INTERVAL
+            && drawn.shadow_what_is_seen(eye, edges)
+    }
+
+    /// Whether the frame after this one is likely to be soon enough to read
+    /// the shadow maps this one draws.
+    pub fn may_keep_shadows(&self) -> bool {
+        self.since_last_frame() * 3 / 2 < SHADOW_INTERVAL
+    }
+
+    fn since_last_frame(&self) -> Duration {
+        self.last_prepare
+            .map_or(Duration::ZERO, |last| last.elapsed())
     }
 
     /// `sunPathRotation`, which tilts the sky's sun and moon too.
@@ -951,14 +1007,28 @@ impl PackRenderer {
         self.shadow_settings.sun_path_rotation
     }
 
-    /// The shadow view's projection times model-view, or `None` if the pack
-    /// has no shadow pass.
-    pub fn shadow_view_projection(&self) -> Option<Mat4> {
-        (!self.shadow_frame_buffers.is_empty()).then_some(self.shadow_view_projection)
+    /// The light the last shadow pass drew from, `None` if the pack has no
+    /// shadow pass.
+    pub fn shadow_light(&self) -> Option<Light> {
+        let drawn = self
+            .drawn_shadows
+            .filter(|_| !self.shadow_frame_buffers.is_empty())?;
+        let ShadowMatrices {
+            model_view,
+            projection,
+        } = drawn.matrices;
+        Some(Light {
+            // The shadow view looks away from the light.
+            toward: model_view.row(2).truncate().normalize(),
+            planes: Camera::planes_from_view_projection(projection * model_view),
+            eye: drawn.camera,
+        })
     }
 
-    /// Fills the frame's uniforms for every program.
-    pub fn prepare(&mut self, frame: usize, data: &PackFrame) {
+    /// Fills the frame's uniforms for every program. A frame that reads the
+    /// shadow maps an earlier one drew has `kept_shadows`.
+    pub fn prepare(&mut self, frame: usize, data: &PackFrame, kept_shadows: bool) {
+        let now = std::time::Instant::now();
         let current = Previous {
             view: data.view,
             projection: data.projection,
@@ -968,7 +1038,10 @@ impl PackRenderer {
         let flat_shade = (data.world.cardinal_light.table().up * 255.0).round() / 255.0;
         let frame_uniform = |view: Mat4, projection: Mat4| FrameUniform {
             view: view.to_cols_array(),
+            view_inverse: view.inverse().to_cols_array(),
             projection: projection.to_cols_array(),
+            projection_inverse: projection.inverse().to_cols_array(),
+            view_projection: (projection * view).to_cols_array(),
             eye: data.eye.extend(0.0).to_array(),
             anchor: data.anchor.extend(0).to_array(),
             atlas_size: [data.atlas_size as f32, data.atlas_size as f32, 0.0, 0.0],
@@ -980,12 +1053,24 @@ impl PackRenderer {
             data.view,
             data.projection,
         )));
-        let shadow = shadow_matrices(
-            &self.shadow_settings,
-            shadow_angle(data.sun_angle_degrees),
-            data.camera,
-        );
-        self.shadow_view_projection = shadow.projection * shadow.model_view;
+        let shadow = match self.drawn_shadows {
+            Some(drawn) if kept_shadows => drawn.seen_from(data.camera),
+            _ => {
+                let matrices = shadow_matrices(
+                    &self.shadow_settings,
+                    shadow_angle(data.sun_angle_degrees),
+                    data.camera,
+                );
+                self.drawn_shadows = Some(DrawnShadows {
+                    matrices,
+                    camera: data.camera,
+                    shadowed: data.shadowed,
+                    at: now,
+                    epoch: self.epoch,
+                });
+                matrices
+            }
+        };
         if let Some(buffer) = self.shadow_frame_buffers.get_mut(frame) {
             buffer.write(bytemuck::bytes_of(&frame_uniform(
                 shadow.model_view,
@@ -993,7 +1078,6 @@ impl PackRenderer {
             )));
         }
 
-        let now = std::time::Instant::now();
         let frame_time = self
             .last_prepare
             .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
@@ -1020,11 +1104,11 @@ impl PackRenderer {
             },
             eye_brightness_smooth,
         );
-        self.custom.evaluate(&|name| values.get(name), frame_time);
-        for program in self.passes.values_mut().flat_map(|p| &mut p.programs) {
-            let bytes = values.block(&program.compiled, &self.custom);
-            program.uniform_buffers[frame].write(&bytes);
-        }
+        self.uniforms.name_biomes(&data.world.biome_names);
+        let biomes = &self.uniforms.biomes;
+        let builtin = |name: &str| values.get(name).or_else(|| constant(name, biomes));
+        self.custom.evaluate(&builtin, frame_time);
+        self.uniforms.write(frame, &self.custom, &values);
         self.previous = Some(current);
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
@@ -1036,7 +1120,7 @@ impl PackRenderer {
             variant: program.variant,
             sets: [
                 program.uniform_sets[frame],
-                program.sampler_set?,
+                program.bound[self.turn].as_ref()?.samplers,
                 self.empty_group,
             ],
         })
@@ -1088,7 +1172,7 @@ impl PackRenderer {
             };
             let program = pass.programs.iter().find(|p| p.fills.contains(&gbuffers));
             let Some((own_pass, binding)) =
-                program.and_then(|p| Some((p.own_pass.as_ref()?, self.binding(p, frame)?)))
+                program.and_then(|p| Some((p.own_pass(self.turn)?, self.binding(p, frame)?)))
             else {
                 continue;
             };
@@ -1124,6 +1208,7 @@ impl PackRenderer {
 
     pub fn destroy(&mut self, device: &rhi::backend::Device) {
         destroy_passes(device, &mut self.passes);
+        self.uniforms.destroy(device);
         self.stand_ins.destroy(device);
         util::destroy_buffers(device, &mut self.frame_buffers);
         util::destroy_buffers(device, &mut self.shadow_frame_buffers);
@@ -1152,6 +1237,71 @@ fn create_frame_buffers(device: &rhi::backend::Device) -> Vec<rhi::backend::Buff
 struct ShadowMatrices {
     model_view: Mat4,
     projection: Mat4,
+}
+
+/// How often the shadow maps are drawn again, at most: a frame sooner after
+/// the last drawing reads them as they are. The sun turns a two-hundredth of
+/// a degree in it, and what else moves casts its shadow a frame of a 60 Hz
+/// screen late at worst.
+const SHADOW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// How far the eye may be from where the shadow maps were drawn, in blocks,
+/// for a frame to read them.
+const KEPT_SHADOWS_REACH: f64 = 2.0;
+/// How far around the camera's view the shadow maps have everything, in
+/// blocks: [`KEPT_SHADOWS_REACH`], and what a pack may look up beside the
+/// point it shades, to soften a shadow's edge or keep one off its caster.
+const SHADOW_MARGIN: f32 = 6.0;
+/// How far around the light's beam through the eye they have everything, in
+/// blocks, seen or not. A pack may read the middle of the maps for the light
+/// around the player: Complementary's light shafts do, 24 blocks out. Iris
+/// has the like for `shadow.culling = reversed`, `voxelDistance` around the
+/// player, 32 where a pack sets it.
+const SHADOWS_AROUND_EYE: f32 = 32.0;
+
+/// What a shadow pass has to draw from `light` for a camera that sees inside
+/// the planes `view`.
+pub fn shadow_casters(light: &Light, view: &[[f32; 4]; 6]) -> Casters {
+    Casters {
+        toward: light.toward,
+        view: light.planes,
+        beams: casters::beams(view, light.toward, SHADOW_MARGIN),
+        around_eye: SHADOWS_AROUND_EYE,
+    }
+}
+
+/// The shadow maps as a frame drew them.
+#[derive(Clone, Copy)]
+struct DrawnShadows {
+    matrices: ShadowMatrices,
+    /// The eye the matrices and `shadowed` are relative to.
+    camera: DVec3,
+    /// [`PackFrame::shadowed`].
+    shadowed: [[f32; 4]; 6],
+    at: std::time::Instant,
+    /// The [`Textures::epoch`] they were drawn in.
+    epoch: Option<u64>,
+}
+
+impl DrawnShadows {
+    /// Whether the maps have the shadows in the view from `eye` of a frustum
+    /// with its edges along `edges`.
+    fn shadow_what_is_seen(&self, eye: DVec3, edges: [Vec3; 4]) -> bool {
+        eye.distance_squared(self.camera) < KEPT_SHADOWS_REACH * KEPT_SHADOWS_REACH
+            && self.shadowed.iter().all(|&[x, y, z, w]| {
+                // The near and far planes bound no direction.
+                w.abs() > 1e-3 || edges.iter().all(|e| e.dot(Vec3::new(x, y, z)) >= -1e-4)
+            })
+    }
+
+    /// The matrices that take a point relative to `camera` to where the maps
+    /// have it.
+    fn seen_from(&self, camera: DVec3) -> ShadowMatrices {
+        let moved = Mat4::from_translation((camera - self.camera).as_vec3());
+        ShadowMatrices {
+            model_view: self.matrices.model_view * moved,
+            projection: self.matrices.projection,
+        }
+    }
 }
 
 /// Iris's `shadowAngle`: the sun's angle by day, the moon's by night, as a
@@ -1244,9 +1394,172 @@ struct Previous {
 }
 
 /// A frame's values for Iris's uniforms, by name.
-struct UniformValues {
-    values: BTreeMap<&'static str, Value>,
+struct UniformValues(BTreeMap<&'static str, Value>);
+
+/// The uniform blocks of a pack's programs. What a program declares is
+/// looked up once, when the pack loads, and programs that declare the same
+/// share a block: one include with every uniform makes them all alike.
+#[derive(Default)]
+struct Uniforms {
+    /// Every uniform some program declares, once.
+    named: Vec<Named>,
+    blocks: Vec<Block>,
+    /// Each biome's id by the upper-case path of its name, for `BIOME_*`,
+    /// and the names they came from.
+    biomes: HashMap<String, i32>,
     biome_names: Arc<[String]>,
+    /// Scratch for a block's bytes.
+    bytes: Vec<u8>,
+}
+
+struct Named {
+    name: String,
+    /// Its place among the pack's custom uniforms, which come before the
+    /// built-in ones.
+    custom: Option<usize>,
+    value: Option<Value>,
+}
+
+/// One std140 layout of uniforms and its buffer for each frame in flight.
+struct Block {
+    layout: Vec<Uniform>,
+    size: u32,
+    /// The place in [`Uniforms::named`] of each of `layout`.
+    named: Vec<usize>,
+    buffers: Vec<rhi::backend::Buffer>,
+}
+
+impl Uniforms {
+    /// The block of `interface`'s uniforms, made if no program had it.
+    fn block(
+        &mut self,
+        device: &rhi::backend::Device,
+        interface: &Translated,
+        custom: &CustomUniforms,
+    ) -> &Block {
+        let (layout, size) = (&interface.uniforms, interface.uniform_size);
+        let known = self
+            .blocks
+            .iter()
+            .position(|b| b.size == size && b.layout == *layout);
+        let index = known.unwrap_or_else(|| {
+            let named = layout.iter().map(|u| self.name(&u.name, custom)).collect();
+            self.blocks.push(Block {
+                layout: layout.clone(),
+                size,
+                named,
+                buffers: util::create_per_frame_host_buffers(
+                    device,
+                    u64::from(size),
+                    rhi::BufferUsages::UNIFORM,
+                    "pack_uniforms",
+                ),
+            });
+            self.blocks.len() - 1
+        });
+        &self.blocks[index]
+    }
+
+    /// The place of uniform `name` in [`Self::named`].
+    fn name(&mut self, name: &str, custom: &CustomUniforms) -> usize {
+        let known = self.named.iter().position(|n| n.name == name);
+        known.unwrap_or_else(|| {
+            self.named.push(Named {
+                name: name.to_owned(),
+                custom: custom.place(name),
+                value: None,
+            });
+            self.named.len() - 1
+        })
+    }
+
+    fn name_biomes(&mut self, names: &Arc<[String]>) {
+        if Arc::ptr_eq(&self.biome_names, names) {
+            return;
+        }
+        self.biomes.clear();
+        for (id, name) in names.iter().enumerate() {
+            let path = name.rsplit(':').next().unwrap_or(name);
+            // The first of two namespaces' same path.
+            self.biomes
+                .entry(path.to_ascii_uppercase())
+                .or_insert(id as i32);
+        }
+        self.biome_names = Arc::clone(names);
+    }
+
+    /// Writes every block for `frame`: the pack's custom uniforms, then
+    /// the built-in `values`. A uniform neither has reads zero.
+    fn write(&mut self, frame: usize, custom: &CustomUniforms, values: &UniformValues) {
+        for named in &mut self.named {
+            named.value = match named.custom {
+                Some(place) => custom.value(place),
+                None => values
+                    .get(&named.name)
+                    .or_else(|| constant(&named.name, &self.biomes)),
+            };
+        }
+        for block in &mut self.blocks {
+            self.bytes.clear();
+            self.bytes.resize(block.size as usize, 0);
+            for (uniform, &named) in block.layout.iter().zip(&block.named) {
+                if let Some(value) = self.named[named].value {
+                    write_uniform(&mut self.bytes, uniform, value);
+                }
+            }
+            block.buffers[frame].write(&self.bytes);
+        }
+    }
+
+    fn destroy(&mut self, device: &rhi::backend::Device) {
+        for block in &mut self.blocks {
+            util::destroy_buffers(device, &mut block.buffers);
+        }
+    }
+}
+
+/// Writes `value` where `uniform` is in the std140 block `bytes`, unless
+/// their types don't fit.
+fn write_uniform(bytes: &mut [u8], uniform: &Uniform, value: Value) {
+    let mut put = |data: &[u8]| {
+        let at = uniform.offset as usize;
+        let end = (at + data.len()).min(bytes.len());
+        bytes[at..end].copy_from_slice(&data[..end - at]);
+    };
+    if let (UniformType::Mat4, Value::Mat4(m)) = (uniform.ty, value) {
+        put(bytemuck::cast_slice(&m.to_cols_array()));
+        return;
+    }
+    let Some((components, _)) = value.components() else {
+        return;
+    };
+    let floats = components.to_array();
+    let ints = floats.map(|v| v as i32);
+    match uniform.ty {
+        UniformType::Float => put(&value.as_f32().to_le_bytes()),
+        UniformType::Int | UniformType::UInt | UniformType::Bool => {
+            put(&value.as_i32().to_le_bytes());
+        }
+        UniformType::Vec2 => put(bytemuck::cast_slice(&floats[..2])),
+        UniformType::Vec3 => put(bytemuck::cast_slice(&floats[..3])),
+        UniformType::Vec4 => put(bytemuck::cast_slice(&floats)),
+        UniformType::IVec2 => put(bytemuck::cast_slice(&ints[..2])),
+        UniformType::IVec3 => put(bytemuck::cast_slice(&ints[..3])),
+        UniformType::IVec4 => put(bytemuck::cast_slice(&ints)),
+        UniformType::Mat2 | UniformType::Mat3 | UniformType::Mat4 => {}
+    }
+}
+
+/// One of Iris's named constants: a biome's id in `biomes`, a precipitation
+/// or a biome category.
+fn constant(name: &str, biomes: &HashMap<String, i32>) -> Option<Value> {
+    if let Some(biome) = name.strip_prefix("BIOME_") {
+        return biomes.get(biome).copied().map(Value::Int);
+    }
+    CONSTANTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| Value::Int(*v))
 }
 
 /// Iris's precipitation and biome-category constants.
@@ -1394,76 +1707,12 @@ impl UniformValues {
             "shadowProjectionInverse",
             Value::Mat4(shadow.projection.inverse()),
         );
-        Self {
-            values,
-            biome_names: Arc::clone(&data.world.biome_names),
-        }
+        Self(values)
     }
 
-    /// A built-in uniform or constant, by name.
+    /// A built-in uniform, by name.
     fn get(&self, name: &str) -> Option<Value> {
-        if let Some(value) = self.values.get(name) {
-            return Some(*value);
-        }
-        if let Some(biome) = name.strip_prefix("BIOME_") {
-            let id = self.biome_names.iter().position(|n| {
-                n.rsplit(':')
-                    .next()
-                    .is_some_and(|path| path.eq_ignore_ascii_case(biome))
-            })?;
-            return Some(Value::Int(id as i32));
-        }
-        CONSTANTS
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| Value::Int(*v))
-    }
-
-    /// `compiled`'s uniforms block, std140, from the values it declares:
-    /// the pack's custom uniforms first, then the built-in ones.
-    fn block(&self, compiled: &CompiledProgram, custom: &CustomUniforms) -> Vec<u8> {
-        let mut bytes = vec![0u8; compiled.interface.uniform_size as usize];
-        for uniform in &compiled.interface.uniforms {
-            let name = uniform.name.as_str();
-            let Some(value) = custom.get(name).or_else(|| self.get(name)) else {
-                continue;
-            };
-            let floats = |n: usize| {
-                value
-                    .components()
-                    .map(|(c, _)| bytemuck::cast_slice::<f32, u8>(&c.to_array()[..n]).to_vec())
-            };
-            let ints = |n: usize| {
-                value.components().map(|(c, _)| {
-                    let ints = c.to_array().map(|v| v as i32);
-                    bytemuck::cast_slice::<i32, u8>(&ints[..n]).to_vec()
-                })
-            };
-            let data = match (uniform.ty, value) {
-                (UniformType::Mat4, Value::Mat4(m)) => {
-                    Some(bytemuck::cast_slice(&m.to_cols_array()).to_vec())
-                }
-                (UniformType::Float, _) => Some(value.as_f32().to_le_bytes().to_vec()),
-                (UniformType::Int | UniformType::Bool, _) => {
-                    Some(value.as_i32().to_le_bytes().to_vec())
-                }
-                (UniformType::UInt, _) => Some((value.as_i32() as u32).to_le_bytes().to_vec()),
-                (UniformType::Vec2, _) => floats(2),
-                (UniformType::Vec3, _) => floats(3),
-                (UniformType::Vec4, _) => floats(4),
-                (UniformType::IVec2, _) => ints(2),
-                (UniformType::IVec3, _) => ints(3),
-                (UniformType::IVec4, _) => ints(4),
-                _ => None,
-            };
-            let Some(data) = data else {
-                continue;
-            };
-            let at = uniform.offset as usize;
-            let end = (at + data.len()).min(bytes.len());
-            bytes[at..end].copy_from_slice(&data[..end - at]);
-        }
-        bytes
+        self.0.get(name).copied()
     }
 }
 
@@ -1490,6 +1739,53 @@ mod tests {
     }
 
     #[test]
+    fn kept_shadows_find_each_point_where_it_was_drawn() {
+        let settings = ShadowSettings::default();
+        let camera = DVec3::new(1031.3, 71.62, -88.9);
+        let drawn = DrawnShadows {
+            matrices: shadow_matrices(&settings, 0.1, camera),
+            camera,
+            shadowed: [[0.0; 4]; 6],
+            at: std::time::Instant::now(),
+            epoch: Some(0),
+        };
+        let point = camera + DVec3::new(12.0, -3.0, 40.0);
+        let place = |m: ShadowMatrices, eye: DVec3| {
+            (m.projection * m.model_view).project_point3((point - eye).as_vec3())
+        };
+        let moved = camera + DVec3::new(0.4, -0.1, 3.0);
+        close(
+            place(drawn.seen_from(moved), moved),
+            place(drawn.matrices, camera),
+        );
+    }
+
+    #[test]
+    fn shadow_maps_are_kept_for_what_they_were_drawn_for() {
+        let seen = |fov: f32, yaw: f32| {
+            glam::camera::rh::proj::directx::perspective(fov, 1.6, 0.05, 500.0)
+                * Mat4::from_rotation_y(yaw)
+        };
+        let camera = DVec3::new(1031.3, 71.62, -88.9);
+        let drawn = DrawnShadows {
+            matrices: shadow_matrices(&ShadowSettings::default(), 0.1, camera),
+            camera,
+            shadowed: Camera::planes_from_view_projection(seen(1.4, 0.0)),
+            at: std::time::Instant::now(),
+            epoch: Some(0),
+        };
+        let edges = |yaw: f32| {
+            let to_world = seen(1.2, yaw).inverse();
+            [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+                .map(|(x, y)| to_world.project_point3(Vec3::new(x, y, 1.0)).normalize())
+        };
+        assert!(drawn.shadow_what_is_seen(camera, edges(0.0)));
+        assert!(drawn.shadow_what_is_seen(camera + DVec3::X, edges(0.05)));
+        assert!(!drawn.shadow_what_is_seen(camera, edges(0.3)));
+        assert!(!drawn.shadow_what_is_seen(camera + DVec3::X * 3.0, edges(0.0)));
+    }
+
+    #[test]
     fn cloud_height_is_the_dimensions() {
         let cloud_height = |attributes: EnvAttributes| {
             let data = PackFrame {
@@ -1512,6 +1808,7 @@ mod tests {
                 fog: [0.0, 1.0],
                 near: 0.05,
                 far: 256.0,
+                shadowed: [[0.0; 4]; 6],
                 eye_light: [0.0; 2],
                 eye_in_water: false,
                 screen_brightness: 0.5,

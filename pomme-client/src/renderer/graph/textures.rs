@@ -69,7 +69,8 @@ pub struct View {
 #[derive(Default)]
 pub struct Textures {
     owned: Vec<Owned>,
-    /// The places of each history resource and of its last frame.
+    /// The places of each history resource and of its last frame, and of
+    /// each pair of textures the graph exchanges.
     history: Vec<(usize, usize)>,
     /// Which of the two turns history resources take the next frame is.
     turn: usize,
@@ -78,6 +79,8 @@ pub struct Textures {
     /// How many times they were made. A view made again can have a destroyed
     /// one's handle, so what names a view is good for one generation only.
     generation: u64,
+    /// How many times what they keep between frames was lost.
+    epoch: u64,
     /// Whether they are refused, unmade, if the free GPU memory doesn't fit
     /// them.
     within_budget: bool,
@@ -95,6 +98,18 @@ impl Textures {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// What tells one stretch of frames that find what the last one kept from
+    /// the next, if the textures are made for render size `screen` and
+    /// output size `output`.
+    pub fn epoch(&self, screen: [u32; 2], output: [u32; 2]) -> Option<u64> {
+        (self.made_for == Some((screen, output))).then_some(self.epoch)
+    }
+
+    /// [`Self::epoch`] once they are made.
+    pub fn epoch_now(&self) -> Option<u64> {
+        self.made_for.map(|_| self.epoch)
     }
 
     /// Which of its two textures each history resource is this frame, 0 or
@@ -304,6 +319,7 @@ impl Textures {
         for o in self.owned.iter_mut().filter(|o| o.clear.is_some()) {
             o.uses.fill(Use::Undefined);
         }
+        self.epoch += 1;
     }
 
     /// Frees the textures, which the GPU must be done with, to be made again
@@ -314,6 +330,7 @@ impl Textures {
         }
         self.made_for = None;
         self.generation += 1;
+        self.epoch += 1;
     }
 }
 
@@ -357,25 +374,35 @@ fn kept(graph: &FrameGraph, id: ResourceId) -> Option<ClearValue> {
 }
 
 /// The places of `graph`'s history resources among its own textures, each
-/// with its last frame's.
+/// with its last frame's, and of the pairs it exchanges.
 fn history(graph: &FrameGraph) -> Vec<(usize, usize)> {
     let places = super::owned_places(graph);
+    let exchanged = (graph.exchanges.iter())
+        .filter_map(|[a, b]| Some((places[a.0 as usize]?, places[b.0 as usize]?)));
     (graph.resources.iter().zip(&places))
         .filter_map(|(resource, last)| match resource.lifetime {
             Lifetime::Previous(of) => Some((places[of.0 as usize]?, (*last)?)),
             _ => None,
         })
+        .chain(exchanged)
         .collect()
 }
 
 /// The resources texture `id` is in turn: itself, and as a history
-/// resource or its last frame the other one.
+/// resource, its last frame or one of an exchanged pair the other one.
 fn roles(graph: &FrameGraph, id: ResourceId) -> impl Iterator<Item = ResourceId> {
     let other = match graph.resource(id).lifetime {
         Lifetime::Previous(of) => Some(of),
         _ => (0..graph.resources.len() as u32)
             .map(ResourceId)
-            .find(|p| graph.resource(*p).lifetime == Lifetime::Previous(id)),
+            .find(|p| graph.resource(*p).lifetime == Lifetime::Previous(id))
+            .or_else(|| {
+                (graph.exchanges.iter()).find_map(|&[a, b]| match id {
+                    _ if id == a => Some(b),
+                    _ if id == b => Some(a),
+                    _ => None,
+                })
+            }),
     };
     std::iter::once(id).chain(other)
 }

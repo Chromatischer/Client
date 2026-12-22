@@ -64,7 +64,7 @@ impl CustomUniforms {
     /// The custom uniforms and variables among `properties`, in file order;
     /// a line that doesn't parse is skipped.
     pub fn parse(properties: &[(String, String)]) -> Self {
-        let mut entries = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
         let mut smooth_slots = 0;
         for (key, text) in properties {
             let mut parts = key.splitn(3, '.');
@@ -76,13 +76,14 @@ impl CustomUniforms {
             let (Some(ty), Some(name)) = (parts.next().and_then(Type::of), parts.next()) else {
                 continue;
             };
-            let expr = match Expr::parse(text, &mut smooth_slots) {
+            let mut expr = match Expr::parse(text, &mut smooth_slots) {
                 Ok(expr) => expr,
                 Err(error) => {
                     tracing::warn!("Shader pack: skipped {key}: {error}");
                     continue;
                 }
             };
+            expr.bind(&|name| entries.iter().rposition(|e| e.name == name));
             entries.push(Entry {
                 name: name.to_owned(),
                 ty,
@@ -102,24 +103,15 @@ impl CustomUniforms {
     /// `builtin`.
     pub fn evaluate(&mut self, builtin: &dyn Fn(&str) -> Option<Value>, frame_time: f32) {
         let mut missing = Vec::new();
-        for i in 0..self.entries.len() {
-            let (before, _) = self.entries.split_at(i);
-            let values = &self.values;
-            let lookup = |name: &str| {
-                before
-                    .iter()
-                    .rposition(|e| e.name == name)
-                    .map(|j| values[j])
-                    .or_else(|| builtin(name))
-            };
+        for (i, entry) in self.entries.iter().enumerate() {
             let mut cx = Context {
-                lookup: &lookup,
+                lookup: builtin,
+                lines: &self.values,
                 frame_time,
                 int_division: false,
                 smooth: &mut self.smooth,
                 missing: Vec::new(),
             };
-            let entry = &self.entries[i];
             let value = entry.ty.convert(entry.expr.eval(&mut cx));
             missing.append(&mut cx.missing);
             self.values[i] = value;
@@ -136,12 +128,22 @@ impl CustomUniforms {
         }
     }
 
-    /// A `uniform.` line's value from the last evaluation.
-    pub fn get(&self, name: &str) -> Option<Value> {
+    /// The place of the `uniform.` line `name` among the values, the same
+    /// every frame.
+    pub fn place(&self, name: &str) -> Option<usize> {
         self.entries
             .iter()
             .rposition(|e| e.uniform && e.name == name)
-            .map(|i| self.values[i])
+    }
+
+    /// The value at `place` from the last evaluation.
+    pub fn value(&self, place: usize) -> Option<Value> {
+        self.values.get(place).copied()
+    }
+
+    /// A `uniform.` line's value from the last evaluation.
+    pub fn get(&self, name: &str) -> Option<Value> {
+        self.value(self.place(name)?)
     }
 }
 

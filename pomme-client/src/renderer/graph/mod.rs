@@ -93,9 +93,14 @@ pub trait Hooks {
     ) {
     }
 
-    /// Pass `name` is recorded, an engine pass by its engine name if
-    /// `engine`: where a GPU timer stamps its end.
-    fn pass_recorded(&mut self, encoder: &backend::CommandEncoder, name: &str, engine: bool);
+    /// Pass `name` of the graph is recorded, which ran `engine` if it is an
+    /// engine pass: where a GPU timer stamps its end.
+    fn pass_recorded(
+        &mut self,
+        encoder: &backend::CommandEncoder,
+        name: &str,
+        engine: Option<&str>,
+    );
 }
 
 /// An image as one frame records it: an engine image, or a texture the
@@ -373,8 +378,8 @@ impl Executor {
                 }
             }
             match &step.step {
-                Step::Engine(name) => hooks.pass_recorded(encoder, name, true),
-                _ => hooks.pass_recorded(encoder, &step.name, false),
+                Step::Engine(engine) => hooks.pass_recorded(encoder, &step.name, Some(engine)),
+                _ => hooks.pass_recorded(encoder, &step.name, None),
             }
             if let (Some(tools), Some(view)) = (&mut tools, &view)
                 && view.after == index
@@ -384,7 +389,7 @@ impl Executor {
                     pass.end();
                 }
                 tools.copy(hooks.device(), encoder, view);
-                hooks.pass_recorded(encoder, tools::VIEW, false);
+                hooks.pass_recorded(encoder, tools::VIEW, None);
             }
         }
         if let Some(pass) = open {

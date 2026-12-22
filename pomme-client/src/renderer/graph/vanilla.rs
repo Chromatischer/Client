@@ -34,6 +34,8 @@ pub struct Shape {
     pub world: bool,
     /// An Iris pack draws the world.
     pub iris: bool,
+    /// The Iris pack's shadow maps are an earlier frame's.
+    pub kept_shadows: bool,
     pub distant: bool,
     /// Glowing entities' outlines.
     pub outline: bool,
@@ -265,6 +267,9 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
         };
         ids.push(id);
     }
+    b.graph.exchanges = (pack.exchanges.iter())
+        .map(|pair| pair.map(|id| ids[id.0 as usize]))
+        .collect();
     let shader = |id: ShaderId| ShaderId(id.0 + b.graph.shaders.len() as u32);
     let access = |a: Access| Access {
         resource: ids[a.resource.0 as usize],
@@ -476,6 +481,21 @@ impl VanillaGraphs {
     }
 }
 
+/// The executor of each of `shapes` with `pack`'s passes.
+fn executors(
+    pack: &FrameGraph,
+    shapes: impl Iterator<Item = Shape>,
+) -> Result<HashMap<Shape, Executor>, String> {
+    shapes
+        .map(|shape| {
+            let graph = with_pack(shape, Some(pack))?;
+            Executor::new(graph, &mode)
+                .map(|executor| (shape, executor))
+                .map_err(|e| format!("frame {shape:?} with the pack: {e}"))
+        })
+        .collect()
+}
+
 /// The world frame of every shape with a pack's passes, built when the pack
 /// is activated, over one set of the pack's textures. Each executor makes
 /// its GPU objects the first time its shape draws.
@@ -498,16 +518,28 @@ impl PackGraphs {
     }
 
     /// The frames of an Iris pack, which draws the world itself, with no
-    /// distant terrain. Its textures are tried whatever the memory budget
-    /// says, which counts other programs' memory the driver may move out.
-    pub fn iris(pack: FrameGraph) -> Result<Self, String> {
-        let shapes = shapes()
-            .filter(|s| s.world && !s.distant)
-            .map(|shape| Shape {
-                iris: true,
+    /// distant terrain, and those that keep its shadow maps as an earlier
+    /// one drew them, `kept_shadows`. Its textures are tried whatever the
+    /// memory budget says, which counts other programs' memory the driver may
+    /// move out.
+    pub fn iris(pack: FrameGraph, kept_shadows: Option<&FrameGraph>) -> Result<Self, String> {
+        let shapes = || {
+            shapes()
+                .filter(|s| s.world && !s.distant)
+                .map(|shape| Shape {
+                    iris: true,
+                    ..shape
+                })
+        };
+        let mut this = Self::new(pack, shapes(), Textures::default())?;
+        if let Some(kept) = kept_shadows {
+            let shapes = shapes().map(|shape| Shape {
+                kept_shadows: true,
                 ..shape
             });
-        Self::new(pack, shapes, Textures::default())
+            this.built.extend(executors(kept, shapes)?);
+        }
+        Ok(this)
     }
 
     fn new(
@@ -515,19 +547,18 @@ impl PackGraphs {
         shapes: impl Iterator<Item = Shape>,
         textures: Textures,
     ) -> Result<Self, String> {
-        let built = shapes
-            .map(|shape| {
-                let graph = with_pack(shape, Some(&pack))?;
-                Executor::new(graph, &mode)
-                    .map(|executor| (shape, executor))
-                    .map_err(|e| format!("frame {shape:?} with the pack: {e}"))
-            })
-            .collect::<Result<_, _>>()?;
         Ok(Self {
+            built: executors(&pack, shapes)?,
             pack,
-            built,
             textures,
         })
+    }
+
+    /// The [`Textures::epoch`] of the pack's textures, if they are made for
+    /// frame size `size` and a frame may keep the shadow maps among them.
+    pub fn shadow_epoch(&self, size: [u32; 2]) -> Option<u64> {
+        let keeps = self.built.keys().any(|shape| shape.kept_shadows);
+        keeps.then(|| self.textures.epoch(size, size)).flatten()
     }
 
     /// The pack's own graph, before it joins the frame.
@@ -815,7 +846,7 @@ mod tests {
                 .textures
                 .check_budget(&graphs.pack, size, size, memory)
         };
-        assert_eq!(checked(PackGraphs::iris(pack.clone())), Ok(()));
+        assert_eq!(checked(PackGraphs::iris(pack.clone(), None)), Ok(()));
         // The same textures, so they are past the budget.
         let refused = checked(PackGraphs::native(pack)).expect_err("they don't fit");
         assert!(refused.contains("0 MB are free"), "{refused}");
@@ -823,12 +854,11 @@ mod tests {
 
     /// An Iris pack's passes take the world's place in every shape: its
     /// `final` clears and draws the frame, and the hand opens it again over
-    /// a depth nothing drew. The sky records its own render passes, and the
-    /// opaque depth copies exactly.
+    /// a depth nothing drew. The sky records its own render passes.
     #[test]
     fn an_iris_pack_draws_the_world() {
         let pack = iris_fixture();
-        let graphs = PackGraphs::iris(pack.clone()).expect("every shape builds");
+        let graphs = PackGraphs::iris(pack.clone(), None).expect("every shape builds");
         assert_eq!(graphs.built.len(), 8);
         let shape = Shape {
             world: true,
@@ -840,17 +870,15 @@ mod tests {
         let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
         let order: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
         let first: Vec<&str> = order.iter().copied().take(4).collect();
-        assert_eq!(first, ["uploads", "cull", "gui_items", "clear colortex0"]);
+        let clear = "clear colortex0, depthtex0";
+        assert_eq!(first, ["uploads", "cull", "gui_items", clear]);
         assert_eq!(order[order.len() - 3..], ["final", "hand", "gui"]);
 
         let sky = pass(&plan, "sky (gbuffers_skybasic, gbuffers_skytextured)");
         assert_eq!(sky.mode, EngineMode::Commands);
         let targets: Vec<Use> = sky.transitions.iter().map(|t| t.to).collect();
         assert!(targets.iter().all(|u| *u != Use::Undefined), "{targets:?}");
-        assert!(matches!(
-            pass(&plan, "copy depthtex1").step,
-            super::super::plan::Step::Copy { exact: true, .. }
-        ));
+        assert!(!order.contains(&"copy depthtex1"), "nothing reads it");
         let last = &plan.groups[pass(&plan, "final").group.expect("it draws").0];
         assert!(matches!(last.color[0].load, Load::Clear(_)));
         assert_eq!(last.depth, None);

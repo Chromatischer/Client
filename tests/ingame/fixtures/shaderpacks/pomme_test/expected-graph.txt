@@ -7,141 +7,113 @@ resources
   3  colortex2.alt  rgba8unorm    screen       transient
   4  depthtex0      depth32float  screen       transient
   5  depthtex1      depth32float  screen       transient
-  6  shadowtex0     depth32float  1024×1024    transient
+  6  shadowtex0     depth32float  1024×1024    external
   7  shadowtex1     depth32float  1024×1024    transient
-  8  shadowcolor0   rgba8unorm    1024×1024    transient
+  8  shadowcolor0   rgba8unorm    1024×1024    external
   9  swapchain      swapchain     screen       external engine
 
 passes
-  0  clear colortex0  (engine iris:clear)
+  0  clear colortex0, depthtex0  (engine iris:clear)
        color    colortex0[0] load clear fog · store store
-       barrier  colortex0 Undefined → ColorAttachment
-  1  clear colortex0.alt  (engine iris:clear)
-       color    colortex0.alt[0] load clear fog · store store
-       barrier  colortex0.alt Undefined → ColorAttachment
-  2  clear colortex2  (engine iris:clear)
-       color    colortex2[0] load clear [0.0, 0.0, 0.0, 0.0] · store store
-       barrier  colortex2 Undefined → ColorAttachment
-  3  clear colortex2.alt  (engine iris:clear)
-       color    colortex2.alt[0] load clear [0.0, 0.0, 0.0, 0.0] · store discard
-       barrier  colortex2.alt Undefined → ColorAttachment
-  4  clear shadowcolor0  (engine iris:clear)
-       color    shadowcolor0[0] load clear [1.0, 1.0, 1.0, 1.0] · store store
-       barrier  shadowcolor0 Undefined → ColorAttachment
-  5  clear depthtex0  (engine iris:clear)
        depth    depthtex0[0] load clear depth 1 · store store · write
+       barrier  colortex0 Undefined → ColorAttachment
        barrier  depthtex0 Undefined → DepthAttachment
-  6  clear depthtex1  (engine iris:clear)
-       depth    depthtex1[0] load clear depth 1 · store discard · write
-       barrier  depthtex1 Undefined → DepthAttachment
-  7  clear shadowtex0  (engine iris:clear)
-       depth    shadowtex0[0] load clear depth 1 · store store · write
+  1  shadow_terrain (shadow)  (engine iris:shadow_terrain)
+       color    shadowcolor0[0] load clear [1.0, 1.0, 1.0, 1.0] · store store
+       depth    shadowtex0[0] load clear depth 1 · store store · test, write
        barrier  shadowtex0 Undefined → DepthAttachment
-  8  clear shadowtex1  (engine iris:clear)
-       depth    shadowtex1[0] load clear depth 1 · store discard · write
-       barrier  shadowtex1 Undefined → DepthAttachment
-  9  shadow_terrain (shadow)  (engine iris:shadow_terrain)
+       barrier  shadowcolor0 Undefined → ColorAttachment
+  2  shadow_entities (shadow)  (engine iris:shadow_entities)
        color    shadowcolor0[0] load keep · store store
        depth    shadowtex0[0] load keep · store store · test, write
        barrier  shadowtex0 DepthAttachment → DepthAttachment
        barrier  shadowcolor0 ColorAttachment → ColorAttachment
- 10  shadow_entities (shadow)  (engine iris:shadow_entities)
+  3  shadow_block_entities (shadow)  (engine iris:shadow_block_entities)
        color    shadowcolor0[0] load keep · store store
        depth    shadowtex0[0] load keep · store store · test, write
        barrier  shadowtex0 DepthAttachment → DepthAttachment
        barrier  shadowcolor0 ColorAttachment → ColorAttachment
- 11  shadow_block_entities (shadow)  (engine iris:shadow_block_entities)
-       color    shadowcolor0[0] load keep · store store
+  4  shadow_water (shadow)  (engine iris:shadow_water)
+       color    shadowcolor0[0] load keep · store store · blends
        depth    shadowtex0[0] load keep · store store · test, write
        barrier  shadowtex0 DepthAttachment → DepthAttachment
        barrier  shadowcolor0 ColorAttachment → ColorAttachment
- 12  copy shadowtex1  (copy shadowtex0[0] → shadowtex1[0])
-       barrier  shadowtex0 DepthAttachment → DepthCopySrc
-       barrier  shadowtex1 DepthAttachment → DepthCopyDst
- 13  shadow_water (shadow)  (engine iris:shadow_water)
-       color    shadowcolor0[0] load keep · store discard · blends
-       depth    shadowtex0[0] load keep · store store · test, write
-       barrier  shadowtex0 DepthCopySrc → DepthAttachment
-       barrier  shadowcolor0 ColorAttachment → ColorAttachment
- 14  sky (gbuffers_skybasic, gbuffers_skytextured)  (engine iris:sky)
+  5  sky (gbuffers_skybasic, gbuffers_skytextured)  (engine iris:sky)
        color    colortex0[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthTest
- 15  terrain (gbuffers_textured_lit)  (engine iris:terrain)
+  6  terrain (gbuffers_textured_lit)  (engine iris:terrain)
        color    colortex0[0] load keep · store store
-       color    colortex2[0] load keep · store store
+       color    colortex2[0] load clear [0.0, 0.0, 0.0, 0.0] · store store
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
-       barrier  colortex2 ColorAttachment → ColorAttachment
+       barrier  colortex2 Undefined → ColorAttachment
        barrier  depthtex0 DepthTest → DepthAttachment
- 16  entities (gbuffers_textured_lit)  (engine iris:entities)
+  7  entities (gbuffers_textured_lit)  (engine iris:entities)
        color    colortex0[0] load keep · store store
        color    colortex2[0] load keep · store store
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthAttachment
- 17  block_entities (gbuffers_textured_lit)  (engine iris:block_entities)
+  8  block_entities (gbuffers_textured_lit)  (engine iris:block_entities)
        color    colortex0[0] load keep · store store
        color    colortex2[0] load keep · store store
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthAttachment
- 18  entities_translucent (gbuffers_textured_lit)  (engine iris:entities_translucent)
+  9  entities_translucent (gbuffers_textured_lit)  (engine iris:entities_translucent)
        color    colortex0[0] load keep · store store · blends
        color    colortex2[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthAttachment
- 19  entity_eyes (gbuffers_spidereyes)  (engine iris:entity_eyes)
+ 10  entity_eyes (gbuffers_spidereyes)  (engine iris:entity_eyes)
        color    colortex0[0] load keep · store store · blends
        color    colortex2[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthTest
- 20  entities_swirl (gbuffers_textured_lit)  (engine iris:entities_swirl)
+ 11  entities_swirl (gbuffers_textured_lit)  (engine iris:entities_swirl)
        color    colortex0[0] load keep · store store · blends
        color    colortex2[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthTest → DepthAttachment
- 21  particles (gbuffers_particles)  (engine iris:particles)
+ 12  particles (gbuffers_particles)  (engine iris:particles)
        color    colortex0[0] load keep · store store
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthAttachment
- 22  copy depthtex1  (copy depthtex0[0] → depthtex1[0])
-       barrier  depthtex0 DepthAttachment → DepthCopySrc
-       barrier  depthtex1 DepthAttachment → DepthCopyDst
- 23  water (gbuffers_textured_lit)  (engine iris:water)
+ 13  water (gbuffers_textured_lit)  (engine iris:water)
        color    colortex0[0] load keep · store store · blends
        color    colortex2[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  colortex2 ColorAttachment → ColorAttachment
-       barrier  depthtex0 DepthCopySrc → DepthAttachment
- 24  particles_translucent (gbuffers_particles_translucent)  (engine iris:particles_translucent)
+       barrier  depthtex0 DepthAttachment → DepthAttachment
+ 14  particles_translucent (gbuffers_particles_translucent)  (engine iris:particles_translucent)
        color    colortex0[0] load keep · store store · blends
        depth    depthtex0[0] load keep · store store · test, write
        barrier  colortex0 ColorAttachment → ColorAttachment
        barrier  depthtex0 DepthAttachment → DepthAttachment
- 25  composite  (engine iris:composite)
+ 15  composite  (engine iris:composite)
        reads    colortex0
        reads    colortex2
        reads    depthtex0
        reads    shadowtex0
-       color    colortex0.alt[0] load keep · store store
+       color    colortex0.alt[0] load discard · store store
        barrier  colortex0 ColorAttachment → ShaderRead
-       barrier  colortex0.alt ColorAttachment → ColorAttachment
+       barrier  colortex0.alt Undefined → ColorAttachment
        barrier  colortex2 ColorAttachment → ShaderRead
        barrier  depthtex0 DepthAttachment → DepthRead
        barrier  shadowtex0 DepthAttachment → DepthRead
- 26  final  (engine iris:final)
+ 16  final  (engine iris:final)
        reads    colortex0.alt
        color    swapchain[0] load clear [0.0, 0.0, 0.0, 1.0] · store store
        barrier  colortex0.alt ColorAttachment → ShaderRead

@@ -139,7 +139,6 @@ fn the_fixture_pack_follows_the_renderer() {
             "shadow_terrain (shadow)",
             "shadow_entities (shadow)",
             "shadow_block_entities (shadow)",
-            "copy shadowtex1",
             "shadow_water (shadow)",
             "sky (gbuffers_skybasic, gbuffers_skytextured)",
             "terrain (gbuffers_textured_lit)",
@@ -149,7 +148,6 @@ fn the_fixture_pack_follows_the_renderer() {
             "entity_eyes (gbuffers_spidereyes)",
             "entities_swirl (gbuffers_textured_lit)",
             "particles (gbuffers_particles)",
-            "copy depthtex1",
             "water (gbuffers_textured_lit)",
             "particles_translucent (gbuffers_particles_translucent)",
             "composite",
@@ -166,7 +164,7 @@ fn the_fixture_pack_follows_the_renderer() {
     assert_eq!(names(graph, &last.reads), ["colortex0.alt"]);
     assert_eq!(targets(graph, last), ["swapchain"]);
     // colortex0 clears to the fog, whose color the engine knows.
-    let clear = pass(graph, "clear colortex0");
+    let clear = pass(graph, "clear colortex0, depthtex0");
     assert_eq!(clear.kind_name(), Some("iris:clear"));
     let compiled = &lowered.compiled;
     let at = |name| {
@@ -177,12 +175,32 @@ fn the_fixture_pack_follows_the_renderer() {
             .unwrap()
     };
     assert_eq!(
-        at("clear colortex0").color[0].load,
+        at("clear colortex0, depthtex0").color[0].load,
         LoadOp::Clear(ClearValue::EngineFog)
     );
     assert_eq!(at("final").color[0].store, StoreOp::Store);
-    // `depthtex1` is copied from what the opaque geometry drew.
-    let copy = at("copy depthtex1");
+}
+
+/// `depthtex1` is copied from what the opaque geometry drew, for a pack that
+/// samples it.
+#[test]
+fn depthtex1_is_the_opaque_depth() {
+    let pack = pack(
+        "depthtex1",
+        &[
+            ("gbuffers_textured_lit.vsh", VERTEX),
+            ("gbuffers_textured_lit.fsh", &full_screen(&[], "0")),
+            ("final.vsh", VERTEX),
+            ("final.fsh", &full_screen(&["colortex0", "depthtex1"], "0")),
+        ],
+    );
+    let lowered = lowered(&pack);
+    let graph = &lowered.graph;
+    let order: Vec<&str> = graph.passes.iter().map(|p| p.name.as_str()).collect();
+    let at = |name: &str| order.iter().position(|n| n.starts_with(name)).unwrap();
+    assert!(at("particles ") < at("copy depthtex1"), "{order:?}");
+    assert!(at("copy depthtex1") < at("water "), "{order:?}");
+    let copy = &lowered.compiled.passes[at("copy depthtex1")];
     assert!(
         copy.barriers.iter().any(
             |b| graph.resource(b.subresource.resource).name == "depthtex0"
@@ -302,6 +320,8 @@ fn water_drops_its_back_faces_but_for_fluid_sides() {
             ("gbuffers_terrain.fsh", &full_screen(&[], "0")),
             ("shadow.vsh", VERTEX),
             ("shadow.fsh", &full_screen(&[], "0")),
+            ("final.vsh", VERTEX),
+            ("final.fsh", &full_screen(&["colortex0", "shadowtex0"], "0")),
         ],
     );
     let lowered = lowered(&pack);
@@ -331,6 +351,7 @@ fn water_drops_its_back_faces_but_for_fluid_sides() {
 #[test]
 fn terrain_layers_are_alpha_tested_apart() {
     const FRAGMENT: &str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n";
+    let last = full_screen(&["colortex0", "shadowtex0"], "0");
     let files = |properties| {
         [
             ("gbuffers_water.vsh", VERTEX),
@@ -339,6 +360,8 @@ fn terrain_layers_are_alpha_tested_apart() {
             ("gbuffers_terrain.fsh", FRAGMENT),
             ("shadow.vsh", VERTEX),
             ("shadow.fsh", FRAGMENT),
+            ("final.vsh", VERTEX),
+            ("final.fsh", last.as_str()),
             ("shaders.properties", properties),
         ]
     };
@@ -479,7 +502,8 @@ fn shadow_casters_and_maps_follow_the_pack() {
 }
 
 /// Each full-screen pass writes the copies it doesn't read; a buffer that
-/// keeps its contents and ends the frame flipped is copied back.
+/// keeps its contents and ends the frame flipped changes places with its
+/// other copy.
 #[test]
 fn full_screen_passes_flip_their_buffers() {
     let pack = pack(
@@ -538,11 +562,9 @@ fn full_screen_passes_flip_their_buffers() {
 
     let pack = pack_with_odd_flip();
     let graph = lowered(&pack).graph;
-    let swap = pass(&graph, "swap colortex3");
-    let PassKind::Copy { from, to } = swap.kind else {
-        panic!("a copy");
-    };
-    assert_eq!(names(&graph, &[from, to]), ["colortex3.alt", "colortex3"]);
+    assert!(graph.passes.iter().all(|p| !p.name.starts_with("swap")));
+    let exchanged = graph.exchanges[0].map(Access::whole);
+    assert_eq!(names(&graph, &exchanged), ["colortex3.alt", "colortex3"]);
 }
 
 fn pack_with_odd_flip() -> TempPack {
@@ -689,7 +711,8 @@ fn noise_comes_from_the_pack() {
     assert_eq!(codes, [""; 0]);
 }
 
-/// A kept 32-bit float buffer left flipped copies back exactly, which
+/// A kept buffer left flipped by a program that may discard is copied back,
+/// as what it leaves alone shows through; a 32-bit float one exactly, which
 /// needs no filtering.
 #[test]
 fn kept_float_buffers_copy_back_exactly() {
@@ -701,9 +724,14 @@ fn kept_float_buffers_copy_back_exactly() {
                 "composite.fsh",
                 &format!(
                     "/*\nconst int colortex3Format = RGBA32F;\nconst bool colortex3Clear = false;\n*/\n{}",
-                    full_screen(&["colortex3"], "3")
+                    full_screen(&["colortex3"], "3").replace(
+                        "void main() {",
+                        "void main() {\n    if (texcoord.x < 0.5) discard;"
+                    )
                 ),
             ),
+            ("final.vsh", VERTEX),
+            ("final.fsh", &full_screen(&["colortex3"], "0")),
         ],
     );
     let graph = lowered(&pack).graph;
