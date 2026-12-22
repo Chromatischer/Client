@@ -86,6 +86,9 @@ pub mod distant {
     pub const FACE_SIZE: u32 = 16;
     /// Biomes of a tint kind.
     pub const TINT_BIOMES: u32 = 512;
+    /// A bit per face whose quads wind clockwise seen from outside: opposite
+    /// faces share their corners' order.
+    pub const REVERSED_FACES: u32 = 0b10_1001;
 }
 
 /// `pomme::geometry` as `class`'s programs import it, where it isn't the
@@ -135,7 +138,8 @@ pub fn source_module(class: Class) -> String {
                  const ATLAS_ROWS: u32 = {ATLAS_ROWS}u;\n\
                  const TILE_SIZE: vec2f = vec2f({width}.0, {height}.0);\n\
                  const FACE_SIZE: f32 = {FACE_SIZE}.0;\n\
-                 const TINT_BIOMES: u32 = {TINT_BIOMES}u;\n\n{}",
+                 const TINT_BIOMES: u32 = {TINT_BIOMES}u;\n\
+                 const REVERSED_FACES: u32 = {REVERSED_FACES}u;\n\n{}",
                 include_str!("sources/draw.wgsl"),
                 class.id(),
                 class == Class::DistantTranslucent,

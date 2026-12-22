@@ -92,6 +92,7 @@ impl Terrain<'_> {
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
     use pomme_shader::catalog::{distant, terrain};
 
     use super::super::chunk::mesher;
@@ -119,5 +120,30 @@ mod tests {
             [models::TILE_WIDTH, models::TILE_HEIGHT]
         );
         assert_eq!(distant::TINT_BIOMES as usize, gpu::TINT_BIOMES);
+    }
+
+    /// Each distant face is front facing seen from outside: its triangles
+    /// wind counter-clockwise there, or it is one of the faces the decoder
+    /// turns around.
+    #[test]
+    fn distant_faces_front_outward() {
+        // As the decoder places a quad's corner on the face's plane.
+        let swizzle = |axis, v: Vec3| match axis {
+            0 => Vec3::new(v.x, v.z, v.y),
+            1 => v,
+            _ => Vec3::new(v.z, v.x, v.y),
+        };
+        for face in 0..6u32 {
+            let (axis, far) = (face >> 1, face & 1);
+            let outward = swizzle(axis, Vec3::Z * if far == 1 { 1.0 } else { -1.0 });
+            let corner =
+                |i: u32| swizzle(axis, Vec3::new((i >> 1 & 1) as f32, (i & 1) as f32, 0.0));
+            for triangle in gpu::QUAD.chunks(3) {
+                let [a, b, c] = [0, 1, 2].map(|i| corner(triangle[i]));
+                let front = (b - a).cross(c - a).dot(outward) > 0.0;
+                let reversed = distant::REVERSED_FACES & 1 << face != 0;
+                assert_eq!(front, !reversed, "face {face}");
+            }
+        }
     }
 }

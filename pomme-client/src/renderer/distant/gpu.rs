@@ -77,6 +77,9 @@ const MAX_ROOTS: usize = 1 << 14;
 pub(crate) const DISTANT_FAR: f32 = 3000.0 * 16.0;
 /// Drawn chunk sections the bound store starts with room for.
 const BOUND_CAPACITY: u32 = 1 << 15;
+/// A quad's corners: corner 1 leads both triangles, so it's the provoking
+/// vertex the flat attributes come from.
+pub(crate) const QUAD: [u32; 6] = [1, 2, 0, 1, 3, 2];
 /// The box's 12 triangles as corner bits (x, y, z), every face wound
 /// counter-clockwise seen from outside, so culling the back faces keeps
 /// the near ones and culling the front faces the far ones; after the
@@ -303,10 +306,9 @@ const SCATTER_LAYOUT: &[rhi::BindGroupLayoutEntry] =
 
 impl DistantBuffers {
     pub fn new(device: &rhi::backend::Device, indirect: IndirectDrawFeatures) -> Self {
-        // The shared index buffer: corner 1 leads both triangles, so it's the
-        // provoking vertex the flat attributes come from; the cube after.
+        // The shared index buffer; the cube after.
         let indices: Vec<u32> = (0..QUADS_PER_DRAW)
-            .flat_map(|quad| [1, 2, 0, 1, 3, 2].map(|i| quad * 4 + i))
+            .flat_map(|quad| QUAD.map(|i| quad * 4 + i))
             .chain(CUBE)
             .collect();
         let model_atlas = rhi::backend::Texture::new(

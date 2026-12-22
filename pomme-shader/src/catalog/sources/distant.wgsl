@@ -173,6 +173,9 @@ fn distant_surface(input: Varyings, front_facing: bool) -> Surface {
     }
     let model = s.sprite / 6u;
     let face = s.sprite % 6u;
+    // Front is a face's outside, as the chunks'; a plant's quads show their
+    // backs too.
+    s.front_facing = front_facing != ((REVERSED_FACES & (1u << face)) != 0u);
     let origin = vec2f(vec2<u32>(model % ATLAS_COLUMNS, model / ATLAS_COLUMNS)) * TILE_SIZE
         + vec2f(vec2<u32>(face >> 1u, face & 1u)) * FACE_SIZE;
     s.uv = (origin + (input.uv - tile) * FACE_SIZE) / atlas;
