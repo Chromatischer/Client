@@ -22,7 +22,7 @@
 //! | E0211 | a pass reads and writes the same subresource |
 //! | E0212 | a resource is used in a way its kind or format does not allow |
 //! | E0214 | a mip or layer is out of range |
-//! | E0215 | the attachments of one pass differ in size |
+//! | E0215 | the attachments of one pass differ in size at some frame size |
 //! | E0217 | a pass samples the depth it tests |
 //! | E0220 | the present pass is missing or not last |
 //! | E0301 | WGSL doesn't parse |

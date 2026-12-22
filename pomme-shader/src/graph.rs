@@ -112,15 +112,6 @@ pub struct CompiledGraph {
 /// enough for 16,384 texels.
 const DYNAMIC_MIPS: u32 = 15;
 
-/// Render and output sizes at which frame-relative sizes are compared; the
-/// two differ, so a screen-sized and an output-sized target never match.
-const PROBES: [([u32; 2], [u32; 2]); 4] = [
-    ([1920, 1080], [2560, 1440]),
-    ([1280, 720], [1920, 1080]),
-    ([2560, 1440], [3840, 2160]),
-    ([1366, 768], [1366, 768]),
-];
-
 /// The description of a resource.
 pub fn texture(r: &Resource) -> &TextureDesc {
     match &r.kind {
@@ -132,26 +123,29 @@ fn is_depth(r: &Resource) -> bool {
     texture(r).format.is_depth()
 }
 
+/// Whether `a` and `b`, accesses of textures `da` and `db`, are of mips of
+/// one size in every frame. Sizes that follow the frame are only if they
+/// are written the same, for the same mip: others can agree at one frame
+/// size and differ at the next.
+fn same_size((da, a): (&TextureDesc, Access), (db, b): (&TextureDesc, Access)) -> bool {
+    let (a, b) = (a.mip.unwrap_or(0), b.mip.unwrap_or(0));
+    if da.size.is_dynamic() || db.size.is_dynamic() {
+        return da.size == db.size && a == b;
+    }
+    let extent = |d: &TextureDesc, mip: u32| {
+        let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
+        d.size.resolve([1, 1], [1, 1]).map(shrink)
+    };
+    extent(da, a) == extent(db, b)
+}
+
 /// Whether copying mip `from` into mip `to` is exact: one mip into another
-/// of the same format and size, texel for texel, with no filtering. Sizes
-/// that follow the frame count as the same only if they are written the
-/// same, for the same mip: others can agree at one frame size and differ at
-/// the next, and an exact copy between them would leave the smaller one.
-/// `None` if `graph` lacks either.
+/// of the same format and, in every frame, the same size, texel for texel,
+/// with no filtering. `None` if `graph` lacks either.
 pub fn exact_copy(graph: &FrameGraph, from: Access, to: Access) -> Option<bool> {
     let get = |a: Access| graph.resources.get(a.resource.0 as usize).map(texture);
     let (a, b) = (get(from)?, get(to)?);
-    let (from, to) = (from.mip.unwrap_or(0), to.mip.unwrap_or(0));
-    let same_size = if a.size.is_dynamic() || b.size.is_dynamic() {
-        a.size == b.size && from == to
-    } else {
-        let extent = |d: &TextureDesc, mip: u32| {
-            let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
-            d.size.resolve([1, 1], [1, 1]).map(shrink)
-        };
-        extent(a, from) == extent(b, to)
-    };
-    Some(a.format == b.format && same_size)
+    Some(a.format == b.format && same_size((a, from), (b, to)))
 }
 
 /// The mips the compiler tracks for `d`, at least one.
@@ -563,42 +557,32 @@ impl Compiler<'_> {
         }
     }
 
-    /// E0215: the attachments of one pass have the same size at every probe.
+    /// E0215: the attachments of one pass have one size in every frame
+    /// ([`same_size`]).
     fn check_sizes(&mut self, index: usize) {
-        let pass = &self.graph.passes[index];
-        let targets: Vec<Access> = pass
+        let graph = self.graph;
+        let pass = &graph.passes[index];
+        let mut targets = pass
             .color
             .iter()
             .map(|c| c.target)
             .chain(pass.depth.as_ref().map(|d| d.target))
-            .collect();
-        let graph = self.graph;
-        let extent = |a: &Access| -> Vec<[u32; 2]> {
-            let d = texture(graph.resource(a.resource));
-            let mip = a.mip.unwrap_or(0);
-            let shrink = |v: u32| v.checked_shr(mip).unwrap_or(0).max(1);
-            PROBES
-                .iter()
-                .map(|(screen, output)| {
-                    let [w, h] = d.size.resolve(*screen, *output);
-                    [shrink(w), shrink(h)]
-                })
-                .collect()
-        };
-        let Some(first) = targets.first() else {
+            .map(|a| (graph.resource(a.resource), a));
+        let Some((first, a)) = targets.next() else {
             return;
         };
-        let expected = extent(first);
-        for target in &targets[1..] {
-            if extent(target) != expected {
-                let (a, b) = (
-                    self.resource(first.resource).name.clone(),
-                    self.resource(target.resource).name.clone(),
-                );
-                let name = pass.name.clone();
+        for (other, b) in targets {
+            if !same_size((texture(first), a), (texture(other), b)) {
                 self.error(
                     "E0215",
-                    format!("attachments `{a}` and `{b}` of pass `{name}` differ in size"),
+                    format!(
+                        "attachments `{}` and `{}` of pass `{}` differ in size",
+                        first.name, other.name, pass.name
+                    ),
+                )
+                .help = Some(
+                    "sizes that follow the frame match only if they are written the same, for the same mip"
+                        .to_owned(),
                 );
             }
         }

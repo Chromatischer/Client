@@ -355,6 +355,7 @@ fn attachments_of_different_sizes_are_an_error() {
 #[test]
 fn a_deep_mip_has_a_size() {
     let deep = TextureDesc {
+        size: Size::fixed(64, 64),
         mips: Mips::Count(40),
         ..TextureDesc::screen(Format::Rgba8Unorm)
     };

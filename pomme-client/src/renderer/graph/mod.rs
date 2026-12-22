@@ -269,7 +269,7 @@ impl Executor {
             };
             bound.push(image);
         }
-        check_copies(plan, graph, bound)?;
+        check_sizes(plan, graph, bound)?;
         if let (Some(gpu), Some(frame)) = (gpu.as_mut(), &frame) {
             let engine = |id: ResourceId| {
                 let image = bound.get(id.0 as usize)?;
@@ -448,29 +448,45 @@ fn begin(
     )
 }
 
-/// Whether the ends of each exact copy of `plan` have one size this frame.
-/// The planner only calls a copy exact if they always do, but a wrong one
-/// would write outside its target.
-fn check_copies(plan: &Plan, graph: &FrameGraph, bound: &[Image]) -> Result<(), String> {
-    for pass in &plan.passes {
-        let Step::Copy {
+/// Whether each pass's attachments have one size this frame, and the ends of
+/// each exact copy. The compiler lets nothing else through, but a wrong one
+/// would write outside its smallest image. An engine pass on the encoder
+/// declares the attachments of the render passes it opens itself.
+fn check_sizes(plan: &Plan, graph: &FrameGraph, bound: &[Image]) -> Result<(), String> {
+    let differ = |a: Access, b: Access| {
+        let size = |a: Access| mip_extent(bound, a.resource, a.mip.unwrap_or(0));
+        let ([w, h], [to_w, to_h]) = (size(a), size(b));
+        let name = |a: Access| &graph.resource(a.resource).name;
+        ([w, h] != [to_w, to_h]).then(|| {
+            format!(
+                "`{}` is {w}×{h} and `{}` is {to_w}×{to_h}",
+                name(a),
+                name(b)
+            )
+        })
+    };
+    for (pass, step) in graph.passes.iter().zip(&plan.passes) {
+        let mut targets = pass
+            .color
+            .iter()
+            .map(|c| c.target)
+            .chain(pass.depth.as_ref().map(|d| d.target));
+        if let Some(first) = targets.next()
+            && let Some(sizes) = targets.find_map(|t| differ(first, t))
+        {
+            return Err(format!(
+                "attachments of pass `{}` differ in size: {sizes}",
+                pass.name
+            ));
+        }
+        if let Step::Copy {
             from,
             to,
             exact: true,
-        } = &pass.step
-        else {
-            continue;
-        };
-        let size = |a: &Access| mip_extent(bound, a.resource, a.mip.unwrap_or(0));
-        let ([w, h], [to_w, to_h]) = (size(from), size(to));
-        if [w, h] != [to_w, to_h] {
-            let name = |a: &Access| &graph.resource(a.resource).name;
-            return Err(format!(
-                "copy `{}` of `{}` ({w}×{h}) into `{}` ({to_w}×{to_h}) isn't exact",
-                pass.name,
-                name(from),
-                name(to)
-            ));
+        } = step.step
+            && let Some(sizes) = differ(from, to)
+        {
+            return Err(format!("copy `{}` isn't exact: {sizes}", pass.name));
         }
     }
     Ok(())
@@ -693,29 +709,25 @@ mod tests {
         assert!(needs_barrier(Use::DepthAttachment, Use::DepthRead, false));
     }
 
-    /// An exact copy whose ends differ in size this frame fails instead of
-    /// writing outside its target.
+    /// A pass whose attachments differ in size this frame fails instead of
+    /// drawing outside one, whether the executor or the engine opens its
+    /// render pass, and so does an exact copy whose ends differ.
     #[test]
-    fn an_exact_copy_checks_its_sizes() {
-        use pomme_shader::ir::{Format, Lifetime, Pass, PassKind, Resource, TextureDesc};
-        let texture = |name: &str| Resource {
+    fn attachments_and_exact_copies_check_their_sizes() {
+        use pomme_shader::ir::{
+            ColorTarget, DepthTarget, Format, Lifetime, Pass, PassKind, Resource, TextureDesc,
+        };
+        let texture = |name: &str, format| Resource {
             name: name.to_owned(),
-            kind: ResourceKind::Texture(TextureDesc::screen(Format::Rgba8Unorm)),
+            kind: ResourceKind::Texture(TextureDesc::screen(format)),
             lifetime: Lifetime::External,
         };
-        let graph = FrameGraph {
-            resources: vec![texture("a"), texture("b")],
-            passes: vec![Pass {
-                kind: PassKind::Copy {
-                    from: Access::base(ResourceId(0)),
-                    to: Access::base(ResourceId(1)),
-                },
-                ..Pass::engine("keep")
-            }],
-            ..FrameGraph::default()
+        let base = |id| Access::base(ResourceId(id));
+        let color = |id| ColorTarget {
+            target: base(id),
+            load: None,
+            blends: false,
         };
-        let compiled = compiler::compile(&graph).expect("the graph compiles");
-        let plan = plan::plan(&graph, &compiled, &|_| None).expect("the graph plans");
         let image = |width| Image {
             texture: backend::TextureHandle::default(),
             format: backend::texture_format(rhi::TextureFormat::Rgba8Unorm),
@@ -728,9 +740,50 @@ mod tests {
             clear: None,
             owned: None,
         };
-        assert_eq!(check_copies(&plan, &graph, &[image(3840); 2]), Ok(()));
-        let error =
-            check_copies(&plan, &graph, &[image(3840), image(3839)]).expect_err("the sizes differ");
-        assert!(error.contains("`keep`"), "{error}");
+        let check = |pass: Pass, mode, widths: [u32; 3]| {
+            let graph = FrameGraph {
+                resources: vec![
+                    texture("a", Format::Rgba8Unorm),
+                    texture("b", Format::Rgba8Unorm),
+                    texture("z", Format::Depth32Float),
+                ],
+                passes: vec![pass],
+                ..FrameGraph::default()
+            };
+            let compiled = compiler::compile(&graph).expect("the graph compiles");
+            let plan = plan::plan(&graph, &compiled, &|_| Some(mode)).expect("the graph plans");
+            check_sizes(&plan, &graph, &widths.map(image))
+        };
+        let copy = Pass {
+            kind: PassKind::Copy {
+                from: base(0),
+                to: base(1),
+            },
+            ..Pass::engine("keep")
+        };
+        let colors = Pass {
+            color: vec![color(0), color(1)],
+            ..Pass::engine("draw")
+        };
+        let depth = Pass {
+            color: vec![color(0)],
+            depth: Some(DepthTarget {
+                target: base(2),
+                test: true,
+                write: true,
+                load: None,
+            }),
+            ..Pass::engine("draw")
+        };
+        for (pass, mode, widths) in [
+            (copy, EngineMode::Commands, [3840, 3839, 3840]),
+            (colors.clone(), EngineMode::Render, [3840, 3839, 3840]),
+            (colors, EngineMode::Commands, [3840, 3839, 3840]),
+            (depth, EngineMode::Render, [3840, 3840, 3839]),
+        ] {
+            assert_eq!(check(pass.clone(), mode, [3840; 3]), Ok(()));
+            let error = check(pass.clone(), mode, widths).expect_err("the sizes differ");
+            assert!(error.contains(&format!("`{}`", pass.name)), "{error}");
+        }
     }
 }
