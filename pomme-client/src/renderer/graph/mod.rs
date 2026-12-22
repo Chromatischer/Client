@@ -7,7 +7,8 @@
 //! between consecutive passes over the same targets, and hands each engine
 //! pass to the engine through [`Hooks`]. It allocates the graph's own
 //! textures and records its full-screen, compute and copy passes itself
-//! ([`gpu`]).
+//! ([`gpu`]); for a geometry pass it binds each class's pipeline and the
+//! engine draws the class's geometry.
 
 pub mod gpu;
 pub mod plan;
@@ -16,9 +17,11 @@ pub mod vanilla;
 pub use gpu::ShaderFrame;
 pub use plan::EngineMode;
 use plan::{From, Group, Load, Plan, Step, Transition};
+use pomme_shader::classes::Class;
 use pomme_shader::graph::{self as compiler, StoreOp, Use};
 use pomme_shader::ir::{Access, FrameGraph, ResourceId, ResourceKind};
 
+use crate::renderer::pipelines::shaderpack::PackBinding;
 use crate::renderer::rhi::{self, backend};
 
 /// An image the engine owns, as it binds it for one frame. Engine images
@@ -59,6 +62,17 @@ pub trait Hooks {
 
     /// Records engine pass `name`.
     fn engine_pass(&mut self, name: &str, target: Target<'_>);
+
+    /// Draws the engine's geometry of `class` into the open render pass
+    /// with `binding`: a geometry pass's pipeline for the class and its
+    /// groups 0 to 2.
+    fn geometry(
+        &mut self,
+        _class: Class,
+        _render: &mut backend::RenderPassEncoder,
+        _binding: &PackBinding,
+    ) {
+    }
 
     /// Pass `name`, an engine pass if `engine`, is recorded: where a GPU
     /// timer stamps its end.
@@ -278,9 +292,16 @@ impl Executor {
                     }
                 }
                 (Step::Copy { from, to }, _, _) => copy(encoder, bound, *from, *to),
+                (Step::Geometry, _, Some(render)) => {
+                    if let (Some(gpu), Some(frame)) = (gpu.as_deref(), &frame) {
+                        for (class, binding) in gpu.geometry(index, frame.in_flight) {
+                            hooks.geometry(class, render, &binding);
+                        }
+                    }
+                }
                 // The planner opens a render pass before every pass that
                 // draws in one.
-                (Step::Engine(_) | Step::Fullscreen { .. }, _, None) => {
+                (Step::Engine(_) | Step::Fullscreen { .. } | Step::Geometry, _, None) => {
                     debug_assert!(false, "no render pass is open");
                 }
             }

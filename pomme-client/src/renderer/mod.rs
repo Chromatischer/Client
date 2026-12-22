@@ -2833,9 +2833,10 @@ impl Renderer {
             _ => None,
         };
         let extent = self.swapchain.extent;
+        let view = self.native_view();
         let (shader_frame, executor) = match native_pack {
             Some(pack) => (
-                Some(pack.frame(frame, [extent.width, extent.height])),
+                Some(pack.frame(frame, [extent.width, extent.height], view)),
                 pack.graphs().get(shape),
             ),
             None => (None, graphs.get(shape)),
@@ -2917,6 +2918,22 @@ impl Renderer {
         self.last_timings.acquire_ms = acquire_ms;
         self.last_timings.present_ms = present_ms;
         recorded.map_err(RendererError::Graph)
+    }
+
+    /// The camera as a native pack's shaders read it: the projection world
+    /// shaders draw with, placed as they place geometry, relative to the eye
+    /// from the render anchor.
+    fn native_view(&self) -> pomme_shader::catalog::View {
+        let view_projection = self.camera.view_projection();
+        let (near, far) = self.camera.planes();
+        pomme_shader::catalog::View {
+            view_projection: view_projection.to_cols_array(),
+            inverse_view_projection: view_projection.inverse().to_cols_array(),
+            eye: self.camera.eye_from_anchor().to_array(),
+            near,
+            origin: self.camera.anchor().as_ivec3().to_array(),
+            far,
+        }
     }
 
     /// The frame's shape, known before it records: whether a shader pack

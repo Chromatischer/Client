@@ -33,6 +33,19 @@ pub enum Source {
     Sky,
 }
 
+impl From<pomme_shader::classes::Source> for Source {
+    /// The buffers a native pack's geometry class is drawn from.
+    fn from(source: pomme_shader::classes::Source) -> Self {
+        use pomme_shader::classes::Source as S;
+        match source {
+            S::Terrain => Self::Terrain,
+            S::Entity => Self::Entity,
+            S::BlockEntity => Self::BlockEntity,
+            S::Particle => Self::Particle,
+        }
+    }
+}
+
 impl Source {
     /// The vertex buffers a pipeline drawing it binds.
     pub fn vertex_buffers(self) -> &'static [rhi::VertexBufferLayout<'static>] {
@@ -69,5 +82,23 @@ impl Terrain<'_> {
     ) {
         self.chunks.draw_indirect(pass, frame, layer, view, records);
         self.moving_blocks.draw(pass, frame, layer, records);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pomme_shader::catalog::terrain;
+
+    use super::super::chunk::mesher;
+
+    /// A native pack's terrain decoder unpacks vertices as the mesher packs
+    /// them.
+    #[test]
+    fn the_terrain_decoder_matches_the_mesher() {
+        assert_eq!(terrain::POS_RANGE, mesher::POS_RANGE);
+        assert_eq!(terrain::POS_BIAS, mesher::POS_BIAS);
+        assert_eq!(terrain::UV_SCALE, mesher::TERRAIN_UV_FIXED_SCALE);
+        assert_eq!(terrain::UV_BITS, mesher::TERRAIN_UV_BITS);
+        assert_eq!(terrain::SPRITE_BITS, mesher::SPRITE_BITS);
     }
 }

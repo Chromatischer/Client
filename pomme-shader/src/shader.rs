@@ -25,10 +25,14 @@ pub struct Context<'a> {
     pub resources: &'a BTreeMap<String, String>,
 }
 
+/// Parses `composed`, for a look at its declarations before validating.
+pub fn parse(composed: &Composed, context: &Context) -> Result<naga::Module, Diagnostic> {
+    naga::front::wgsl::parse_str(&composed.text).map_err(|e| parse_error(composed, context, &e))
+}
+
 /// Parses and validates `composed`.
 pub fn validate(composed: &Composed, context: &Context) -> Result<Validated, Diagnostic> {
-    let module = naga::front::wgsl::parse_str(&composed.text)
-        .map_err(|e| parse_error(composed, context, &e))?;
+    let module = parse(composed, context)?;
     let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
         .validate(&module)
         .map_err(|e| {
@@ -241,12 +245,12 @@ pub fn entry_index(module: &naga::Module, name: &str, stage: Stage) -> Option<us
 }
 
 /// SPIR-V for entry point `entry`, renamed `main`, with the bindings it
-/// uses: group 0 the engine's, group 1 `pass_bindings`.
+/// uses: group 0 the engine's, the others from `bindings`.
 pub fn emit(
     composed: &Composed,
     validated: &Validated,
     entry: usize,
-    pass_bindings: &[Binding],
+    bindings_of: &[Binding],
     label: String,
     at: Option<Span>,
 ) -> Result<ShaderModule, Diagnostic> {
@@ -268,11 +272,10 @@ pub fn emit(
             0 => EngineBinding::ALL
                 .get(resource.binding as usize)
                 .map(|b| BindingSource::Engine(*b)),
-            1 => pass_bindings
+            group => bindings_of
                 .iter()
-                .find(|b| b.binding == resource.binding)
+                .find(|b| b.group == group && b.binding == resource.binding)
                 .map(|b| b.source.clone()),
-            _ => None,
         };
         let Some(source) = source else {
             return Err(Diagnostic::new(
@@ -291,8 +294,17 @@ pub fn emit(
         });
     }
     bindings.sort_by_key(|b| (b.group, b.binding));
-    let point = &mut module.entry_points[entry];
-    point.name = "main".to_owned();
+    // The writer emits the first entry point of the stage named `main`, so
+    // no other may keep that name; renaming in place keeps the indices
+    // `validated.info` is keyed by.
+    for (i, point) in module.entry_points.iter_mut().enumerate() {
+        point.name = if i == entry {
+            "main".to_owned()
+        } else {
+            format!("pomme_unused_{i}")
+        };
+    }
+    let point = &module.entry_points[entry];
     let (stage, workgroup_size) = (point.stage, point.workgroup_size);
     let options = naga::back::spv::Options {
         flags: naga::back::spv::WriterFlags::LABEL_VARYINGS,
@@ -340,7 +352,7 @@ pub fn emit(
             naga::ShaderStage::Compute => Stage::Compute,
             _ => Stage::Fragment,
         },
-        spirv,
+        spirv: spirv.into(),
         bindings,
         push_constants,
         workgroup_size,

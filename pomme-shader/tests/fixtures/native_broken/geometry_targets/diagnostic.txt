@@ -1,0 +1,5 @@
+error[E0103]: geometry pass `world` needs up to 8 `color` targets, a `depth` target, or both
+  --> pomme-shader.toml:17:1
+   |
+17 | [[pass]]
+   | ^^^^^^^^

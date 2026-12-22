@@ -1,0 +1,6 @@
+error[E0303]: there is no module `pomme::source`
+ --> src/main.wgsl:2:1
+  |
+2 | #import pomme::source::decode
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: catalog modules are `pomme::*`; pack modules are `pack::*`, from `src/`

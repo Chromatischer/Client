@@ -81,9 +81,10 @@ fn record_bytes(vertices: u32) -> u64 {
 
 /// An arena's [`QuadRecord`]s, as [`ChunkBufferStore::draw_indirect`] binds
 /// them for a pipeline that reads them.
-const RECORDS_LAYOUT: &[rhi::BindGroupLayoutEntry] = &[rhi::BindGroupLayoutEntry::storage(
-    rhi::ShaderStages::VERTEX,
-)];
+pub(crate) const RECORDS_LAYOUT: &[rhi::BindGroupLayoutEntry] =
+    &[rhi::BindGroupLayoutEntry::storage(
+        rhi::ShaderStages::VERTEX,
+    )];
 
 /// The cull pass's bindings: meta, frustum, then indirect draws and a count
 /// per [`Layer`], and the columns' visibility masks.

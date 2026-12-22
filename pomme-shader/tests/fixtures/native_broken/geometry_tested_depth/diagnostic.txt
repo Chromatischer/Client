@@ -1,0 +1,6 @@
+error[E0217]: pass `world` samples `depth`, which it also tests as its depth
+  --> pomme-shader.toml:17:1
+   |
+17 | [[pass]]
+   | ^^^^^^^^
+help: sample a copy of the depth, or don't test it

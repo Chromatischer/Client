@@ -435,3 +435,325 @@ fn manifest_limits_and_ranges_are_checked() {
     found.sort_unstable();
     assert_eq!(found, ["E0103", "E0703"]);
 }
+
+/// The geometry fixture pack: a depth-only geometry pass, geometry passes
+/// into a G-buffer, over the pack's depth and over `pomme:depth`, sampling
+/// the first's depth, then a full-screen pass over the results.
+#[test]
+fn the_geometry_fixture_pack_builds() {
+    use pomme_shader::classes::Class;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests/ingame/fixtures/shaderpacks/pomme_geometry");
+    let source = FolderSource::open(&path).expect("the fixture opens");
+    let pack = native::build(&source).unwrap_or_else(|d| panic!("{}", native::render(&d, &source)));
+    let graph = &pack.graph;
+    let names: Vec<&str> = graph.passes.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            SCENE,
+            "terrain_depth",
+            "gbuffer",
+            "translucent",
+            "mark",
+            "light",
+            "present"
+        ]
+    );
+    let draws = |name: &str| match &pass(graph, name).kind {
+        PassKind::Geometry { draws } => draws.clone(),
+        _ => panic!("{name} is a geometry pass"),
+    };
+    let classes = |name: &str| -> Vec<Class> { draws(name).iter().map(|d| d.class).collect() };
+    assert_eq!(
+        classes("gbuffer"),
+        [
+            Class::TerrainOpaque,
+            Class::TerrainCutout,
+            Class::BlockEntityCutout,
+            Class::EntityCutout,
+            Class::ParticleCutout
+        ]
+    );
+    assert_eq!(classes("translucent").len(), 5);
+    assert_eq!(classes("mark"), [Class::EntityCutout]);
+
+    // Terrain's stages read the quad records and the atlas's sprites, and
+    // every class's the view.
+    let terrain = &draws("gbuffer")[0];
+    let sources = |id: ShaderId| -> Vec<BindingSource> {
+        graph
+            .shader(id)
+            .bindings
+            .iter()
+            .map(|b| b.source.clone())
+            .collect()
+    };
+    assert!(sources(terrain.vertex).contains(&BindingSource::Draw(DrawBinding::Records)));
+    assert!(sources(terrain.vertex).contains(&BindingSource::Engine(EngineBinding::View)));
+    assert!(sources(terrain.fragment).contains(&BindingSource::Draw(DrawBinding::Sprites)));
+    assert!(sources(terrain.fragment).contains(&BindingSource::Draw(DrawBinding::Texture)));
+    // Block entities are placed by push constants.
+    let block_entity = &draws("gbuffer")[2];
+    assert_eq!(graph.shader(block_entity.vertex).push_constants, 112);
+
+    // The G-buffer's first write clears it; the pack's depth to the far
+    // plane, `normal` to its `clear`, the targets without one to zero.
+    let gbuffer = pass(graph, "gbuffer");
+    let depth = gbuffer.depth.as_ref().expect("a depth target");
+    assert!(depth.write && depth.load == Some(Load::Clear(ClearValue::Depth(1.0))));
+    assert_eq!(
+        gbuffer.color[0].load,
+        Some(Load::Clear(ClearValue::Color([0.0; 4])))
+    );
+    assert_eq!(pass(graph, "translucent").color[0].load, None);
+    // `pomme:depth` is only tested.
+    let mark = pass(graph, "mark").depth.as_ref().expect("a depth target");
+    assert!(!mark.write && mark.load == Some(Load::Keep));
+    assert_eq!(graph.resource(mark.target.resource).name, ENGINE_DEPTH);
+
+    // A depth-only pass, which the mark pass samples.
+    let prepass = pass(graph, "terrain_depth");
+    assert!(prepass.color.is_empty() && prepass.depth.as_ref().is_some_and(|d| d.write));
+    let prepass_depth = prepass.depth.as_ref().map(|d| d.target.resource);
+    assert_eq!(
+        pass(graph, "mark").reads.first().map(|a| a.resource),
+        prepass_depth
+    );
+
+    let compiled = compile(graph).expect("the pack's graph compiles");
+    let translucent = &compiled.passes[3];
+    assert_eq!(translucent.color[0].load, LoadOp::Keep);
+    assert_eq!(translucent.depth.map(|d| d.load), Some(LoadOp::Keep));
+}
+
+/// A program's class keys put other functions in place of its own for
+/// that class, and a geometry program can't import the full-screen input.
+#[test]
+fn programs_override_functions_per_class() {
+    let manifest = format!(
+        "{HEADER}{}",
+        r#"
+[resources.color]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.main]
+module = "src/main.wgsl"
+surface = "plain"
+
+[programs.main.classes."terrain.cutout"]
+vertex = "sway"
+surface = "leaves"
+
+[[pass]]
+name = "world"
+kind = "geometry"
+program = "main"
+draw = ["terrain.*"]
+color = ["color"]
+
+[[pass]]
+kind = "present"
+source = "color"
+"#
+    );
+    let main = r#"#import pomme::geometry::{Vertex, Surface, project, sample_albedo}
+
+fn sway(v: ptr<function, Vertex>) {
+    (*v).position.x += 0.1;
+    (*v).clip = project((*v).position);
+}
+
+fn plain(s: Surface) -> vec4f {
+    return sample_albedo(s);
+}
+
+fn leaves(s: Surface) -> vec4f {
+    return vec4f(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+    let pack = built(&[("pomme-shader.toml", &manifest), ("src/main.wgsl", main)]);
+    let PassKind::Geometry { draws } = &pass(&pack.graph, "world").kind else {
+        panic!("a geometry pass");
+    };
+    assert_eq!(draws.len(), 3);
+    // Only the cutout class samples nothing, so binds no sampler.
+    let sampled: Vec<bool> = draws
+        .iter()
+        .map(|d| {
+            pack.graph
+                .shader(d.fragment)
+                .bindings
+                .iter()
+                .any(|b| b.source == BindingSource::Draw(DrawBinding::Sampler))
+        })
+        .collect();
+    assert_eq!(sampled, [true, false, true]);
+
+    let fullscreen = main.replace(
+        "#import pomme::geometry",
+        "#import pomme::fullscreen::Input\n#import pomme::geometry",
+    );
+    let source = memory(&[
+        ("pomme-shader.toml", &manifest),
+        ("src/main.wgsl", &fullscreen),
+    ]);
+    let diagnostics = native::build(&source).expect_err("it imports the full-screen input");
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["E0303"]);
+}
+
+/// The interface ids of each `OpEntryPoint` in `spirv`.
+fn entry_interfaces(spirv: &[u32]) -> Vec<usize> {
+    let mut interfaces = Vec::new();
+    let mut at = 5;
+    while at < spirv.len() {
+        let (count, opcode) = ((spirv[at] >> 16) as usize, spirv[at] & 0xffff);
+        if opcode == 15 {
+            // Model, function, then the name, nul-terminated in whole words.
+            let name = spirv[at + 3..at + count]
+                .iter()
+                .position(|w| w >> 24 == 0)
+                .expect("a terminated name");
+            interfaces.push(count - 4 - name);
+        }
+        at += count;
+    }
+    interfaces
+}
+
+/// A pack's own `main` entry points don't stand in for the stages the
+/// engine wraps around its functions.
+#[test]
+fn the_wrapped_stages_are_emitted_beside_a_packs_main() {
+    let manifest = format!(
+        "{HEADER}{}",
+        r#"
+[resources.color]
+kind = "texture"
+format = "rgba8unorm"
+size = "screen"
+
+[programs.main]
+module = "src/main.wgsl"
+surface = "plain"
+
+[[pass]]
+name = "world"
+kind = "geometry"
+program = "main"
+draw = ["terrain.opaque"]
+color = ["color"]
+
+[[pass]]
+kind = "present"
+source = "color"
+"#
+    );
+    let main = r#"#import pomme::geometry::{Surface, sample_albedo}
+
+fn plain(s: Surface) -> vec4f {
+    return sample_albedo(s);
+}
+"#;
+    // The wrappers read the terrain's vertex inputs and the surface's
+    // varyings; the pack's `main`s have one output each.
+    for (stage, own) in [
+        (
+            "vertex",
+            "@vertex fn main() -> @builtin(position) vec4f {\n    return vec4f(0.0);\n}\n",
+        ),
+        (
+            "fragment",
+            "@fragment fn main() -> @location(0) vec4f {\n    return vec4f(1.0);\n}\n",
+        ),
+    ] {
+        let text = format!("{main}\n{own}");
+        let pack = built(&[("pomme-shader.toml", &manifest), ("src/main.wgsl", &text)]);
+        let PassKind::Geometry { draws } = &pass(&pack.graph, "world").kind else {
+            panic!("a geometry pass");
+        };
+        let id = if stage == "vertex" {
+            draws[0].vertex
+        } else {
+            draws[0].fragment
+        };
+        let interfaces = entry_interfaces(&pack.graph.shader(id).spirv);
+        assert_eq!(interfaces.len(), 1, "{stage}");
+        assert!(interfaces[0] > 2, "{stage}: {interfaces:?}");
+    }
+}
+
+/// The engine images are reachable only as `pomme:scene` and `pomme:depth`,
+/// read-only: not by the names the compiler keeps them under, even once a
+/// pass has read them.
+#[test]
+fn engine_images_have_no_other_names() {
+    let read = |what: &str, then: &str| {
+        DRAW.replace(
+            "color = [\"output\"]",
+            &format!("reads = [\"{what}\"]\ncolor = [\"output\"]\n\n[[pass]]\nname = \"again\"\nkind = \"fullscreen\"\nmodule = \"src/main.wgsl\"\nentry = \"main\"\n{then}"),
+        )
+    };
+    for (what, then) in [
+        ("pomme:depth", "color = [\"engine:depth\"]"),
+        ("pomme:scene", "color = [\"engine:swapchain\"]"),
+        (
+            "pomme:scene",
+            "reads = [\"engine:swapchain\"]\ncolor = [\"output\"]",
+        ),
+    ] {
+        assert_eq!(codes(&read(what, then), OK), ["E0107"], "{then}");
+    }
+}
+
+/// A geometry pass's reads and the textures its classes sample themselves
+/// fit one stage's sampled images.
+#[test]
+fn geometry_reads_leave_room_for_the_classes_images() {
+    use pomme_shader::classes::Class;
+    use pomme_shader::ir::Stage;
+    let own = Class::TerrainOpaque.engine_images(Stage::Fragment);
+    let manifest = |reads: usize| {
+        let mut text = String::from(
+            "[resources.color]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n",
+        );
+        for i in 0..reads {
+            text += &format!(
+                "\n[resources.r{i}]\nkind = \"texture\"\nformat = \"rgba8unorm\"\nsize = \"screen\"\n"
+            );
+        }
+        let names: Vec<String> = (0..reads).map(|i| format!("\"r{i}\"")).collect();
+        text += &format!(
+            r#"
+[programs.main]
+module = "src/main.wgsl"
+surface = "plain"
+
+[[pass]]
+name = "world"
+kind = "geometry"
+program = "main"
+draw = ["terrain.opaque"]
+reads = [{}]
+color = ["color"]
+
+[[pass]]
+kind = "present"
+source = "color"
+"#,
+            names.join(", ")
+        );
+        text
+    };
+    let main = "#import pomme::geometry::{Surface, sample_albedo}\n\nfn plain(s: Surface) -> vec4f {\n    return sample_albedo(s);\n}\n";
+    // At the cap only the unwritten reads are refused.
+    let at_cap = codes(&manifest(native::MAX_READS - own), main);
+    assert!(!at_cap.is_empty() && at_cap.iter().all(|c| *c == "E0207"));
+    assert_eq!(
+        codes(&manifest(native::MAX_READS - own + 1), main),
+        ["E0703"]
+    );
+}

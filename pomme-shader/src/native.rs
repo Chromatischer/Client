@@ -1,6 +1,6 @@
 //! Native shader packs: a `pomme-shader.toml` manifest and WGSL modules,
-//! read into a frame graph of full-screen, compute and copy passes that run
-//! over the vanilla frame and present its final image.
+//! read into a frame graph of geometry, full-screen, compute and copy passes
+//! that run after the vanilla world and present their final image.
 //!
 //! [`build`] reads the manifest strictly, every value with its place in the
 //! file, compiles each pass's shader with naga, and checks the resulting
@@ -14,6 +14,7 @@ use std::ops::Range;
 
 use toml_edit::Document;
 
+use crate::classes::{self, Class, Source};
 use crate::diagnostic::{self, Diagnostic, SourceText, Span};
 use crate::ir::*;
 use crate::read::{Node, Reader, Spanned, Tbl};
@@ -42,12 +43,18 @@ pub const ENGINE_DEPTH: &str = "depth";
 
 /// The most color targets a full-screen pass may have.
 const MAX_COLOR: usize = 8;
-/// The most passes and resources a pack may declare.
+/// The most passes, resources and geometry programs a pack may declare.
 const MAX_PASSES: usize = 128;
 const MAX_RESOURCES: usize = 128;
+const MAX_PROGRAMS: usize = 128;
+/// The most `draw` selectors a geometry pass may list, and class draws a
+/// pack's geometry passes may compile in all: each is a pipeline.
+const MAX_SELECTORS: usize = 32;
+const MAX_DRAWS: usize = 256;
 /// The most textures a pass may sample and write: the sampled images and
-/// storage images every Vulkan device binds per stage.
-const MAX_READS: usize = 16;
+/// storage images every Vulkan device binds per stage. A geometry pass's
+/// classes sample their own too ([`Class::engine_images`]).
+pub const MAX_READS: usize = 16;
 const MAX_WRITES: usize = 4;
 /// Tokens in one size expression. This bounds the expression tree's depth,
 /// nested parentheses or a long flat product alike, so parsing, evaluating
@@ -138,8 +145,10 @@ fn read(source: &dyn PackSource, diagnostics: &mut Vec<Diagnostic>) -> Option<Pa
             ..FrameGraph::default()
         },
         ids: BTreeMap::new(),
+        internal: BTreeMap::new(),
         locations: Vec::new(),
         vertex: None,
+        written: BTreeSet::new(),
         diagnostics: Vec::new(),
     };
     lowering.lower();
@@ -177,10 +186,49 @@ struct ResourceDecl {
     format: Spanned<Format>,
     size: Spanned<Size>,
     mips: Mips,
+    /// What the first pass to draw into it each frame clears it to.
+    clear: Option<ClearValue>,
+}
+
+/// A geometry program: the functions a geometry pass draws its classes
+/// with, and those it draws particular classes with.
+#[derive(Clone, Debug)]
+struct ProgramDecl {
+    name: Spanned<String>,
+    span: Range<usize>,
+    module: Spanned<String>,
+    vertex: Option<Spanned<String>>,
+    surface: Spanned<String>,
+    classes: Vec<(Class, ClassOverride)>,
+}
+
+/// A program's functions for one class, in place of its own.
+#[derive(Clone, Debug, Default)]
+struct ClassOverride {
+    vertex: Option<Spanned<String>>,
+    surface: Option<Spanned<String>>,
+}
+
+impl ProgramDecl {
+    /// The vertex and surface functions `class` draws with.
+    fn functions(&self, class: Class) -> (Option<&Spanned<String>>, &Spanned<String>) {
+        let over = self
+            .classes
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, o)| o);
+        (
+            over.and_then(|o| o.vertex.as_ref())
+                .or(self.vertex.as_ref()),
+            over.and_then(|o| o.surface.as_ref())
+                .unwrap_or(&self.surface),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassKindDecl {
+    Geometry,
     Fullscreen,
     Compute,
     Copy,
@@ -218,6 +266,9 @@ struct PassDecl {
     to: Option<AccessDecl>,
     source: Option<AccessDecl>,
     encoding: Encoding,
+    program: Option<Spanned<String>>,
+    draw: Vec<Spanned<String>>,
+    depth: Option<AccessDecl>,
 }
 
 impl PassDecl {
@@ -231,19 +282,22 @@ struct Manifest {
     name: Spanned<String>,
     version: Spanned<String>,
     resources: Vec<ResourceDecl>,
+    programs: Vec<ProgramDecl>,
     passes: Vec<PassDecl>,
 }
 
 /// Keys of the native format this engine doesn't read yet, with what
 /// brings them.
-const LATER: [(&str, &str); 12] = [
+const LATER: [(&str, &str); 14] = [
     ("options", "pack options"),
     ("ui", "pack options"),
-    ("programs", "geometry passes"),
     ("views", "shadow views"),
-    ("undrawn", "geometry passes"),
-    ("engine", "geometry passes"),
-    ("materials", "geometry passes"),
+    ("undrawn", "warnings for undrawn geometry"),
+    ("engine", "engine settings"),
+    ("materials", "material tables"),
+    ("persistent", "history resources"),
+    ("history", "history resources"),
+    ("blend", "blend overrides"),
     ("features", "device features"),
     ("dimensions", "pack options"),
     ("extension_points", "mod extensions"),
@@ -315,6 +369,7 @@ impl Manifest {
             "version",
             "catalog",
             "resources",
+            "programs",
             "pass",
         ];
         later_keys(r, &root, &top);
@@ -380,6 +435,13 @@ impl Manifest {
             None => Vec::new(),
         };
         r.unique(resources.iter().map(|d| &d.name), "resources");
+        let programs = match root.get("programs") {
+            Some(node) => r
+                .table(node, "`programs`", &all)
+                .map(|t| read_programs(r, &t))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         let passes: Vec<PassDecl> = match r.required(&root, "pass") {
             Some(node) => r
                 .array(node, &all, "pass")
@@ -403,6 +465,7 @@ impl Manifest {
         for (count, most, what) in [
             (resources.len(), MAX_RESOURCES, "resources"),
             (passes.len(), MAX_PASSES, "passes"),
+            (programs.len(), MAX_PROGRAMS, "programs"),
         ] {
             if count > most {
                 r.push(
@@ -419,6 +482,7 @@ impl Manifest {
             name: name?,
             version: version?,
             resources,
+            programs,
             passes,
         })
     }
@@ -471,7 +535,7 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
                 .help("use letters, digits and `_`, not starting with a digit, `__` or `pomme`, and not a WGSL keyword"),
             );
         }
-        later_keys(r, &t, &["kind", "format", "size", "mips"]);
+        later_keys(r, &t, &["kind", "format", "size", "mips", "clear"]);
         if let Some(kind) = r
             .required(&t, "kind")
             .and_then(|n| r.choice(n, &t.span, "kind", &[("texture", true), ("buffer", false)]))
@@ -528,16 +592,147 @@ fn read_resources(r: &mut Reader, table: &Tbl) -> Vec<ResourceDecl> {
                 }
             }),
         };
-        if let (Some(format), Some(size), Some(mips)) = (format, size, mips) {
+        let clear = match (t.get("clear"), &format) {
+            (Some(n), Some(format)) => read_clear(r, n, &t.span, format.value).map(Some),
+            _ => Some(None),
+        };
+        if let (Some(format), Some(size), Some(mips), Some(clear)) = (format, size, mips, clear) {
             out.push(ResourceDecl {
                 name,
                 format,
                 size,
                 mips,
+                clear,
             });
         }
     }
     out
+}
+
+/// A resource's `clear`: `[r, g, b, a]` for a color format, a depth for
+/// `depth32float`.
+fn read_clear(
+    r: &mut Reader,
+    node: Node,
+    fallback: &Range<usize>,
+    format: Format,
+) -> Option<ClearValue> {
+    let span = r.range(node, fallback);
+    if format.is_depth() {
+        return match node.as_number() {
+            Some(d) if (0.0..=1.0).contains(&d) => Some(ClearValue::Depth(d as f32)),
+            _ => {
+                r.invalid(&span, "a depth texture's `clear` is a depth from 0 to 1");
+                None
+            }
+        };
+    }
+    let values: Option<Vec<f32>> = node
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|n| n.as_number().map(|v| v as f32))
+                .collect()
+        })
+        .unwrap_or(None);
+    match values
+        .and_then(|v| <[f32; 4]>::try_from(v).ok())
+        .filter(|c| c.iter().all(|v| v.is_finite()))
+    {
+        Some(color) => Some(ClearValue::Color(color)),
+        None => {
+            r.invalid(
+                &span,
+                "a color texture's `clear` is `[r, g, b, a]`, four finite numbers",
+            );
+            None
+        }
+    }
+}
+
+/// `[programs.<name>]`: `module`, `surface`, an optional `vertex`, and
+/// `[programs.<name>.classes."<class>"]` with either in place of the
+/// program's for one class.
+fn read_programs(r: &mut Reader, table: &Tbl) -> Vec<ProgramDecl> {
+    let mut out = Vec::new();
+    for (name, node) in table.entries() {
+        let Some(t) = r.table(node, format!("program `{}`", name.value), &name.span) else {
+            continue;
+        };
+        later_keys(r, &t, &["module", "vertex", "surface", "classes"]);
+        let string = |r: &mut Reader, key: &str| t.get(key).and_then(|n| r.string(n, &t.span, key));
+        let module = r
+            .required(&t, "module")
+            .and_then(|n| r.string(n, &t.span, "module"));
+        let surface = r
+            .required(&t, "surface")
+            .and_then(|n| r.string(n, &t.span, "surface"));
+        let vertex = string(r, "vertex");
+        let mut classes = Vec::new();
+        if let Some(node) = t.get("classes")
+            && let Some(ct) = r.table(node, format!("`programs.{}.classes`", name.value), &t.span)
+        {
+            for (key, node) in ct.entries() {
+                let Some(class) = class_name(r, &key) else {
+                    continue;
+                };
+                let Some(ot) = r.table(node, format!("class `{}`", key.value), &key.span) else {
+                    continue;
+                };
+                later_keys(r, &ot, &["vertex", "surface"]);
+                let get =
+                    |r: &mut Reader, k: &str| ot.get(k).and_then(|n| r.string(n, &ot.span, k));
+                let over = ClassOverride {
+                    vertex: get(r, "vertex"),
+                    surface: get(r, "surface"),
+                };
+                classes.push((class, over));
+            }
+        }
+        if let (Some(module), Some(surface)) = (module, surface) {
+            out.push(ProgramDecl {
+                name,
+                span: t.span.clone(),
+                module,
+                vertex,
+                surface,
+                classes,
+            });
+        }
+    }
+    out
+}
+
+/// The class `name` names exactly, or E0107.
+fn class_name(r: &mut Reader, name: &Spanned<String>) -> Option<Class> {
+    if let Some(class) = Class::from_name(&name.value) {
+        return Some(class);
+    }
+    let mut d = Diagnostic::new(
+        "E0107",
+        format!("there is no geometry class `{}`", name.value),
+    )
+    .at(r.span(name.span.clone()));
+    d = if classes::LATER.contains(&name.value.as_str()) {
+        d.note(format!(
+            "`{}` is part of the catalog, but this engine doesn't draw it yet",
+            name.value
+        ))
+    } else {
+        d.help(format!("classes: {}", class_list()))
+    };
+    r.push(d);
+    None
+}
+
+/// Every class this engine draws, for messages.
+fn class_list() -> String {
+    Class::ALL
+        .iter()
+        .map(|c| format!("`{}`", c.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `"screen"`, `"output"`, an expression over them such as `"screen / 2"`,
@@ -734,11 +929,12 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
     let kind = r.required(t, "kind").and_then(|n| {
         let s = r.string(n, &t.span, "kind")?;
         let kind = match s.value.as_str() {
+            "geometry" => PassKindDecl::Geometry,
             "fullscreen" => PassKindDecl::Fullscreen,
             "compute" => PassKindDecl::Compute,
             "copy" => PassKindDecl::Copy,
             "present" => PassKindDecl::Present,
-            later @ ("geometry" | "mips" | "clear") => {
+            later @ ("mips" | "clear") => {
                 r.invalid(
                     &s.span,
                     &format!("`{later}` passes are part of the native format, but this engine doesn't run them yet"),
@@ -748,7 +944,7 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
             other => {
                 r.invalid(
                     &s.span,
-                    &format!("`kind` must be `fullscreen`, `compute`, `copy` or `present`, not `{other}`"),
+                    &format!("`kind` must be `geometry`, `fullscreen`, `compute`, `copy` or `present`, not `{other}`"),
                 );
                 return None;
             }
@@ -756,6 +952,9 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
         Some(Spanned::new(kind, s.span))
     })?;
     let keys: &[&str] = match kind.value {
+        PassKindDecl::Geometry => &[
+            "name", "kind", "view", "program", "draw", "reads", "color", "depth",
+        ],
         PassKindDecl::Fullscreen => &["name", "kind", "module", "entry", "reads", "color"],
         PassKindDecl::Compute => &[
             "name", "kind", "module", "entry", "reads", "writes", "dispatch",
@@ -801,6 +1000,68 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
         .as_ref()
         .map_or("present", |n| n.value.as_str())
         .to_owned();
+    let geometry = kind.value == PassKindDecl::Geometry;
+    let depth = if geometry {
+        t.get("depth")
+            .and_then(|n| read_access(r, n, &t.span, "depth"))
+    } else {
+        None
+    };
+    let program = if geometry {
+        r.required(t, "program")
+            .and_then(|n| r.string(n, &t.span, "program"))
+    } else {
+        None
+    };
+    let draw = match t.get("draw") {
+        Some(n) if geometry => r.strings(n, &t.span, "draw"),
+        _ => Vec::new(),
+    };
+    if geometry {
+        if let Some(view) = t.get("view").and_then(|n| r.string(n, &t.span, "view"))
+            && view.value != "camera"
+        {
+            r.invalid(
+                &view.span,
+                &format!(
+                    "`view` must be `camera`; `{}` is part of the native format, but this engine draws only the camera's view yet",
+                    view.value
+                ),
+            );
+        }
+        if declared("draw") == 0 {
+            r.push(
+                Diagnostic::new(
+                    "E0103",
+                    format!("geometry pass `{label}` needs classes to `draw`"),
+                )
+                .at(r.span(t.span.clone()))
+                .help("list classes or selectors such as `\"terrain.*\"` or `\"*.cutout\"`"),
+            );
+        }
+        if declared("draw") > MAX_SELECTORS {
+            r.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!(
+                        "geometry pass `{label}` has more than {MAX_SELECTORS} `draw` selectors"
+                    ),
+                )
+                .at(r.span(t.span.clone())),
+            );
+        }
+        if declared("color") > MAX_COLOR || declared("color") == 0 && t.get("depth").is_none() {
+            r.push(
+                Diagnostic::new(
+                    "E0103",
+                    format!(
+                        "geometry pass `{label}` needs up to {MAX_COLOR} `color` targets, a `depth` target, or both"
+                    ),
+                )
+                .at(r.span(t.span.clone())),
+            );
+        }
+    }
     match kind.value {
         PassKindDecl::Fullscreen if declared("color") == 0 || declared("color") > MAX_COLOR => {
             r.push(
@@ -870,6 +1131,9 @@ fn read_pass(r: &mut Reader, t: &Tbl) -> Option<PassDecl> {
         to,
         source,
         encoding,
+        program,
+        draw,
+        depth,
     })
 }
 
@@ -921,11 +1185,18 @@ struct Lowering<'a> {
     text: &'a SourceText,
     manifest: &'a Manifest,
     graph: FrameGraph,
+    /// The pack's resources by name: all a pack's names can reach.
     ids: BTreeMap<String, ResourceId>,
+    /// The engine images and `pomme:scene`, once a pass reads them; kept
+    /// apart so no name in the manifest reaches them but the `pomme:` ones
+    /// `resolve` knows.
+    internal: BTreeMap<String, ResourceId>,
     /// Where each graph pass is declared.
     locations: Vec<Option<Span>>,
     /// The full-screen vertex stage, compiled once.
     vertex: Option<ShaderId>,
+    /// The mips passes so far write, for the first write's clear.
+    written: BTreeSet<(ResourceId, u32)>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -1055,7 +1326,7 @@ impl Lowering<'_> {
     /// Engine image `name`, added the first time.
     fn engine(&mut self, name: &str, format: Format) -> ResourceId {
         let key = format!("engine:{name}");
-        if let Some(id) = self.ids.get(&key) {
+        if let Some(id) = self.internal.get(&key) {
             return *id;
         }
         let id = ResourceId(self.graph.resources.len() as u32);
@@ -1068,14 +1339,14 @@ impl Lowering<'_> {
             // It holds what the vanilla passes drew before the pack's.
             lifetime: Lifetime::External,
         });
-        self.ids.insert(key, id);
+        self.internal.insert(key, id);
         id
     }
 
     /// `pomme:scene`: a copy of the frame so far, made the first time a
     /// pass reads it, before the pack's passes.
     fn scene(&mut self, at: &Range<usize>) -> ResourceId {
-        if let Some(id) = self.ids.get(SCENE) {
+        if let Some(id) = self.internal.get(SCENE) {
             return *id;
         }
         let frame = self.engine(ENGINE_FRAME, Format::Swapchain);
@@ -1085,7 +1356,7 @@ impl Lowering<'_> {
             kind: ResourceKind::Texture(TextureDesc::screen(Format::Rgba8Unorm)),
             lifetime: Lifetime::Transient,
         });
-        self.ids.insert(SCENE.to_owned(), id);
+        self.internal.insert(SCENE.to_owned(), id);
         self.graph.passes.insert(
             0,
             Pass {
@@ -1130,6 +1401,7 @@ impl Lowering<'_> {
                 let (Some(from), Some(to)) = (from, self.resolve(to, decl, true)) else {
                     return;
                 };
+                self.first_write(to);
                 Pass {
                     kind: PassKind::Copy { from, to },
                     ..Pass::engine(&label)
@@ -1217,6 +1489,9 @@ impl Lowering<'_> {
                         fragment: shader,
                     }
                 };
+                for w in &writes {
+                    self.first_write(*w);
+                }
                 Pass {
                     kind,
                     reads,
@@ -1225,10 +1500,56 @@ impl Lowering<'_> {
                         .into_iter()
                         .map(|target| ColorTarget {
                             target,
-                            load: None,
+                            load: self.load(target, false, false),
                             blends: false,
                         })
                         .collect(),
+                    ..Pass::engine(&label)
+                }
+            }
+            PassKindDecl::Geometry => {
+                let complete = |v: &[Option<Access>]| v.iter().copied().collect::<Option<Vec<_>>>();
+                let (Some(reads), Some(color)) = (complete(&reads), complete(&color)) else {
+                    return;
+                };
+                let depth = match &decl.depth {
+                    Some(d) => match self.depth_target(d, decl) {
+                        Some(depth) => Some(depth),
+                        None => return,
+                    },
+                    None => None,
+                };
+                let Some((module, bindings)) = self.bindings(decl, &reads, &[]) else {
+                    return;
+                };
+                let targets: Vec<(String, Format)> = color
+                    .iter()
+                    .map(|a| {
+                        let r = &self.graph.resources[a.resource.0 as usize];
+                        (r.name.clone(), texture(r).format)
+                    })
+                    .collect();
+                let Some(draws) = self.geometry(decl, module, &bindings, &targets) else {
+                    return;
+                };
+                let blends = draws.iter().any(|d| {
+                    !matches!(
+                        d.class.layer(),
+                        classes::Layer::Opaque | classes::Layer::Cutout
+                    )
+                });
+                Pass {
+                    kind: PassKind::Geometry { draws },
+                    reads,
+                    color: color
+                        .into_iter()
+                        .map(|target| ColorTarget {
+                            target,
+                            load: self.load(target, true, false),
+                            blends,
+                        })
+                        .collect(),
+                    depth,
                     ..Pass::engine(&label)
                 }
             }
@@ -1238,6 +1559,483 @@ impl Lowering<'_> {
             ..pass
         });
         self.locations.push(Some(self.span(&decl.span)));
+    }
+
+    /// Marks a write of `access`'s mip, saying whether it is the first this
+    /// frame.
+    fn first_write(&mut self, access: Access) -> bool {
+        self.written
+            .insert((access.resource, access.mip.unwrap_or(0)))
+    }
+
+    /// What attachment `target` holds when its pass begins: the first write
+    /// clears it to the resource's `clear`, or for a geometry pass, which
+    /// may not cover it, to zero or the far plane. Otherwise, or if a depth
+    /// texture is in a color slot or the other way round, which the
+    /// compiler refuses, the compiler decides.
+    fn load(&mut self, target: Access, geometry: bool, depth_slot: bool) -> Option<Load> {
+        if !self.first_write(target) {
+            return None;
+        }
+        let declared = self
+            .manifest
+            .resources
+            .iter()
+            .find(|r| self.ids.get(&r.name.value) == Some(&target.resource))
+            .and_then(|r| r.clear);
+        let format = texture(&self.graph.resources[target.resource.0 as usize]).format;
+        if format.is_depth() != depth_slot {
+            return None;
+        }
+        match declared {
+            Some(clear) => Some(Load::Clear(clear)),
+            None if geometry && format.is_depth() => Some(Load::Clear(ClearValue::Depth(1.0))),
+            None if geometry => Some(Load::Clear(ClearValue::Color([0.0; 4]))),
+            None => None,
+        }
+    }
+
+    /// A geometry pass's `depth`: a depth texture of the pack, which its
+    /// classes test and write, or `pomme:depth`, which they only test.
+    fn depth_target(&mut self, d: &AccessDecl, decl: &PassDecl) -> Option<DepthTarget> {
+        match d.resource.value.as_str() {
+            DEPTH if d.mip.as_ref().is_some_and(|m| m.value != 0) => {
+                let span = d.mip.as_ref().map(|m| m.span.clone())?;
+                self.err(
+                    "E0214",
+                    format!("`{DEPTH}` has one mip; pass `{}` tests mip 0", decl.label()),
+                    &span,
+                );
+                None
+            }
+            DEPTH => Some(DepthTarget {
+                target: Access::base(self.engine(ENGINE_DEPTH, Format::Depth32Float)),
+                test: true,
+                write: false,
+                load: Some(Load::Keep),
+            }),
+            _ => {
+                let target = self.resolve(d, decl, true)?;
+                Some(DepthTarget {
+                    target,
+                    test: true,
+                    write: true,
+                    load: self.load(target, true, true),
+                })
+            }
+        }
+    }
+
+    /// The classes `decl` draws, in the order its selectors name them.
+    fn classes(&mut self, decl: &PassDecl) -> Option<Vec<Class>> {
+        let mut out = Vec::new();
+        let mut ok = true;
+        for selector in &decl.draw {
+            let matched: Vec<Class> = Class::ALL
+                .into_iter()
+                .filter(|c| c.matches(&selector.value))
+                .collect();
+            if matched.is_empty() {
+                let mut d = Diagnostic::new(
+                    "E0107",
+                    format!(
+                        "pass `{}` draws `{}`, which names no geometry class",
+                        decl.label(),
+                        selector.value
+                    ),
+                )
+                .at(self.span(&selector.span));
+                d = if classes::later(&selector.value) {
+                    d.note(format!(
+                        "`{}` is part of the catalog, but this engine doesn't draw it yet",
+                        selector.value
+                    ))
+                } else {
+                    d.help(format!(
+                        "a selector is a class, `<source>.*`, `*.<layer>` or `*`; classes: {}",
+                        class_list()
+                    ))
+                };
+                self.diagnostics.push(d);
+                ok = false;
+            }
+            for class in matched {
+                if !out.contains(&class) {
+                    out.push(class);
+                }
+            }
+        }
+        // Each stage samples the pass's reads and its class's own images.
+        let reads = decl.reads.len();
+        for &class in &out {
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                let own = class.engine_images(stage);
+                if reads + own > MAX_READS {
+                    let stage = if stage == Stage::Vertex {
+                        "vertex"
+                    } else {
+                        "fragment"
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "E0703",
+                            format!(
+                                "pass `{}` reads {reads} textures, and the {stage} stage of class `{}` samples {own} of its own; a stage samples at most {MAX_READS}",
+                                decl.label(),
+                                class.name()
+                            ),
+                        )
+                        .at(self.span(&decl.span)),
+                    );
+                    return None;
+                }
+            }
+        }
+        let drawn: usize = self
+            .graph
+            .passes
+            .iter()
+            .map(|p| match &p.kind {
+                PassKind::Geometry { draws } => draws.len(),
+                _ => 0,
+            })
+            .sum();
+        if drawn + out.len() > MAX_DRAWS {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "E0703",
+                    format!(
+                        "pass `{}` takes the pack's geometry passes past {MAX_DRAWS} class draws in all",
+                        decl.label()
+                    ),
+                )
+                .at(self.span(&decl.span)),
+            );
+            return None;
+        }
+        ok.then_some(out)
+    }
+
+    /// The stages of each class geometry pass `decl` draws: the engine's
+    /// decoder of the class's source around the program's `vertex` and
+    /// `surface` functions, checked (E0407, E0408) and compiled.
+    fn geometry(
+        &mut self,
+        decl: &PassDecl,
+        pass_module: String,
+        pass_bindings: &[Binding],
+        targets: &[(String, Format)],
+    ) -> Option<Vec<GeometryDraw>> {
+        let name = decl.program.as_ref()?;
+        let Some(program) = self
+            .manifest
+            .programs
+            .iter()
+            .find(|p| p.name.value == name.value)
+        else {
+            let known: Vec<String> = self
+                .manifest
+                .programs
+                .iter()
+                .map(|p| format!("`{}`", p.name.value))
+                .collect();
+            let d = Diagnostic::new(
+                "E0107",
+                format!(
+                    "pass `{}` draws with program `{}`, which the pack doesn't declare",
+                    decl.label(),
+                    name.value
+                ),
+            )
+            .at(self.span(&name.span));
+            self.diagnostics.push(if known.is_empty() {
+                d.help(format!("declare it under `[programs.{}]`", name.value))
+            } else {
+                d.help(format!("programs: {}", known.join(", ")))
+            });
+            return None;
+        };
+        let classes = self.classes(decl)?;
+        let mut draws = Vec::new();
+        for class in classes {
+            match self.class_stages(decl, program, class, &pass_module, pass_bindings, targets) {
+                Ok(draw) => draws.push(draw),
+                Err(d) => {
+                    // The program's own errors would repeat for every class.
+                    self.diagnostics.push(d);
+                    return None;
+                }
+            }
+        }
+        Some(draws)
+    }
+
+    /// `class` drawn with `program` in pass `decl`.
+    fn class_stages(
+        &mut self,
+        decl: &PassDecl,
+        program: &ProgramDecl,
+        class: Class,
+        pass_module: &str,
+        pass_bindings: &[Binding],
+        targets: &[(String, Format)],
+    ) -> Result<GeometryDraw, Diagnostic> {
+        let at = Some(self.span(&program.span));
+        let module_at = Some(self.span(&program.module.span));
+        let generated = BTreeMap::from([
+            ("pack::pass".to_owned(), pass_module.to_owned()),
+            ("pomme::source".to_owned(), catalog::source_module(class)),
+        ]);
+        let resources = self.resource_names();
+        let library = Library {
+            source: self.source,
+            generated: &generated,
+            pass: decl.label(),
+            resources: &resources,
+            geometry: true,
+        };
+        let mut composer = Composer::new(&library, at.clone());
+        composer.root(&program.module.value, module_at)?;
+        let mut item = |module: &str, item: &str| composer.require(module, item);
+        let vertex_type = item("pomme::geometry", "Vertex")?;
+        let surface_type = item("pomme::geometry", "Surface")?;
+        let [input, varyings_type, decode, cutoff, varyings, surface_of] = [
+            "Input", "Varyings", "decode", "cutoff", "varyings", "surface",
+        ]
+        .map(|name| item("pomme::source", name));
+        let (input, varyings_type, decode, cutoff, varyings, surface_of) = (
+            input?,
+            varyings_type?,
+            decode?,
+            cutoff?,
+            varyings?,
+            surface_of?,
+        );
+        let composed = composer.finish();
+        let context = Context {
+            pass: decl.label(),
+            resources: &resources,
+        };
+        // The program's functions are checked on the parsed module, so a
+        // wrong signature isn't reported as a type error in the stages
+        // around them; the stages are validated once, with the program.
+        let parsed = shader::parse(&composed, &context)?;
+        let m = &parsed;
+        let (vertex, surface) = program.functions(class);
+        let vertex_hook_span = vertex.map_or_else(|| program.span.clone(), |v| v.span.clone());
+        let function = |name: &Spanned<String>, what: &str| {
+            let found = m
+                .functions
+                .iter()
+                .find(|(_, f)| f.name.as_deref() == Some(name.value.as_str()))
+                .map(|(_, f)| f);
+            found.ok_or_else(|| {
+                let why = if m.entry_points.iter().any(|e| e.name == name.value) {
+                    "is an entry point; a program's functions have no stage attribute"
+                } else {
+                    "does not exist"
+                };
+                Diagnostic::new(
+                    "E0407",
+                    format!(
+                        "`{}` in `{}` {why}; program `{}` needs it as its {what} function",
+                        name.value, program.module.value, program.name.value
+                    ),
+                )
+                .at(self.span(&name.span))
+            })
+        };
+        let named =
+            |ty: naga::Handle<naga::Type>, name: &str| m.types[ty].name.as_deref() == Some(name);
+        let surface_fn = function(surface, "surface")?;
+        let takes_surface =
+            surface_fn.arguments.len() == 1 && named(surface_fn.arguments[0].ty, &surface_type);
+        if !takes_surface {
+            return Err(Diagnostic::new(
+                "E0407",
+                format!(
+                    "`{}` must take one `Surface`: `fn {}(s: Surface) -> Out`",
+                    surface.value, surface.value
+                ),
+            )
+            .at(self.span(&surface.span)));
+        }
+        let output = match &surface_fn.result {
+            None => None,
+            Some(result) => match &m.types[result.ty].inner {
+                naga::TypeInner::Struct { members, .. } => {
+                    if members.iter().any(|mb| mb.binding.is_none()) {
+                        return Err(Diagnostic::new(
+                            "E0407",
+                            format!(
+                                "every field of the struct `{}` returns needs `@location(n)`, one per color target",
+                                surface.value
+                            ),
+                        )
+                        .at(self.span(&surface.span)));
+                    }
+                    Some(m.types[result.ty].name.clone().unwrap_or_default())
+                }
+                naga::TypeInner::Scalar(_) | naga::TypeInner::Vector { .. } => Some(format!(
+                    "@location(0) {}",
+                    crate::shader_diagnostic::type_name(m, result.ty)
+                )),
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E0408",
+                        format!(
+                            "`{}` returns `{}`; a surface function returns a vector, or a struct of them, per color target",
+                            surface.value,
+                            crate::shader_diagnostic::type_name(m, result.ty)
+                        ),
+                    )
+                    .at(self.span(&surface.span)));
+                }
+            },
+        };
+        let hook = match vertex {
+            Some(name) => {
+                let f = function(name, "vertex")?;
+                let fits = f.result.is_none()
+                    && f.arguments.len() == 1
+                    && matches!(
+                        m.types[f.arguments[0].ty].inner,
+                        naga::TypeInner::Pointer { base, space: naga::AddressSpace::Function }
+                            if named(base, &vertex_type)
+                    );
+                if !fits {
+                    return Err(Diagnostic::new(
+                        "E0407",
+                        format!(
+                            "`{}` must take a pointer to a `Vertex` and return nothing: `fn {}(v: ptr<function, Vertex>)`",
+                            name.value, name.value
+                        ),
+                    )
+                    .at(self.span(&name.span)));
+                }
+                format!("    {}(&pomme_v);\n", name.value)
+            }
+            None => String::new(),
+        };
+        let (result, body) = match output {
+            None => (
+                String::new(),
+                format!(
+                    "    {}({surface_of}(pomme_input, pomme_front_facing));\n",
+                    surface.value
+                ),
+            ),
+            Some(output) => (
+                format!(" -> {output}"),
+                format!(
+                    "    return {}({surface_of}(pomme_input, pomme_front_facing));\n",
+                    surface.value
+                ),
+            ),
+        };
+        let code = format!(
+            "\n@vertex fn pomme_vertex(pomme_input: {input}) -> {varyings_type} {{\n    var pomme_v = {decode}(pomme_input);\n{hook}    return {varyings}(pomme_v, {cutoff}(pomme_input));\n}}\n\n@fragment fn pomme_fragment(pomme_input: {varyings_type}, @builtin(front_facing) pomme_front_facing: bool){result} {{\n{body}}}\n"
+        );
+        let composed = composed.extend(&code, at.clone());
+        let validated = shader::validate(&composed, &context)?;
+        let m = &validated.module;
+        let index = |stage| {
+            let name = if stage == Stage::Vertex {
+                "pomme_vertex"
+            } else {
+                "pomme_fragment"
+            };
+            shader::entry_index(m, name, stage)
+                .ok_or_else(|| Diagnostic::new("E0407", format!("no `{name}`")).at(at.clone()))
+        };
+        let (vertex_index, fragment_index) = (index(Stage::Vertex)?, index(Stage::Fragment)?);
+        let problems = shader::check_outputs(
+            m,
+            m.entry_points[fragment_index].function.result.as_ref(),
+            targets,
+        );
+        if !problems.is_empty() {
+            let mut d = Diagnostic::new(
+                "E0408",
+                format!(
+                    "the outputs of `{}` do not match the color targets of pass `{}`",
+                    surface.value,
+                    decl.label()
+                ),
+            )
+            .at(self.span(&surface.span));
+            for p in problems {
+                d = d.note(p);
+            }
+            return Err(d);
+        }
+        let mut bindings = pass_bindings.to_vec();
+        bindings.extend(draw_bindings(class.source()));
+        let label = format!("{}:{}", decl.label(), class.name());
+        let vertex = shader::emit(
+            &composed,
+            &validated,
+            vertex_index,
+            &bindings,
+            format!("{label}:vertex"),
+            at.clone(),
+        )?;
+        let fragment = shader::emit(
+            &composed,
+            &validated,
+            fragment_index,
+            &bindings,
+            format!("{label}:surface"),
+            at,
+        )?;
+        // The source's records and the draw's immediates are bound to the
+        // vertex stage, the draw's texture, sampler and sprites to the
+        // fragment stage.
+        let unseen = |module: &ShaderModule, wrong: &[DrawBinding]| {
+            module.bindings.iter().find_map(|b| match &b.source {
+                BindingSource::Draw(d) if wrong.contains(d) => Some(match d {
+                    DrawBinding::Records => "the source's records",
+                    DrawBinding::Texture => "`draw_texture`",
+                    DrawBinding::Sampler => "`draw_sampler`",
+                    DrawBinding::Sprites => "the atlas's sprites",
+                }),
+                _ => None,
+            })
+        };
+        let wrong_stage = match (
+            unseen(
+                &vertex,
+                &[
+                    DrawBinding::Texture,
+                    DrawBinding::Sampler,
+                    DrawBinding::Sprites,
+                ],
+            ),
+            unseen(&fragment, &[DrawBinding::Records]),
+        ) {
+            (Some(name), _) => Some((name, "vertex", vertex_hook_span)),
+            (None, Some(name)) => Some((name, "fragment", surface.span.clone())),
+            (None, None) if fragment.push_constants > 0 => {
+                Some(("the draw's immediates", "fragment", surface.span.clone()))
+            }
+            (None, None) => None,
+        };
+        if let Some((name, stage, span)) = wrong_stage {
+            return Err(Diagnostic::new(
+                "E0409",
+                format!(
+                    "class `{}` of program `{}` uses {name} in its {stage} stage, which can't see it",
+                    class.name(),
+                    program.name.value
+                ),
+            )
+            .at(self.span(&span)));
+        }
+        Ok(GeometryDraw {
+            class,
+            vertex: self.add_shader(vertex),
+            fragment: self.add_shader(fragment),
+        })
     }
 
     fn dispatch(&mut self, decl: &PassDecl) -> Option<Dispatch> {
@@ -1365,6 +2163,7 @@ impl Lowering<'_> {
             generated: &generated,
             pass: decl.label(),
             resources: &resources,
+            geometry: false,
         };
         let mut composer = Composer::new(&library, at.clone());
         let module_at = Some(self.span(&module.span));
@@ -1540,6 +2339,7 @@ fn engine_shader(
         generated: &generated,
         pass: &label,
         resources: &resources,
+        geometry: false,
     };
     let mut composer = Composer::new(&library, None);
     let compiled = composer
@@ -1556,6 +2356,24 @@ fn engine_shader(
             shader::emit(&composed, &validated, index, bindings, label.clone(), None)
         });
     compiled.unwrap_or_else(|d| panic!("engine shader `{label}` doesn't compile: {d}"))
+}
+
+/// What the engine binds in groups 2 and 3 for geometry from `source`.
+fn draw_bindings(source: Source) -> Vec<Binding> {
+    let binding = |group, binding, source| Binding {
+        group,
+        binding,
+        source: BindingSource::Draw(source),
+    };
+    let mut out = vec![
+        binding(3, 0, DrawBinding::Texture),
+        binding(3, 1, DrawBinding::Sampler),
+    ];
+    if source == Source::Terrain {
+        out.push(binding(2, 0, DrawBinding::Records));
+        out.push(binding(3, 2, DrawBinding::Sprites));
+    }
+    out
 }
 
 /// Why a full-screen fragment entry point takes inputs the engine's vertex

@@ -1,6 +1,7 @@
 //! What the executor makes on the GPU for a graph: its graph-owned
-//! textures, sized from the frame, and the pipelines and bind groups of its
-//! full-screen and compute passes. A shader pack's worker makes the
+//! textures, sized from the frame, the pipelines and bind groups of its
+//! full-screen and compute passes, and a pipeline per class of its geometry
+//! passes. A shader pack's worker makes the
 //! pipelines ahead ([`Gpu::make_pipelines`]); everything else is made when
 //! the first frame records, and textures again when the frame size changes.
 //!
@@ -12,6 +13,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pomme_shader::catalog;
+use pomme_shader::classes::Class;
 use pomme_shader::graph::Use;
 use pomme_shader::ir::{
     Access, Dispatch, EngineBinding, Format, FrameGraph, Mips, PassKind, ResourceId, ResourceKind,
@@ -19,8 +21,9 @@ use pomme_shader::ir::{
 };
 
 use super::plan::Plan;
-use crate::renderer::MAX_FRAMES_IN_FLIGHT;
+use crate::renderer::pipelines::shaderpack::PackBinding;
 use crate::renderer::rhi::{self, backend};
+use crate::renderer::{MAX_FRAMES_IN_FLIGHT, geometry, util};
 
 /// What shader passes read about the frame.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +36,8 @@ pub struct ShaderFrame {
     pub seconds: f32,
     pub delta: f32,
     pub index: u32,
+    /// The camera geometry passes draw from.
+    pub view: catalog::View,
 }
 
 /// A graph-owned texture.
@@ -59,12 +64,46 @@ enum Pipeline {
     Compute(backend::ComputePipeline),
 }
 
-/// Group 0, the engine's values: a uniform buffer per frame in flight and
-/// the catalog's samplers.
+/// Group 0, the engine's values: the frame's and the view's uniform buffer
+/// per frame in flight, and the catalog's samplers.
 struct EngineGroup {
     buffers: Vec<backend::Buffer>,
+    views: Vec<backend::Buffer>,
     groups: Vec<backend::BindGroup>,
     samplers: Vec<backend::Sampler>,
+}
+/// A geometry pass's GPU objects: group 1, its reads, and a pipeline per
+/// class it draws.
+struct GeometryPass {
+    group_layout: backend::BindGroupLayout,
+    group: Option<(Vec<backend::BindingResource>, backend::BindGroup)>,
+    draws: Vec<ClassPipeline>,
+    /// The color formats the pipelines were made for.
+    formats: Vec<backend::Format>,
+}
+
+/// One class's pipeline, and the same with back faces culled for the
+/// entity layers vanilla culls.
+struct ClassPipeline {
+    class: Class,
+    pipeline: backend::RenderPipeline,
+    variant: Option<backend::RenderPipeline>,
+    layout: backend::PipelineLayout,
+}
+
+/// The bytes of push constants each block entity draw pushes: its model,
+/// tint, overlay and texture parameters.
+const BLOCK_ENTITY_PUSH: u32 = 112;
+
+/// Groups 2 and 3 of geometry classes, laid out as the engine's draws bind
+/// them: terrain's quad records and atlas as the chunk store and the chunk
+/// pipeline make theirs, every other source's texture as
+/// [`util::FRAGMENT_TEXTURE`].
+struct SourceLayouts {
+    empty: backend::BindGroupLayout,
+    records: backend::BindGroupLayout,
+    atlas: backend::BindGroupLayout,
+    texture: backend::BindGroupLayout,
 }
 
 /// The GPU side of one graph.
@@ -82,6 +121,12 @@ pub struct Gpu {
     engine: Option<EngineGroup>,
     /// Per IR pass, its GPU objects if it runs a shader.
     passes: Vec<Option<ShaderPass>>,
+    /// Per IR pass, its GPU objects if it is a geometry pass.
+    geometry: Vec<Option<GeometryPass>>,
+    sources: Option<SourceLayouts>,
+    /// Group 2 of the classes that bind nothing there, over
+    /// `SourceLayouts::empty`.
+    empty_group: Option<backend::BindGroup>,
 }
 
 /// Whether `graph` needs a [`Gpu`]: it owns a texture or runs a shader.
@@ -233,6 +278,23 @@ impl Gpu {
                 .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
             self.passes[index] = Some(made);
         }
+        self.geometry.resize_with(graph.passes.len(), || None);
+        for (index, pass) in graph.passes.iter().enumerate() {
+            if self.geometry[index].is_some() || !matches!(pass.kind, PassKind::Geometry { .. }) {
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("cancelled".to_owned());
+            }
+            let formats = pass_formats(graph, pass, format)?;
+            let sources = self
+                .sources
+                .get_or_insert_with(|| SourceLayouts::new(device));
+            let made =
+                GeometryPass::new(device, cache, engine, sources, graph, pass, formats, cancel)
+                    .map_err(|e| format!("pass `{}`: {e}", pass.name))?;
+            self.geometry[index] = Some(made);
+        }
         Ok(())
     }
 
@@ -262,12 +324,26 @@ impl Gpu {
                 stale.push(index);
             }
         }
+        let mut stale_geometry = Vec::new();
+        for (index, pass) in graph.passes.iter().enumerate() {
+            let Some(Some(made)) = self.geometry.get(index) else {
+                continue;
+            };
+            if made.formats != pass_formats(graph, pass, &engine_format)? {
+                stale_geometry.push(index);
+            }
+        }
         // Replacing a pipeline or group waits for the GPU once a frame.
-        let mut idle = !stale.is_empty();
+        let mut idle = !stale.is_empty() || !stale_geometry.is_empty();
         if idle {
             device.wait_idle();
             for index in stale {
                 if let Some(old) = self.passes[index].take() {
+                    old.destroy(device);
+                }
+            }
+            for index in stale_geometry {
+                if let Some(old) = self.geometry[index].take() {
                     old.destroy(device);
                 }
             }
@@ -288,6 +364,12 @@ impl Gpu {
             index: frame.index,
         };
         engine.buffers[frame.in_flight].write(&values.to_bytes());
+        engine.views[frame.in_flight].write(&frame.view.to_bytes());
+        if let Some(sources) = &self.sources
+            && self.empty_group.is_none()
+        {
+            self.empty_group = Some(device.create_bind_group(sources.empty, &[]));
+        }
 
         for (index, pass) in graph.passes.iter().enumerate() {
             if let Some(counts) = dispatch_counts(graph, index, frame)
@@ -297,6 +379,10 @@ impl Gpu {
                     "pass `{}` dispatches {counts:?} workgroups; at most {MAX_GROUPS} per axis",
                     pass.name
                 ));
+            }
+            if matches!(pass.kind, PassKind::Geometry { .. }) {
+                self.bind_geometry(device, pass, index, view, &mut idle)?;
+                continue;
             }
             if shaders(graph, pass).is_none() {
                 continue;
@@ -335,6 +421,66 @@ impl Gpu {
         Ok(())
     }
 
+    /// Makes geometry pass `index`'s group 1 over this frame's views;
+    /// replacing it waits for the GPU unless `idle` says the frame already
+    /// has.
+    fn bind_geometry(
+        &mut self,
+        device: &backend::Device,
+        pass: &pomme_shader::ir::Pass,
+        index: usize,
+        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
+        idle: &mut bool,
+    ) -> Result<(), String> {
+        let resources = pass
+            .reads
+            .iter()
+            .map(|a| self.view(*a, view).map(backend::BindingResource::Texture))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("pass `{}` reads an image the frame lacks", pass.name))?;
+        let Some(Some(geometry)) = self.geometry.get_mut(index) else {
+            return Ok(());
+        };
+        if geometry.group.as_ref().is_none_or(|(r, _)| *r != resources) {
+            if let Some((_, old)) = geometry.group.take() {
+                // The previous frames may still sample through it.
+                if !std::mem::replace(idle, true) {
+                    device.wait_idle();
+                }
+                old.destroy(device);
+            }
+            let bindings: Vec<(u32, backend::BindingResource)> =
+                (0..).zip(resources.iter().copied()).collect();
+            let group = device.create_bind_group(geometry.group_layout, &bindings);
+            geometry.group = Some((resources, group));
+        }
+        Ok(())
+    }
+
+    /// Geometry pass `index`'s classes, each with its pipeline and groups 0
+    /// to 2 for the engine to draw it with; nothing if the pass isn't made.
+    pub fn geometry(&self, index: usize, in_flight: usize) -> Vec<(Class, PackBinding)> {
+        let (Some(Some(pass)), Some(engine), Some(empty)) =
+            (self.geometry.get(index), &self.engine, self.empty_group)
+        else {
+            return Vec::new();
+        };
+        let Some((_, group)) = &pass.group else {
+            return Vec::new();
+        };
+        pass.draws
+            .iter()
+            .map(|d| {
+                let binding = PackBinding {
+                    pipeline: d.pipeline,
+                    variant: d.variant,
+                    sets: [engine.groups[in_flight], *group, empty],
+                };
+                (d.class, binding)
+            })
+            .collect()
+    }
+
     /// The view `access` binds: one mip, or the whole texture.
     fn view(
         &self,
@@ -354,7 +500,8 @@ impl Gpu {
         graph: &FrameGraph,
         frame: &ShaderFrame,
     ) -> Result<(), String> {
-        let groups = self.passes.iter().flatten().any(|p| p.group.is_some());
+        let groups = self.passes.iter().flatten().any(|p| p.group.is_some())
+            || self.geometry.iter().flatten().any(|p| p.group.is_some());
         if groups || self.owned.iter().any(Option::is_some) {
             // Earlier frames may still use the old textures.
             device.wait_idle();
@@ -394,6 +541,11 @@ impl Gpu {
     /// GPU must be done with them.
     pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
         for pass in self.passes.iter_mut().flatten() {
+            if let Some((_, group)) = pass.group.take() {
+                group.destroy(device);
+            }
+        }
+        for pass in self.geometry.iter_mut().flatten() {
             if let Some((_, group)) = pass.group.take() {
                 group.destroy(device);
             }
@@ -470,6 +622,15 @@ impl Gpu {
         }
         for pass in self.passes.drain(..).flatten() {
             pass.destroy(device);
+        }
+        for pass in self.geometry.drain(..).flatten() {
+            pass.destroy(device);
+        }
+        if let Some(group) = self.empty_group.take() {
+            group.destroy(device);
+        }
+        if let Some(sources) = self.sources.take() {
+            sources.destroy(device);
         }
         if let Some(engine) = self.engine.take() {
             engine.destroy(device);
@@ -579,7 +740,8 @@ fn dispatch_counts(graph: &FrameGraph, index: usize, frame: &ShaderFrame) -> Opt
 }
 
 /// A shader pass's vertex and fragment stages, or `None` and its compute
-/// stage; `None` for a pass that runs no shader.
+/// stage; `None` for a pass that runs no shader of its own or, as a
+/// geometry pass, one per class.
 fn shaders<'a>(
     graph: &'a FrameGraph,
     pass: &pomme_shader::ir::Pass,
@@ -589,7 +751,7 @@ fn shaders<'a>(
             Some([Some(graph.shader(vertex)), Some(graph.shader(fragment))])
         }
         PassKind::Compute { shader, .. } => Some([None, Some(graph.shader(shader))]),
-        PassKind::Engine { .. } | PassKind::Copy { .. } => None,
+        PassKind::Engine { .. } | PassKind::Copy { .. } | PassKind::Geometry { .. } => None,
     }
 }
 
@@ -622,15 +784,20 @@ fn size_vector([w, h]: [u32; 2]) -> [f32; 4] {
 
 impl EngineGroup {
     fn layout(device: &backend::Device) -> backend::BindGroupLayout {
+        backend::create_bind_group_layout(device, &Self::entries())
+    }
+
+    fn entries() -> Vec<rhi::BindGroupLayoutEntry> {
         let all = rhi::ShaderStages::VERTEX_FRAGMENT | rhi::ShaderStages::COMPUTE;
-        let entries: Vec<rhi::BindGroupLayoutEntry> = EngineBinding::ALL
+        EngineBinding::ALL
             .iter()
             .map(|b| match b {
-                EngineBinding::Frame => rhi::BindGroupLayoutEntry::uniform(all),
+                EngineBinding::Frame | EngineBinding::View => {
+                    rhi::BindGroupLayoutEntry::uniform(all)
+                }
                 _ => rhi::BindGroupLayoutEntry::sampler(all),
             })
-            .collect();
-        backend::create_bind_group_layout(device, &entries)
+            .collect()
     }
 
     /// The group over `layout`, [`Self::layout`]'s.
@@ -638,6 +805,7 @@ impl EngineGroup {
         // Filled as it is made, so a failure frees what was made.
         let mut group = Self {
             buffers: Vec::new(),
+            views: Vec::new(),
             groups: Vec::new(),
             samplers: Vec::new(),
         };
@@ -655,7 +823,7 @@ impl EngineGroup {
         device: &backend::Device,
         layout: backend::BindGroupLayout,
     ) -> Result<(), String> {
-        for binding in &EngineBinding::ALL[1..] {
+        for binding in &EngineBinding::ALL[1..5] {
             // Every mip a texture has: linear ones blend between them,
             // nearest ones take the nearest.
             let desc = match binding {
@@ -665,36 +833,49 @@ impl EngineGroup {
                     lod_max_clamp: 16.0,
                     ..rhi::SamplerDesc::NEAREST
                 },
-                EngineBinding::NearestRepeat | EngineBinding::Frame => rhi::SamplerDesc {
-                    lod_max_clamp: 16.0,
-                    ..rhi::SamplerDesc::NEAREST_REPEAT
-                },
+                EngineBinding::NearestRepeat | EngineBinding::Frame | EngineBinding::View => {
+                    rhi::SamplerDesc {
+                        lod_max_clamp: 16.0,
+                        ..rhi::SamplerDesc::NEAREST_REPEAT
+                    }
+                }
             };
             self.samplers
                 .push(backend::try_create_sampler(device, &desc)?);
         }
-        for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            let buffer = backend::Buffer::try_new(
+        let uniform = |label, size: usize| {
+            backend::Buffer::try_new(
                 device,
-                "pack frame",
-                catalog::Frame::SIZE as u64,
+                label,
+                size as u64,
                 rhi::BufferUsages::UNIFORM,
                 rhi::MemoryLocation::Host,
-            )?;
+            )
+        };
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            self.buffers
+                .push(uniform("pack frame", catalog::Frame::SIZE)?);
+            self.views.push(uniform("pack view", catalog::View::SIZE)?);
+            let (Some(buffer), Some(view)) = (self.buffers.last(), self.views.last()) else {
+                continue;
+            };
             let bindings: Vec<(u32, backend::BindingResource)> = std::iter::once(
-                backend::BindingResource::uniform(&buffer, catalog::Frame::SIZE as u64),
+                backend::BindingResource::uniform(buffer, catalog::Frame::SIZE as u64),
             )
             .chain(
                 self.samplers
                     .iter()
                     .map(|s| backend::BindingResource::Sampler(*s)),
             )
+            .chain([backend::BindingResource::uniform(
+                view,
+                catalog::View::SIZE as u64,
+            )])
             .enumerate()
             .map(|(i, r)| (i as u32, r))
             .collect();
             self.groups
                 .push(device.create_bind_group(layout, &bindings));
-            self.buffers.push(buffer);
         }
         Ok(())
     }
@@ -703,7 +884,7 @@ impl EngineGroup {
         for group in self.groups {
             group.destroy(device);
         }
-        for buffer in self.buffers {
+        for buffer in self.buffers.into_iter().chain(self.views) {
             buffer.destroy(device);
         }
         for sampler in self.samplers {
@@ -810,9 +991,298 @@ impl ShaderPass {
     }
 }
 
+impl SourceLayouts {
+    fn new(device: &backend::Device) -> Self {
+        let [records, atlas] = Self::entries(geometry::Source::Terrain);
+        let [empty, texture] = Self::entries(geometry::Source::Entity);
+        let make = |entries| backend::create_bind_group_layout(device, entries);
+        Self {
+            empty: make(empty),
+            records: make(records),
+            atlas: make(atlas),
+            texture: make(texture),
+        }
+    }
+
+    /// The entries of groups 2 and 3 of a pipeline drawing `source`: what
+    /// the engine's own draws bind.
+    fn entries(source: geometry::Source) -> [&'static [rhi::BindGroupLayoutEntry]; 2] {
+        match source {
+            geometry::Source::Terrain => [
+                crate::renderer::chunk::buffer::RECORDS_LAYOUT,
+                crate::renderer::pipelines::chunk::ATLAS_LAYOUT,
+            ],
+            _ => [&[], util::FRAGMENT_TEXTURE],
+        }
+    }
+
+    /// Groups 2 and 3 of a pipeline drawing `source`.
+    fn of(&self, source: geometry::Source) -> [backend::BindGroupLayout; 2] {
+        match source {
+            geometry::Source::Terrain => [self.records, self.atlas],
+            _ => [self.empty, self.texture],
+        }
+    }
+
+    fn destroy(self, device: &backend::Device) {
+        for layout in [self.empty, self.records, self.atlas, self.texture] {
+            layout.destroy(device);
+        }
+    }
+}
+
+/// How `class` rasterizes: as vanilla draws its geometry, with depth only
+/// tested if the pass doesn't write its depth, and none without a depth
+/// target. The variant culls back faces.
+fn class_desc<'a>(
+    class: Class,
+    depth: Option<bool>,
+    base: rhi::RenderPipelineDesc<'a>,
+) -> (
+    rhi::RenderPipelineDesc<'a>,
+    Option<rhi::RenderPipelineDesc<'a>>,
+) {
+    use rhi::{BlendState, CullMode, DepthState};
+    let particle = DepthState {
+        compare: rhi::CompareFunction::Less,
+        ..DepthState::WRITE
+    };
+    let (cull_mode, state, blend) = match class {
+        Class::TerrainOpaque | Class::TerrainCutout => (CullMode::Back, DepthState::WRITE, None),
+        Class::TerrainTranslucent => (
+            CullMode::Back,
+            DepthState::READ_ONLY,
+            Some(BlendState::TRANSLUCENT),
+        ),
+        Class::BlockEntityCutout | Class::EntityCutout => (CullMode::None, DepthState::WRITE, None),
+        Class::EntityTranslucent => (
+            CullMode::None,
+            DepthState::WRITE,
+            Some(BlendState::TRANSLUCENT),
+        ),
+        Class::EntityEyes => (
+            CullMode::None,
+            DepthState::READ_ONLY,
+            Some(BlendState::TRANSLUCENT),
+        ),
+        Class::EntityEnergy => (
+            CullMode::None,
+            DepthState::WRITE,
+            Some(crate::renderer::pipelines::entity_renderer::SWIRL_BLEND),
+        ),
+        Class::ParticleCutout => (CullMode::None, particle, None),
+        Class::ParticleTranslucent => (CullMode::None, particle, Some(BlendState::TRANSLUCENT)),
+    };
+    let desc = rhi::RenderPipelineDesc {
+        cull_mode,
+        depth: depth.map(|write| DepthState {
+            write: state.write && write,
+            ..state
+        }),
+        blend,
+        ..base
+    };
+    let variant = matches!(class, Class::EntityCutout | Class::EntityTranslucent).then_some(
+        rhi::RenderPipelineDesc {
+            cull_mode: CullMode::Back,
+            ..desc
+        },
+    );
+    (desc, variant)
+}
+
+/// Group 1 of a geometry pass reading `reads` textures.
+fn read_entries(reads: usize) -> Vec<rhi::BindGroupLayoutEntry> {
+    vec![rhi::BindGroupLayoutEntry::texture(rhi::ShaderStages::VERTEX_FRAGMENT); reads]
+}
+
+impl GeometryPass {
+    /// Makes only layouts and pipelines, through `cache`, as
+    /// [`Gpu::make_pipelines`] does, stopping between classes once
+    /// `cancel` is set.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
+        engine: backend::BindGroupLayout,
+        sources: &SourceLayouts,
+        graph: &FrameGraph,
+        pass: &pomme_shader::ir::Pass,
+        formats: Vec<backend::Format>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        let PassKind::Geometry { draws } = &pass.kind else {
+            return Err("it isn't a geometry pass".to_owned());
+        };
+        let entries = read_entries(pass.reads.len());
+        let mut made = Self {
+            group_layout: backend::create_bind_group_layout(device, &entries),
+            group: None,
+            draws: Vec::new(),
+            formats,
+        };
+        let mut targets = backend::PipelineTargets {
+            color: made.formats.first().copied(),
+            extra_colors: [None; rhi::MAX_COLOR_TARGETS - 1],
+            depth: pass.depth.is_some(),
+        };
+        for (slot, format) in targets
+            .extra_colors
+            .iter_mut()
+            .zip(made.formats.iter().skip(1))
+        {
+            *slot = Some(*format);
+        }
+        let depth = pass.depth.as_ref().map(|d| d.write);
+        for draw in draws {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                made.destroy(device);
+                return Err("cancelled".to_owned());
+            }
+            let source = geometry::Source::from(draw.class.source());
+            // Only the block entity decoder reads push constants: what
+            // block entities push, to the vertex stage.
+            let push_limit = if source == geometry::Source::BlockEntity {
+                BLOCK_ENTITY_PUSH
+            } else {
+                0
+            };
+            if graph.shader(draw.vertex).push_constants > push_limit
+                || graph.shader(draw.fragment).push_constants > 0
+            {
+                made.destroy(device);
+                return Err(format!(
+                    "class `{}` reads more push constants than its draws push",
+                    draw.class.name()
+                ));
+            }
+            let [records, texture] = sources.of(source);
+            let push = (source == geometry::Source::BlockEntity).then_some(rhi::PushConstants {
+                visibility: rhi::ShaderStages::VERTEX,
+                size: BLOCK_ENTITY_PUSH,
+            });
+            let layout = backend::create_pipeline_layout(
+                device,
+                &[engine, made.group_layout, records, texture],
+                push,
+            );
+            let label = format!("{}:{}", pass.name, draw.class.name());
+            let base = rhi::RenderPipelineDesc::new(
+                &label,
+                bytemuck::cast_slice(&graph.shader(draw.vertex).spirv),
+                bytemuck::cast_slice(&graph.shader(draw.fragment).spirv),
+                source.vertex_buffers(),
+            );
+            let (desc, variant) = class_desc(draw.class, depth, base);
+            let pipelines =
+                backend::try_create_render_pipeline(device, cache, targets, layout, &desc)
+                    .and_then(|pipeline| {
+                        let variant = variant
+                            .map(|v| {
+                                backend::try_create_render_pipeline(
+                                    device, cache, targets, layout, &v,
+                                )
+                            })
+                            .transpose()
+                            .inspect_err(|_| pipeline.destroy(device))?;
+                        Ok((pipeline, variant))
+                    });
+            match pipelines {
+                Ok((pipeline, variant)) => made.draws.push(ClassPipeline {
+                    class: draw.class,
+                    pipeline,
+                    variant,
+                    layout,
+                }),
+                Err(e) => {
+                    layout.destroy(device);
+                    made.destroy(device);
+                    return Err(format!("class `{}`: {e}", draw.class.name()));
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    fn destroy(self, device: &backend::Device) {
+        for draw in self.draws {
+            draw.pipeline.destroy(device);
+            if let Some(variant) = draw.variant {
+                variant.destroy(device);
+            }
+            draw.layout.destroy(device);
+        }
+        if let Some((_, group)) = self.group {
+            group.destroy(device);
+        }
+        self.group_layout.destroy(device);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every class's pipeline binds the engine images `Class::engine_images`
+    /// counts, and at the most reads the compiler allows for it stays
+    /// within what every Vulkan device binds per stage; one more read
+    /// doesn't.
+    #[test]
+    fn geometry_bindings_fit_the_guaranteed_limits() {
+        use pomme_shader::ir::Stage;
+        use pomme_shader::native::MAX_READS;
+        use rhi::BindingType as B;
+        // maxPerStageDescriptor{SampledImages, Samplers, StorageBuffers,
+        // UniformBuffers, StorageImages}; maxPerStageResources is 128.
+        let limits = [
+            (B::Texture, 16),
+            (B::Sampler, 16),
+            (B::StorageBuffer, 4),
+            (B::UniformBuffer, 12),
+            (B::StorageTexture, 4),
+        ];
+        let stages = [
+            (Stage::Vertex, rhi::ShaderStages::VERTEX),
+            (Stage::Fragment, rhi::ShaderStages::FRAGMENT),
+        ];
+        for class in Class::ALL {
+            let [records, texture] = SourceLayouts::entries(geometry::Source::from(class.source()));
+            let seen = |entries: &[rhi::BindGroupLayoutEntry], stage| {
+                entries
+                    .iter()
+                    .filter(|e| e.visibility.contains(stage))
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            for (stage, flag) in stages {
+                let own: Vec<_> = seen(records, flag)
+                    .into_iter()
+                    .chain(seen(texture, flag))
+                    .collect();
+                let images = own.iter().filter(|e| e.ty == B::Texture).count();
+                assert_eq!(images, class.engine_images(stage), "{}", class.name());
+            }
+            let cap = stages
+                .iter()
+                .map(|(stage, _)| MAX_READS - class.engine_images(*stage))
+                .min()
+                .unwrap_or(MAX_READS);
+            for reads in [cap, cap + 1] {
+                let entries: Vec<_> = EngineGroup::entries()
+                    .into_iter()
+                    .chain(read_entries(reads))
+                    .chain(records.iter().copied())
+                    .chain(texture.iter().copied())
+                    .collect();
+                let fits = stages.iter().all(|(_, flag)| {
+                    let seen = seen(&entries, *flag);
+                    let count = |ty: B| seen.iter().filter(|e| e.ty == ty).count();
+                    limits.iter().all(|(ty, max)| count(*ty) <= *max) && seen.len() <= 128
+                });
+                assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
+            }
+        }
+    }
 
     #[test]
     fn mips_shrink_to_one_texel() {

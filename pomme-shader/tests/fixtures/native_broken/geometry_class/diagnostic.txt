@@ -1,0 +1,6 @@
+error[E0107]: pass `world` draws `sky.*`, which names no geometry class
+  --> pomme-shader.toml:21:22
+   |
+21 | draw = ["terrain.*", "sky.*"]
+   |                      ^^^^^^^
+note: `sky.*` is part of the catalog, but this engine doesn't draw it yet

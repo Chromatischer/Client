@@ -1,0 +1,5 @@
+error[E0407]: `lift` must take a pointer to a `Vertex` and return nothing: `fn lift(v: ptr<function, Vertex>)`
+  --> pomme-shader.toml:17:10
+   |
+17 | vertex = "lift"
+   |          ^^^^^^

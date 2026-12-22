@@ -1093,8 +1093,8 @@ pub struct EntityRenderer {
     pack_layers: [Vec<DrawRecord>; PackLayer::ALL.len()],
     /// The instances this frame's buffer holds.
     instance_count: usize,
-    /// The camera's draws [`EntityRenderer::prepare`] built, until they're
-    /// recorded.
+    /// The camera's draws [`EntityRenderer::prepare`] built, until the next
+    /// frame's replace them; dropped when the textures they bind are.
     prepared: Option<Prepared>,
     pipeline_layout: rhi::backend::PipelineLayout,
     camera_layout: rhi::backend::BindGroupLayout,
@@ -3164,6 +3164,7 @@ impl EntityRenderer {
         device: &rhi::backend::Device,
         resources: &dyn ResourceManager,
     ) {
+        self.prepared = None;
         destroy_armor_assets(device, &mut self.armor_assets);
         self.armor_assets =
             load_armor_assets(device, self.texture_layout, self.texture_sampler, resources);
@@ -3176,6 +3177,7 @@ impl EntityRenderer {
         device: &rhi::backend::Device,
         resources: &dyn ResourceManager,
     ) {
+        self.prepared = None;
         for entry in self.mobs.values_mut() {
             for variant in entry
                 .adult_variants
@@ -3286,6 +3288,7 @@ impl EntityRenderer {
     }
 
     pub fn clear_player_skins(&mut self, device: &rhi::backend::Device) {
+        self.prepared = None;
         for (_, skin) in self.player_skins.drain() {
             free_player_skin_texture(device, skin);
         }
@@ -4149,7 +4152,7 @@ impl EntityRenderer {
         if let Some(prepared) = self.build(
             frame, entities, frustum, anchor, eye, cull_dist, target, pack,
         ) {
-            self.record(pass, frame, prepared);
+            self.record(pass, frame, &prepared);
         }
     }
 
@@ -4180,10 +4183,49 @@ impl EntityRenderer {
         );
     }
 
-    /// Records the draws [`Self::prepare`] built.
+    /// Records the draws [`Self::prepare`] built, which stay for a native
+    /// pack's geometry passes to draw again.
     pub fn draw_prepared(&mut self, pass: &mut rhi::backend::RenderPassEncoder, frame: usize) {
         if let Some(prepared) = self.prepared.take() {
-            self.record(pass, frame, prepared);
+            self.record(pass, frame, &prepared);
+            self.prepared = Some(prepared);
+        }
+    }
+
+    /// Draws the layers of `class` of the camera's entities
+    /// [`Self::prepare`] built, through the native pack's class pipeline
+    /// bound as `pack_binding`; its variant draws the layers vanilla culls.
+    pub fn draw_native(
+        &self,
+        pass: &mut rhi::backend::RenderPassEncoder,
+        frame: usize,
+        class: pomme_shader::classes::Class,
+    ) {
+        use pomme_shader::classes::Class;
+        let (Some(prepared), Some(binding)) = (&self.prepared, self.pack_binding) else {
+            return;
+        };
+        // `Prepared::layers`' order, and whether vanilla culls the layer.
+        let layers: &[(usize, bool)] = match class {
+            Class::EntityCutout => &[(0, false), (1, false), (2, true)],
+            Class::EntityTranslucent => &[(3, true), (4, false), (5, false)],
+            Class::EntityEyes => &[(6, false)],
+            Class::EntityEnergy => &[(7, false)],
+            _ => &[],
+        };
+        for &(layer, culled) in layers {
+            let pipeline = match binding.variant {
+                Some(variant) if culled => variant,
+                _ => binding.pipeline,
+            };
+            self.record_pass(
+                pass,
+                self.camera_sets[frame],
+                prepared.buffer,
+                pipeline,
+                &prepared.layers[layer],
+                prepared.count,
+            );
         }
     }
 
@@ -4403,13 +4445,23 @@ impl EntityRenderer {
         &mut self,
         pass: &mut rhi::backend::RenderPassEncoder,
         frame: usize,
-        prepared: Prepared,
+        prepared: &Prepared,
     ) {
-        let Prepared {
+        let &Prepared {
             buffer,
             count,
             target,
-            layers: [opaque, armor, culled, translucent, body, wind, eyes, swirl],
+            layers:
+                [
+                    ref opaque,
+                    ref armor,
+                    ref culled,
+                    ref translucent,
+                    ref body,
+                    ref wind,
+                    ref eyes,
+                    ref swirl,
+                ],
         } = prepared;
         let camera = if target == DrawTarget::Gui {
             self.gui_camera_sets[frame]
@@ -4442,11 +4494,11 @@ impl EntityRenderer {
         ] {
             match layer {
                 Some(layer) if pack_pipeline.is_some() && target == DrawTarget::Camera => {
-                    self.pack_layers[layer as usize].extend(records);
+                    self.pack_layers[layer as usize].extend(records.iter().copied());
                 }
                 _ => {
                     let pipeline = pack_pipeline.unwrap_or(pipeline);
-                    self.record_pass(pass, camera, buffer, pipeline, &records, count);
+                    self.record_pass(pass, camera, buffer, pipeline, records, count);
                 }
             }
         }

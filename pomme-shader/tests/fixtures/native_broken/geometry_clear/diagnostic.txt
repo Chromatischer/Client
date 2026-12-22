@@ -1,0 +1,5 @@
+error[E0106]: a depth texture's `clear` is a depth from 0 to 1
+  --> pomme-shader.toml:14:9
+   |
+14 | clear = [1.0, 1.0, 1.0, 1.0]
+   |         ^^^^^^^^^^^^^^^^^^^^

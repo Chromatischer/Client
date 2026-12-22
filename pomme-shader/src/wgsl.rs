@@ -266,6 +266,9 @@ pub struct Library<'a> {
     /// Every resource the manifest declares, for E0402.
     /// `pack::pass` item names with the name the manifest gives each.
     pub resources: &'a BTreeMap<String, String>,
+    /// Whether the shader is a geometry pass's, which changes the catalog
+    /// modules it may import ([`catalog::available`]).
+    pub geometry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -481,6 +484,18 @@ impl<'a> Composer<'a> {
             if let Some(generated) = self.lib.generated.get(module) {
                 Text::Generated(generated.clone())
             } else if let Some(catalog) = catalog::module(module) {
+                if !catalog::available(module, self.lib.geometry) {
+                    let (kind, other) = if self.lib.geometry {
+                        ("geometry", "full-screen and compute")
+                    } else {
+                        ("full-screen and compute", "geometry")
+                    };
+                    return Err(Diagnostic::new(
+                        "E0303",
+                        format!("`{module}` is for {other} passes, not {kind} passes"),
+                    )
+                    .at(at));
+                }
                 Text::Generated(catalog.to_owned())
             } else if let Some(path) = module
                 .strip_prefix("pack::")
@@ -569,6 +584,19 @@ impl<'a> Composer<'a> {
             let import = parse_import(&source, tok.start..tok.end).map_err(|why| {
                 Diagnostic::new("E0303", format!("malformed `#import`: {why}")).at(span.clone())
             })?;
+            // Engine-generated `pomme::*` modules, as a geometry class's
+            // source, are for the engine's own code.
+            if pack_file
+                && import.module.starts_with("pomme::")
+                && self.lib.generated.contains_key(&import.module)
+            {
+                return Err(Diagnostic::new(
+                    "E0303",
+                    format!("there is no module `{}`", import.module),
+                )
+                .at(span)
+                .help("catalog modules are `pomme::*`; pack modules are `pack::*`, from `src/`"));
+            }
             let index = self.import(&import.module, span.clone())?;
             for (item, alias, range) in &import.items {
                 let Some(target) = self.modules[index].exports.get(item) else {
@@ -589,6 +617,14 @@ impl<'a> Composer<'a> {
         let globals = declarations(&source, &tokens);
         let mut exports = BTreeMap::new();
         for (global, range) in &globals {
+            // The engine's composed and generated names start with `pomme`.
+            if pack_file && global.starts_with("pomme") {
+                return Err(Diagnostic::new(
+                    "E0405",
+                    format!("`{global}`: names starting with `pomme` are the engine's"),
+                )
+                .at(Self::file_span(&text, range.clone(), &origin)));
+            }
             if imports.contains_key(global) {
                 return Err(Diagnostic::new(
                     "E0303",

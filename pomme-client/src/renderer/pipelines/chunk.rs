@@ -5,8 +5,9 @@ use crate::renderer::pipelines::lightmap::Lightmap;
 use crate::renderer::{rhi, shader, util};
 
 /// Set 1: the atlas, its sampler and the sprite-rectangle buffer the fragment
-/// shaders resolve sprite UVs with.
-const ATLAS_LAYOUT: &[rhi::BindGroupLayoutEntry] = &[
+/// shaders resolve sprite UVs with. A native pack's terrain classes bind
+/// [`ChunkPipeline::atlas_set`] at set 3.
+pub(crate) const ATLAS_LAYOUT: &[rhi::BindGroupLayoutEntry] = &[
     util::FRAGMENT_TEXTURE[0],
     util::FRAGMENT_TEXTURE[1],
     rhi::BindGroupLayoutEntry::storage(rhi::ShaderStages::FRAGMENT),

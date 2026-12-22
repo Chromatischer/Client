@@ -1,12 +1,14 @@
 //! The engine side of the vanilla frame graph ([`graph::vanilla`]): each
 //! engine pass's recording and the engine images the graph names.
 
+use pomme_shader::classes::{Class, Source};
 use pomme_shader::graph::Use;
 
 use super::graph::vanilla::{self, VanillaPass};
 use super::graph::{EngineTexture, Hooks, ShaderFrame, Target};
 use super::pipelines::gui_item_atlas::Slot;
 use super::pipelines::menu_overlay::MenuMesh;
+use super::pipelines::shaderpack::{PackBinding, TERRAIN_RECORDS_SET};
 use super::{
     HEAD_SKIN_ITEM_PREFIX, HeldHand, HumanoidArmPose, Layer, PlayerModelPart, PreparedMenu,
     PreviewHand, RenderMode, Renderer, UseAnim, View, camera, gui_view_proj, preview_box_rect, rhi,
@@ -722,6 +724,61 @@ impl Hooks for VanillaFrame<'_, '_> {
 
     fn shader_frame(&mut self) -> Option<ShaderFrame> {
         self.shader_frame
+    }
+
+    /// A native pack's class from the buffers vanilla drew it from this
+    /// frame: the camera's culled chunk sections and moving blocks, the
+    /// prepared entities, the block entities and particles in view.
+    fn geometry(
+        &mut self,
+        class: Class,
+        render: &mut rhi::backend::RenderPassEncoder,
+        binding: &PackBinding,
+    ) {
+        let RenderMode::World { block_entities, .. } = self.mode else {
+            return;
+        };
+        let frame = self.frame;
+        let r = &mut *self.renderer;
+        match class.source() {
+            Source::Terrain => {
+                let layer = match class {
+                    Class::TerrainOpaque => Layer::Solid,
+                    Class::TerrainCutout => Layer::Cutout,
+                    _ => Layer::Translucent,
+                };
+                render.set_pipeline(&binding.pipeline);
+                render.set_bind_groups(0, &binding.sets[..2]);
+                render.set_bind_group(3, r.chunk_pipeline.atlas_set);
+                r.terrain().draw(
+                    render,
+                    frame,
+                    layer,
+                    View::Camera,
+                    Some(TERRAIN_RECORDS_SET),
+                );
+            }
+            Source::Entity => {
+                r.entity_renderer.pack_binding = Some(*binding);
+                r.entity_renderer.draw_native(render, frame, class);
+                r.entity_renderer.pack_binding = None;
+            }
+            Source::BlockEntity => {
+                let anchor = r.camera.anchor();
+                r.block_entity_pipeline.pack_binding = Some(*binding);
+                r.block_entity_pipeline
+                    .draw(render, frame, anchor, block_entities.camera());
+                r.block_entity_pipeline.pack_binding = None;
+            }
+            Source::Particle => {
+                let translucent = class == Class::ParticleTranslucent;
+                if r.particle_pipeline.has_layer(translucent) {
+                    render.set_pipeline(&binding.pipeline);
+                    render.set_bind_groups(0, &binding.sets);
+                    r.particle_pipeline.draw_pack(render, frame, translucent);
+                }
+            }
+        }
     }
 
     fn engine_pass(&mut self, name: &str, target: Target<'_>) {

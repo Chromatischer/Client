@@ -1,0 +1,6 @@
+error[E0107]: pass `world` draws with program `gbuffer`, which the pack doesn't declare
+  --> pomme-shader.toml:20:11
+   |
+20 | program = "gbuffer"
+   |           ^^^^^^^^^
+help: programs: `main`

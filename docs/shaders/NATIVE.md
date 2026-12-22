@@ -14,13 +14,16 @@ or restarting the game skips compiling them. Editing the pack, its options,
 updating the client or changing the GPU or driver starts the cache over;
 the folder is safe to delete.
 
-This engine runs a pack's **full-screen**, **compute** and **copy** passes
-over the vanilla world frame: they read what vanilla drew and its depth,
-write the pack's own textures, and end in a **present** pass that becomes
-the frame. The hand, outlines, post effects and the GUI then draw over it as
-they do without a pack. Geometry passes, pack options, shadow views and
-history resources are part of the format but not run yet; a manifest that
-uses them is refused with `E0102` or `E0106`, saying what brings them.
+This engine runs a pack's passes after the vanilla world frame:
+**geometry** passes draw the world's terrain, entities, block entities and
+particles again with the pack's own WGSL, into the pack's textures;
+**full-screen**, **compute** and **copy** passes read those, what vanilla
+drew and its depth, and write the pack's textures; and a **present** pass
+becomes the frame. The hand, outlines, post effects and the GUI then draw
+over it as they do without a pack. Pack options, shadow and hand views,
+the sky, items and history resources are part of the format but not run
+yet; a manifest that uses them is refused with `E0102`, `E0106` or `E0107`,
+saying what brings them.
 
 ## Manifest
 
@@ -36,6 +39,26 @@ kind = "texture"
 format = "rgba16float"       # see the list below
 size = "screen / 2"          # "screen", "output", an expression, or [width, height]
 mips = 1                     # 1 to 16, or "full" for a fixed size; optional
+clear = [0.0, 0.0, 0.0, 0.0] # optional: the first pass drawing into it each
+                             # frame clears it to this; a depth for depth32float
+
+[programs.gbuffer]           # what geometry passes draw with
+module = "src/gbuffer.wgsl"
+surface = "surface"          # fn surface(s: Surface) -> Out
+vertex = "wave"              # optional: fn wave(v: ptr<function, Vertex>)
+
+[programs.gbuffer.classes."terrain.cutout"]
+vertex = "sway"              # another vertex or surface function for one class
+
+[[pass]]
+name = "gbuffer"
+kind = "geometry"
+view = "camera"              # optional; the only view yet
+program = "gbuffer"
+draw = ["*.opaque", "*.cutout"]   # classes, in this order
+reads = []                   # optional, sampled as in full-screen passes
+color = ["albedo", "normal"] # up to 8 targets of one size
+depth = "solid_depth"        # a depth32float texture, or "pomme:depth"
 
 [[pass]]
 name = "bright"
@@ -73,18 +96,23 @@ writes only `rgba8unorm`, `rgba16float`, `r32float`, `rg32float` and
 `rgba32float`, which every device can store without extensions.
 
 Every resource is transient: undefined when the frame starts, kept while a
-later pass reads it. A target's first write in the frame discards what was
-there; a later one keeps it.
+later pass reads it. A target's first write in the frame clears it to its
+`clear`, or else discards what was there, except a geometry pass's, which
+may not cover it: that clears color to zero and depth to the far plane, 1.
+A later write keeps it.
 
 `mips = "full"` needs a fixed size: on a texture sized by the frame, the
 chain's length changes with the window, and filling it needs `mips` passes,
 which arrive later. A window too small for a texture's mips, or a texture
 larger than the GPU makes, draws vanilla until the window changes again.
 
-Limits: 128 resources and 128 passes, 16 reads and 4 writes a pass, sizes
-of at most 64 numbers, names and operators, mips 0 to 15, and at most 65,535 workgroups
-per axis a dispatch. A pass can't be named `present`, which names the
-present pass.
+Limits: 128 resources, 128 passes and 128 programs, 16 reads (in a geometry
+pass, less the textures its classes sample themselves: one, their own
+texture, so 15) and 4 writes
+a pass, 32 `draw` selectors a geometry pass and 256 class draws in all
+geometry passes, sizes of at most 64 numbers, names and operators, mips 0 to 15, and
+at most 65,535 workgroups per axis a dispatch. A pass can't be named
+`present`, which names the present pass.
 
 Two engine images can be read, not written:
 
@@ -92,6 +120,69 @@ Two engine images can be read, not written:
 |---|---|
 | `pomme:scene` | the world as vanilla drew it this frame, display-encoded `rgba8unorm` at the render size |
 | `pomme:depth` | the world's depth: 0 at the near plane, 1 at the far plane and where nothing was drawn |
+
+## Geometry passes
+
+A geometry pass draws each class in `draw` from the buffers vanilla drew it
+from this frame: the chunk sections in view and moving blocks, the
+entities, block entities and particles vanilla prepared. A selector is a
+class, `<source>.*`, `*.<layer>` or `*`:
+
+| Class | Layer | What it draws |
+|---|---|---|
+| `terrain.opaque` | opaque | solid chunk geometry and moving blocks |
+| `terrain.cutout` | cutout | leaves, plants, glass panes with holes |
+| `terrain.translucent` | translucent | water, stained glass, ice |
+| `block_entity.cutout` | cutout | chests, beds, signs, banners, skulls, pots |
+| `entity.cutout` | cutout | entity models |
+| `entity.translucent` | translucent | slime shells, seen-invisible mobs |
+| `entity.eyes` | additive | spider, enderman and phantom eyes |
+| `entity.energy` | additive | the charged creeper's and wither's swirl |
+| `particle.cutout` | cutout | opaque particles |
+| `particle.translucent` | translucent | translucent particles |
+
+Each class blends, culls and tests depth as vanilla draws it: solid and
+cutout classes write depth, translucent terrain and eyes only test it, and
+translucent classes blend over the targets. Eyes blend as translucent
+classes do, as vanilla draws them, though `*.additive` selects them.
+Banner patterns draw unblended over the banner, as its other parts do.
+Targets of 32-bit float formats, and of formats the GPU can't blend, are
+written unblended; a GPU without independent blending can't draw a
+blending class into those and other targets at once, and draws vanilla. With `depth = "pomme:depth"`
+the classes test vanilla's depth and never write it; with a texture of the
+pack they test and write it. Without `depth` nothing is depth tested.
+
+The engine decodes each vertex into a `pomme::geometry::Vertex`, runs the
+program's `vertex` function on it if it has one, and rasterizes
+`Vertex.clip`. Each fragment's `Surface` goes to the program's `surface`
+function, whose result is the color targets: a struct with one
+`@location(n)` field per target, a single value for one target, or nothing
+for a pass with only a depth target. Both functions are declared in the
+program's module.
+
+```wgsl
+#import pomme::geometry::{Vertex, Surface, project, sample_albedo, cutout}
+
+struct GBuffer {
+    @location(0) albedo: vec4f,
+    @location(1) normal: vec4f,
+}
+
+fn wave(v: ptr<function, Vertex>) {
+    (*v).position.x += sin((*v).position.y) * 0.05;
+    (*v).clip = project((*v).position);
+}
+
+fn surface(s: Surface) -> GBuffer {
+    let albedo = sample_albedo(s) * s.color;
+    cutout(s, albedo.a);
+    return GBuffer(vec4f(albedo.rgb * s.ao * s.shade, 1.0), vec4f(s.normal, s.light.y));
+}
+```
+
+Geometry runs after vanilla's world, which still draws: `pomme:scene` and
+`pomme:depth` hold vanilla's image and depth, for parts of the world the
+pack doesn't draw (the sky, items, clouds).
 
 ## Shaders
 
@@ -108,7 +199,7 @@ A module imports what it uses with `#import`:
 `writes` (`texture_storage_2d<format, write>`), named after the resource;
 `pomme:scene` and `pomme:depth` are `scene` and `depth`. Pack modules are
 `pack::*` from `src/` (`src/lib/noise.wgsl` is `pack::lib::noise`). Pack
-shaders never declare `@group`, `@binding` or `var<immediate>`.
+shaders never declare `@group`, `@binding`, `var<immediate>` or names starting with `pomme`.
 
 The catalog:
 
@@ -117,8 +208,18 @@ The catalog:
 | `pomme::frame` | `frame`: `screen` and `output` (width, height, 1 / width, 1 / height), `seconds`, `delta`, `index` |
 | `pomme::samplers` | `linear_clamp`, `nearest_clamp`, `linear_repeat`, `nearest_repeat` |
 | `pomme::color` | `srgb_to_linear`, `linear_to_srgb`, `luminance` |
-| `pomme::fullscreen` | `Input`: `frag` (pixel centre) and `uv` ((0, 0) at the top left) |
-| `pomme::pass` | `target_size()`: the pass's first target, or a compute pass's first write |
+| `pomme::fullscreen` | `Input`: `frag` (pixel centre) and `uv` ((0, 0) at the top left); not in geometry passes |
+| `pomme::pass` | `target_size()`: the pass's first target, or a compute pass's first write; not in geometry passes |
+| `pomme::view` | `view`: `view_projection` and its inverse, `eye`, `origin`, `near`, `far`; `unproject(uv, depth)`, a pixel's eye-relative position |
+| `pomme::geometry` | geometry passes only: `Vertex`, `Surface`, `project`, `sample_albedo`, `cutout`, the `CLASS_*`, `FLAG_FLUID`, `STATE_NONE` and `SPRITE_NONE` constants |
+
+Positions in geometry passes are eye-relative world space: a point's world
+position is `vec3f(view.origin) + view.eye + position`. Clip space has y
+down and depth 0 at the near plane to 1 at the far plane, as `pomme:depth`.
+`Vertex.color` and the draw's texture are display-encoded, as vanilla gives
+them; `Vertex.light` is block and sky light from 0 to 1; terrain's
+`Vertex.ao` and `Vertex.shade` are its corner's ambient occlusion and its
+face's directional shade, which vanilla multiplies into the color.
 
 ## Diagnostics
 
@@ -131,26 +232,27 @@ The catalog:
 | E0104 | a path differs from a pack file only by case |
 | E0105 | a resource name is not a usable WGSL identifier |
 | E0106 | an invalid value, or a pass kind this engine doesn't run yet |
-| E0107 | a pass names a resource the pack doesn't declare |
+| E0107 | a pass names a resource, program or geometry class the pack or the engine doesn't have |
 | E0108 | two resources, passes or `pack::pass` items share a name |
 | E0109 | a file is missing or unreadable |
 | E0112 | a path leaves the pack |
 | E0207 | a pass reads a texture before any pass writes it this frame |
 | E0211 | a pass reads and writes the same mip of a texture |
 | E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image |
-| E0214 | a mip is out of range |
+| E0214 | a mip is out of range; `pomme:depth` has only mip 0 |
 | E0215 | the color targets of one pass differ in size |
 | E0217 | a pass samples the depth it tests |
 | E0220 | the present pass is missing, repeated or not last |
 | E0301 | WGSL doesn't parse; type errors name the source types |
 | E0302 | WGSL doesn't validate: operands, arguments and returns are explained with their source types and expressions |
-| E0303 | an `#import` can't be resolved |
+| E0303 | an `#import` can't be resolved, or names a catalog module the pass kind doesn't have |
 | E0310 | a directive other than `#import` |
 | E0311 | modules import each other in a cycle |
 | E0402 | a shader uses a resource its pass doesn't read or write |
-| E0405 | a pack shader declares `@group`, `@binding` or `var<immediate>` |
-| E0407 | an entry point is missing, of another stage, or takes inputs the full-screen stage doesn't give |
-| E0408 | a full-screen shader's outputs don't match its color targets |
+| E0405 | a pack shader declares `@group`, `@binding`, `var<immediate>` or a name starting with `pomme` |
+| E0407 | an entry point is missing, of another stage, or takes inputs the full-screen stage doesn't give; a program's `vertex` or `surface` function is missing or has the wrong signature |
+| E0408 | a full-screen shader's or `surface` function's outputs don't match the color targets |
+| E0409 | a program's `vertex` function uses what only the fragment stage sees, as `draw_texture` |
 | E0703 | the pack exceeds a loading limit, or a symbolic link loops |
 
 `pomme-shader/tests/fixtures/native_broken` holds a pack per code with the
