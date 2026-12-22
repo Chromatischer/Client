@@ -250,6 +250,10 @@ turns it on or off:
   Page Up and Page Down the channel. A depth shows as distance from the
   eye, white from 64 blocks. NaN and infinity show magenta.
 
+The class view, the passes and the resources are native packs' only: with an
+Iris pack drawing, the panel says so, a view asked for is refused, and the
+debug screen times the pack as one `pack` entry.
+
 The debug screen (F3) lists every pass with its GPU and CPU time, the pack's
 as `pack/<name>`, averaged over half a second. Each GPU time ends when
 everything recorded up to the pass has finished, so passes that overlap on the

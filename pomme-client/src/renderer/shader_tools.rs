@@ -42,8 +42,16 @@ pub struct PackReport<'a> {
 impl Renderer {
     pub fn shader_tools(&self) -> ToolsState {
         let active = self.packs.active();
+        let iris = matches!(active, Some(packs::Active::Iris(_)));
+        // An Iris pack's frame has no tools, whatever was asked for.
+        let (bypass, shown) = if iris {
+            let refused = || Err("an Iris pack's resources can't be shown yet".to_owned());
+            (BTreeSet::new(), self.tools.view().map(|_| refused()))
+        } else {
+            (self.tools.bypass().clone(), self.tools.shown().cloned())
+        };
         ToolsState {
-            iris: matches!(active, Some(packs::Active::Iris(_))),
+            iris,
             pack: match active {
                 Some(packs::Active::Native(pack)) => Some(PackTools {
                     name: pack.name.clone(),
@@ -55,9 +63,9 @@ impl Renderer {
             building: self.packs.building(),
             class_view: self.packs.class_view(),
             frozen: self.packs.clock.frozen(),
-            bypass: self.tools.bypass().clone(),
+            bypass,
             view: self.tools.view().cloned(),
-            shown: self.tools.shown().cloned(),
+            shown,
         }
     }
 
