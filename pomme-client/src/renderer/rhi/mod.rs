@@ -153,6 +153,16 @@ pub struct TexelCopy {
     pub height: u32,
 }
 
+/// A box of a 3D texture's texels, and where they sit tightly packed in a
+/// buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeCopy {
+    pub buffer_offset: u64,
+    /// The lowest texel written.
+    pub origin: [u32; 3],
+    pub size: [u32; 3],
+}
+
 /// A filtered, scaling copy of a mip level of the first `layers` layers into
 /// another level, each whole.
 #[derive(Clone, Copy)]
@@ -186,6 +196,8 @@ pub enum TextureUse {
     ShaderRead,
     /// Sampled by a compute shader.
     ComputeRead,
+    /// Sampled by a shader of any stage.
+    AnyShaderRead,
     /// Read and written by a compute shader as a storage texture.
     Storage,
     ColorAttachment,
@@ -236,6 +248,8 @@ pub enum BufferUse {
     FragmentWrite,
     /// Read by a vertex or fragment shader.
     ShaderRead,
+    /// Read by a shader of any stage.
+    AnyShaderRead,
     /// A draw's inputs: its indirect command, vertices and indices.
     DrawInput,
     HostRead,
@@ -305,6 +319,7 @@ pub enum TextureFormat {
     Rg16Float,
     Rgba16Float,
     R32Float,
+    R32Uint,
     Rg32Float,
     Rgba32Float,
     Rg11b10Float,
@@ -321,6 +336,7 @@ impl TextureFormat {
             | Self::Rgb10a2Unorm
             | Self::Rg16Float
             | Self::R32Float
+            | Self::R32Uint
             | Self::Rg11b10Float
             | Self::Depth32Float => 4,
             Self::Rgba16Unorm | Self::Rgba16Float | Self::Rg32Float => 8,
@@ -336,6 +352,8 @@ pub enum TextureViewDimension {
     D2Array,
     /// Six layers, one per face.
     Cube,
+    /// A 3D texture, whose depth is the description's `layers`.
+    D3,
 }
 
 pub struct TextureDesc<'a> {

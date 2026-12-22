@@ -18,6 +18,9 @@ use crate::source::{PackSource, ReadError};
 const MAX_MODULES: usize = 512;
 const MAX_DEPTH: usize = 32;
 
+const NO_VOXELS: &str =
+    "add `[engine]` with `voxels = [256, 256, 256]`, its size in blocks, to the manifest";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Ident,
@@ -269,6 +272,9 @@ pub struct Library<'a> {
     /// Whether the shader is a geometry pass's, which changes the catalog
     /// modules it may import ([`catalog::available`]).
     pub geometry: bool,
+    /// Whether the pack asks for the voxel window
+    /// ([`catalog::needs_voxels`]).
+    pub voxels: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -479,6 +485,18 @@ impl<'a> Composer<'a> {
         }
         if let Some(index) = self.loaded.get(module) {
             return Ok(*index);
+        }
+        // Where the module isn't available, that is what's wrong.
+        if catalog::needs_voxels(module)
+            && !self.lib.voxels
+            && catalog::available(module, self.lib.geometry)
+        {
+            return Err(Diagnostic::new(
+                "E0303",
+                format!("`{module}` needs the voxel window, which the pack doesn't ask for"),
+            )
+            .at(at)
+            .help(NO_VOXELS));
         }
         let text =
             if let Some(generated) = self.lib.generated.get(module) {

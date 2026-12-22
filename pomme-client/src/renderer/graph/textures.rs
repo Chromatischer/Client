@@ -175,20 +175,26 @@ impl Textures {
         if !self.within_budget {
             return Ok(());
         }
-        has_memory(graph, screen, output, memory)
+        let textures = texture_bytes(graph, screen, output);
+        has_memory(textures, memory).map_err(|e| format!("its textures need {e}"))
     }
 
     /// Whether a frame of render size `screen` and output size `output` has
-    /// `graph`'s textures to make and the free GPU memory doesn't fit them.
+    /// `graph`'s textures to make, or `more` bytes, and the free GPU memory
+    /// doesn't fit them.
     pub fn short_of_memory(
         &self,
         device: &backend::Device,
         graph: &FrameGraph,
         screen: [u32; 2],
         output: [u32; 2],
+        more: Option<u64>,
     ) -> bool {
-        self.made_for != Some((screen, output))
-            && has_memory(graph, screen, output, free_memory(device)).is_err()
+        let mut needed = Vec::from_iter(more);
+        if self.made_for != Some((screen, output)) {
+            needed.extend(texture_bytes(graph, screen, output));
+        }
+        !needed.is_empty() && has_memory(needed, free_memory(device)).is_err()
     }
 
     /// Whether no texture is made.
@@ -447,18 +453,21 @@ fn free_memory(device: &backend::Device) -> Option<(MemoryBudget, DeviceSpace)> 
     Some((budget, device.texture_space()))
 }
 
-/// Whether the textures `graph` owns fit in `memory` at render size `screen`
-/// and output size `output`; always where the driver reports no budget.
+/// Whether one more texture of `bytes` fits the free GPU memory; if not, how
+/// much more it takes and what is free, as "8 MB more GPU memory, and ...".
+pub fn check_memory(device: &backend::Device, bytes: u64) -> Result<(), String> {
+    has_memory(vec![bytes], free_memory(device))
+}
+
+/// Whether `textures` of these bytes fit in `memory`; always where the
+/// driver reports no budget. The error is [`check_memory`]'s.
 fn has_memory(
-    graph: &FrameGraph,
-    screen: [u32; 2],
-    output: [u32; 2],
+    textures: Vec<u64>,
     memory: Option<(MemoryBudget, DeviceSpace)>,
 ) -> Result<(), String> {
     let Some((budget, space)) = memory else {
         return Ok(());
     };
-    let textures = texture_bytes(graph, screen, output);
     let bytes = new_memory(textures, space);
     fits_budget(bytes, budget.budget, budget.usage)
 }
@@ -495,7 +504,7 @@ fn fits_budget(bytes: u64, budget: u64, used: u64) -> Result<(), String> {
     }
     let mb = |bytes: u64| bytes.div_ceil(1 << 20);
     Err(format!(
-        "its textures need {} MB more GPU memory, and {} MB are free",
+        "{} MB more GPU memory, and {} MB are free",
         mb(bytes),
         free >> 20
     ))
@@ -888,7 +897,7 @@ mod tests {
         let refused = fits_budget(1000 * MB, 8192 * MB, 7000 * MB);
         assert_eq!(
             refused.err().as_deref(),
-            Some("its textures need 1000 MB more GPU memory, and 936 MB are free")
+            Some("1000 MB more GPU memory, and 936 MB are free")
         );
         // A small budget keeps a 32nd, and one already spent has nothing.
         assert!(fits_budget(960 * MB, 1024 * MB, 0).is_ok());

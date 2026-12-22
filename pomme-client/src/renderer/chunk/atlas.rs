@@ -879,13 +879,13 @@ impl TextureAtlas {
             to,
         };
         encoder.transition_textures(&[transition(
-            rhi::TextureUse::ShaderRead,
+            rhi::TextureUse::AnyShaderRead,
             rhi::TextureUse::CopyDst,
         )]);
         encoder.copy_buffer_to_texture(staging.handle(), self.texture.handle(), &copies);
         encoder.transition_textures(&[transition(
             rhi::TextureUse::CopyDst,
-            rhi::TextureUse::ShaderRead,
+            rhi::TextureUse::AnyShaderRead,
         )]);
     }
 

@@ -589,6 +589,7 @@ impl GameState {
     /// A fresh light engine for the chunk store's level, reading the current
     /// block table.
     fn respawn_light(&mut self, has_sky: bool) {
+        self.chunk_store.has_sky = has_sky;
         self.light_engine = crate::world::light::LightWorker::spawn(
             self.chunk_store.height(),
             self.chunk_store.min_y(),
