@@ -101,6 +101,12 @@ impl Textures {
             device.wait_idle();
         }
         self.clear(device);
+        // Checked ahead, since a texture past the budget may be made all
+        // the same and slow every frame down, or lose the device.
+        let bytes = texture_bytes(graph, screen, output);
+        if let Some(budget) = device.memory_budget(rhi::MemoryLocation::Device) {
+            fits_budget(bytes, budget.budget, budget.usage)?;
+        }
         for (index, resource) in graph.resources.iter().enumerate() {
             let ResourceKind::Texture(desc) = &resource.kind else {
                 continue;
@@ -264,6 +270,67 @@ pub fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
     size.map(|v| (v >> mip.min(31)).max(1))
 }
 
+/// The bytes of the textures `graph` owns at render size `screen` and output
+/// size `output`, every mip counted, without what the driver pads them by.
+fn texture_bytes(graph: &FrameGraph, screen: [u32; 2], output: [u32; 2]) -> u64 {
+    let texture = |desc: &TextureDesc| {
+        let size = desc.size.resolve(screen, output);
+        let texels = (0..mip_count(desc.mips, size))
+            .map(|mip| {
+                let [w, h] = mip_size(size, mip);
+                u64::from(w) * u64::from(h)
+            })
+            .fold(0, u64::saturating_add);
+        texels.saturating_mul(texel_bytes(desc.format))
+    };
+    graph
+        .resources
+        .iter()
+        .filter_map(|r| match &r.kind {
+            ResourceKind::Texture(desc) => Some(texture(desc)),
+            ResourceKind::Engine { .. } => None,
+        })
+        .fold(0, u64::saturating_add)
+}
+
+fn texel_bytes(format: Format) -> u64 {
+    match format {
+        Format::R8Unorm => 1,
+        Format::Rg8Unorm | Format::R16Float => 2,
+        Format::Rgba8Unorm
+        | Format::Rgb10a2Unorm
+        | Format::Rg16Float
+        | Format::R32Float
+        | Format::Rg11b10Float
+        | Format::Depth32Float
+        | Format::Swapchain => 4,
+        Format::Rgba16Unorm | Format::Rgba16Float | Format::Rg32Float => 8,
+        Format::Rgba32Float => 16,
+    }
+}
+
+/// GPU memory a graph's textures leave free, for what the driver pads them
+/// by and the rest of the game goes on to make: this much, or a 32nd of a
+/// small GPU's budget.
+const HEADROOM: u64 = 256 << 20;
+
+/// Whether `bytes` of textures fit a GPU memory `budget` of which `used` is
+/// in use.
+fn fits_budget(bytes: u64, budget: u64, used: u64) -> Result<(), String> {
+    let free = budget
+        .saturating_sub(used)
+        .saturating_sub(HEADROOM.min(budget / 32));
+    if bytes <= free {
+        return Ok(());
+    }
+    let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+    Err(format!(
+        "its textures take {} MB of GPU memory at this frame size, and {} MB are free",
+        mb(bytes),
+        free >> 20
+    ))
+}
+
 /// The size and mips texture `name` has at render size `screen` and output
 /// size `output`, or why the device can't make it.
 fn sized(
@@ -348,7 +415,7 @@ pub fn fits(
 
 #[cfg(test)]
 mod tests {
-    use pomme_shader::ir::{Access, Pass};
+    use pomme_shader::ir::{Access, Pass, Size};
 
     use super::*;
 
@@ -398,5 +465,46 @@ mod tests {
             [(false, false), (false, false), (true, false), (false, true)]
         );
         assert!(usages(&graph, ResourceId(1)).contains(rhi::TextureUsages::COPY_DST));
+    }
+
+    #[test]
+    fn a_graphs_textures_are_counted_mip_by_mip() {
+        let texture = |format, size, mips| Resource {
+            name: "t".to_owned(),
+            kind: ResourceKind::Texture(TextureDesc {
+                size,
+                mips,
+                ..TextureDesc::screen(format)
+            }),
+            lifetime: Lifetime::Transient,
+        };
+        let graph = FrameGraph {
+            resources: vec![
+                texture(Format::Rgba16Float, Size::screen(), Mips::Count(1)),
+                texture(Format::R8Unorm, Size::fixed(4, 2), Mips::Full),
+            ],
+            ..FrameGraph::default()
+        };
+        // 100 × 50 at 8 bytes, and 4 × 2, 2 × 1 and 1 × 1 at one.
+        assert_eq!(
+            texture_bytes(&graph, [100, 50], [100, 50]),
+            40_000 + 8 + 2 + 1
+        );
+    }
+
+    #[test]
+    fn textures_must_leave_headroom_in_the_budget() {
+        const MB: u64 = 1 << 20;
+        assert!(fits_budget(700 * MB, 8192 * MB, 7000 * MB).is_ok());
+        let refused = fits_budget(1000 * MB, 8192 * MB, 7000 * MB);
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("its textures take 1000 MB of GPU memory at this frame size, and 936 MB are free")
+        );
+        // A small budget keeps a 32nd, and one already spent has nothing.
+        assert!(fits_budget(960 * MB, 1024 * MB, 0).is_ok());
+        assert!(fits_budget(1000 * MB, 1024 * MB, 0).is_err());
+        assert!(fits_budget(MB, 1024 * MB, 2048 * MB).is_err());
+        assert!(fits_budget(0, 1024 * MB, 2048 * MB).is_ok());
     }
 }
