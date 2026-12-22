@@ -91,8 +91,15 @@ pub(super) fn keep_shadows(graph: &mut FrameGraph) -> Option<FrameGraph> {
     }
     let mut kept = graph.clone();
     kept.label = format!("{}, shadows kept", kept.label);
-    kept.passes
-        .retain(|p| !written(p).any(|id| maps.contains(&id)));
+    kept.passes.retain_mut(|p| {
+        // A clear may share its pass with buffers that aren't kept.
+        if engine(p) == Some(CLEAR) {
+            p.color.retain(|c| !maps.contains(&c.target.resource));
+            p.depth.take_if(|d| maps.contains(&d.target.resource));
+            return written(p).next().is_some();
+        }
+        !written(p).any(|id| maps.contains(&id))
+    });
     Some(kept)
 }
 
@@ -511,6 +518,24 @@ mod tests {
         }
         graph.passes.remove(0);
         assert!(keep_shadows(&mut graph).is_none());
+    }
+
+    #[test]
+    fn a_clear_shared_with_a_shadow_map_stays_for_the_rest() {
+        let mut graph = FrameGraph {
+            resources: textures(&[Lifetime::Transient; 2]),
+            passes: vec![
+                pass(CLEAR, &[], &[0, 1], Some(RED)),
+                pass(Draw::ShadowTerrain.name(), &[], &[0], None),
+                pass("final", &[0, 1], &[2], Some(RED)),
+            ],
+            ..FrameGraph::default()
+        };
+        let kept = keep_shadows(&mut graph).expect("it has shadows");
+        assert_eq!(names(&kept.passes), [CLEAR, "final"]);
+        let cleared: Vec<_> = written(&kept.passes[0]).collect();
+        assert_eq!(cleared, [ResourceId(1)]);
+        crate::graph::compile(&kept).expect("the frame compiles");
     }
 
     #[test]
