@@ -389,6 +389,36 @@ kind = "present"
 source = "output"
 "#;
 
+/// Targets whose sizes agree at common resolutions and not at 3840 × 2160
+/// can't share a pass; two written the same can.
+#[test]
+fn targets_that_only_nearly_match_in_size_are_refused() {
+    let manifest = |size: &str| {
+        DRAW.replace(r#"color = ["output"]"#, r#"color = ["output", "nearly"]"#)
+            + &format!(
+                r#"
+[resources.nearly]
+kind = "texture"
+format = "rgba8unorm"
+size = "{size}"
+"#
+            )
+    };
+    let wgsl = r"
+struct Out {
+    @location(0) a: vec4f,
+    @location(1) b: vec4f,
+}
+
+@fragment
+fn main() -> Out {
+    return Out(vec4f(1.0), vec4f(1.0));
+}
+";
+    assert_eq!(codes(&manifest("screen"), wgsl), [""; 0]);
+    assert_eq!(codes(&manifest("screen * 0.9997"), wgsl), ["E0215"]);
+}
+
 /// `let` chains that double their uses, and calls that fan out like a
 /// diamond, are explained in linear time: a pack can't hang the client.
 #[test]

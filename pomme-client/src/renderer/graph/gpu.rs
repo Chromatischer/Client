@@ -1,26 +1,20 @@
-//! What the executor makes on the GPU for a graph: its graph-owned
-//! textures, sized from the frame, the pipelines and bind groups of its
-//! full-screen and compute passes, and a pipeline per class of its geometry
-//! passes. A shader pack's worker makes the
-//! pipelines ahead ([`Gpu::make_pipelines`]); everything else is made when
-//! the first frame records, and textures again when the frame size changes.
-//!
-//! A graph-owned texture's contents don't outlive the frame, but the
-//! texture does, so each mip's first barrier in a frame leaves the use the
-//! previous frame left it in: that orders this frame's writes after the
-//! last frame's reads. Only a texture just made starts from `Undefined`.
+//! What the executor makes on the GPU for a graph's shader passes: the
+//! pipelines and bind groups of its full-screen and compute passes, and a
+//! pipeline per class of its geometry passes. A shader pack's worker makes
+//! the pipelines ahead ([`Gpu::make_pipelines`]); everything else is made
+//! when the first frame records. The textures the passes read and write are
+//! [`Textures`]' or the engine's.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pomme_shader::catalog;
 use pomme_shader::classes::Class;
-use pomme_shader::graph::Use;
 use pomme_shader::ir::{
-    Access, Dispatch, EngineBinding, Format, FrameGraph, Mips, PassKind, ResourceId, ResourceKind,
-    ShaderModule, Stage,
+    Access, Dispatch, EngineBinding, FrameGraph, PassKind, ResourceId, ResourceKind, ShaderModule,
+    Stage,
 };
 
-use super::plan::Plan;
+use super::textures::{Textures, texture_format};
 use crate::renderer::pipelines::shaderpack::PackBinding;
 use crate::renderer::rhi::{self, backend};
 use crate::renderer::{MAX_FRAMES_IN_FLIGHT, geometry, util};
@@ -40,12 +34,20 @@ pub struct ShaderFrame {
     pub view: catalog::View,
 }
 
-/// A graph-owned texture.
-struct Owned {
-    texture: backend::Texture,
-    format: backend::Format,
-    size: [u32; 2],
-    mips: u32,
+impl ShaderFrame {
+    /// Frame `in_flight` drawn at `size`, for a graph whose passes read
+    /// nothing else of it.
+    pub fn sized(in_flight: usize, size: [u32; 2], view: catalog::View) -> Self {
+        Self {
+            in_flight,
+            screen: size,
+            output: size,
+            seconds: 0.0,
+            delta: 0.0,
+            index: 0,
+            view,
+        }
+    }
 }
 
 /// A full-screen or compute pass's GPU objects.
@@ -72,6 +74,7 @@ struct EngineGroup {
     groups: Vec<backend::BindGroup>,
     samplers: Vec<backend::Sampler>,
 }
+
 /// A geometry pass's GPU objects: group 1, its reads, and a pipeline per
 /// class it draws.
 struct GeometryPass {
@@ -106,15 +109,11 @@ struct SourceLayouts {
     texture: backend::BindGroupLayout,
 }
 
-/// The GPU side of one graph.
+/// The GPU side of one graph's shader passes.
 #[derive(Default)]
 pub struct Gpu {
-    /// Per IR resource, the texture if the graph owns it.
-    owned: Vec<Option<Owned>>,
-    /// The render and output sizes the textures were made for.
-    made_for: Option<([u32; 2], [u32; 2])>,
-    /// Whether the textures were just made, so their mips start undefined.
-    fresh: bool,
+    /// The [`Textures::generation`] the bind groups name views of.
+    generation: u64,
     /// Group 0's layout, which every shader pass's pipeline layout starts
     /// with.
     engine_layout: Option<backend::BindGroupLayout>,
@@ -129,78 +128,6 @@ pub struct Gpu {
     empty_group: Option<backend::BindGroup>,
 }
 
-/// Whether `graph` needs a [`Gpu`]: it owns a texture or runs a shader.
-pub fn needed(graph: &FrameGraph) -> bool {
-    graph
-        .resources
-        .iter()
-        .any(|r| matches!(r.kind, ResourceKind::Texture(_)))
-        || !graph.shaders.is_empty()
-}
-
-fn texture_format(format: Format) -> rhi::TextureFormat {
-    use rhi::TextureFormat as T;
-    match format {
-        Format::R8Unorm => T::R8Unorm,
-        Format::Rg8Unorm => T::Rg8Unorm,
-        Format::Rgba8Unorm => T::Rgba8Unorm,
-        Format::Rgba16Unorm => T::Rgba16Unorm,
-        Format::Rgb10a2Unorm => T::Rgb10a2Unorm,
-        Format::R16Float => T::R16Float,
-        Format::Rg16Float => T::Rg16Float,
-        Format::Rgba16Float => T::Rgba16Float,
-        Format::R32Float => T::R32Float,
-        Format::Rg32Float => T::Rg32Float,
-        Format::Rgba32Float => T::Rgba32Float,
-        Format::Rg11b10Float => T::Rg11b10Float,
-        Format::Depth32Float => T::Depth32Float,
-        // The compiler refuses graph-owned textures in the swapchain's
-        // format; engine images never come here.
-        Format::Swapchain => T::Rgba8Unorm,
-    }
-}
-
-/// What `graph`'s passes use texture `id` for.
-fn usages(graph: &FrameGraph, id: ResourceId) -> rhi::TextureUsages {
-    let mut usage = rhi::TextureUsages::TEXTURE_BINDING;
-    for pass in &graph.passes {
-        let attached = pass
-            .color
-            .iter()
-            .map(|c| c.target)
-            .chain(pass.depth.as_ref().map(|d| d.target));
-        if attached.into_iter().any(|a| a.resource == id) {
-            usage = usage | rhi::TextureUsages::RENDER_ATTACHMENT;
-        }
-        if pass.writes.iter().any(|a| a.resource == id) {
-            usage = usage | rhi::TextureUsages::STORAGE_BINDING;
-        }
-        if let PassKind::Copy { from, to } = pass.kind {
-            if from.resource == id {
-                usage = usage | rhi::TextureUsages::COPY_SRC;
-            }
-            if to.resource == id {
-                usage = usage | rhi::TextureUsages::COPY_DST;
-            }
-        }
-    }
-    usage
-}
-
-/// The mips a `size` texture has with `mips`: a full chain down to 1 × 1.
-fn mip_count(mips: Mips, size: [u32; 2]) -> u32 {
-    let chain = 32 - size[0].max(size[1]).max(1).leading_zeros();
-    match mips {
-        Mips::Count(n) => n.max(1),
-        Mips::Full => chain,
-    }
-}
-
-/// The size of mip `mip` of a `size` texture.
-fn mip_size(size: [u32; 2], mip: u32) -> [u32; 2] {
-    size.map(|v| (v >> mip.min(31)).max(1))
-}
-
 fn stages(stage: Stage) -> rhi::ShaderStages {
     match stage {
         Stage::Compute => rhi::ShaderStages::COMPUTE,
@@ -209,43 +136,6 @@ fn stages(stage: Stage) -> rhi::ShaderStages {
 }
 
 impl Gpu {
-    /// The texture graph `id` names, if the graph owns it and it is made.
-    fn owned(&self, id: ResourceId) -> Option<&Owned> {
-        self.owned.get(id.0 as usize)?.as_ref()
-    }
-
-    /// Mip `mip` of owned texture `id`: its view and size.
-    pub fn mip(&self, id: ResourceId, mip: u32) -> Option<(backend::TextureHandle, [u32; 2])> {
-        let owned = self.owned(id).filter(|o| mip < o.mips)?;
-        Some((owned.texture.mip_handle(mip), mip_size(owned.size, mip)))
-    }
-
-    /// Owned texture `id`: its view of every mip, its format, size and mip
-    /// count.
-    pub fn texture(
-        &self,
-        id: ResourceId,
-    ) -> Option<(backend::TextureHandle, backend::Format, [u32; 2], u32)> {
-        self.owned(id)
-            .map(|o| (o.texture.handle(), o.format, o.size, o.mips))
-    }
-
-    /// The use mip `mip` of owned texture `id` is in when the frame starts.
-    pub fn entry(&self, plan: &Plan, id: ResourceId, mip: u32) -> Use {
-        if self.fresh {
-            return Use::Undefined;
-        }
-        plan.owned_final
-            .iter()
-            .find(|(r, m, _)| *r == id && *m == mip)
-            .map_or(Use::Undefined, |(_, _, usage)| *usage)
-    }
-
-    /// The frame recorded: the next starts where it left the textures.
-    pub fn recorded(&mut self) {
-        self.fresh = false;
-    }
-
     /// Makes the pipelines of the graph's shader passes that aren't made,
     /// through `cache`, for the formats `format` gives the engine's images.
     /// Makes only layouts and pipelines, so a shader pack's worker can call
@@ -298,21 +188,32 @@ impl Gpu {
         Ok(())
     }
 
-    /// Makes what this frame needs: textures at the frame's size, the
-    /// engine's group, each shader pass's pipeline for the formats its
-    /// targets have if it isn't made for them, and its group over this
-    /// frame's views. `view` gives an engine image's view and format.
+    /// Makes what this frame needs: the engine's group, each shader pass's
+    /// pipeline for the formats its targets have if it isn't made for them,
+    /// and its group over this frame's views. `engine` gives an engine
+    /// image's view and format, `owned` a graph-owned texture's place in
+    /// `textures`.
     pub fn prepare(
         &mut self,
         device: &backend::Device,
         graph: &FrameGraph,
         frame: &ShaderFrame,
+        textures: &Textures,
+        owned: &dyn Fn(ResourceId) -> Option<usize>,
         view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
     ) -> Result<(), String> {
-        if self.made_for != Some((frame.screen, frame.output)) {
-            self.make_textures(device, graph, frame)?;
+        if self.generation != textures.generation() {
+            // No frame since the textures were made again, which waited for
+            // the GPU, used these.
+            self.forget_groups(device);
+            self.generation = textures.generation();
         }
         let engine_format = |id| view(id).map(|(_, format)| format);
+        let view = |a: Access| match (owned(a.resource), a.mip) {
+            (Some(index), Some(mip)) => textures.mip(index, mip).map(|v| v.texture),
+            (Some(index), None) => textures.view(index).map(|v| v.texture),
+            (None, _) => view(a.resource).map(|(texture, _)| texture),
+        };
         // A pipeline made for other formats, as a pack's worker makes them
         // for the swapchain's when the pack is selected, is made again.
         let mut stale = Vec::new();
@@ -381,7 +282,7 @@ impl Gpu {
                 ));
             }
             if matches!(pass.kind, PassKind::Geometry { .. }) {
-                self.bind_geometry(device, pass, index, view, &mut idle)?;
+                self.bind_geometry(device, pass, index, &view, &mut idle)?;
                 continue;
             }
             if shaders(graph, pass).is_none() {
@@ -390,11 +291,12 @@ impl Gpu {
             let resources = pass
                 .reads
                 .iter()
-                .map(|a| self.view(*a, view).map(backend::BindingResource::Texture))
-                .chain(pass.writes.iter().map(|a| {
-                    self.view(*a, view)
-                        .map(backend::BindingResource::StorageTexture)
-                }))
+                .map(|a| view(*a).map(backend::BindingResource::Texture))
+                .chain(
+                    pass.writes
+                        .iter()
+                        .map(|a| view(*a).map(backend::BindingResource::StorageTexture)),
+                )
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| format!("pass `{}` reads an image the frame lacks", pass.name))?;
             let Some(shader_pass) = self.passes[index].as_mut() else {
@@ -429,13 +331,13 @@ impl Gpu {
         device: &backend::Device,
         pass: &pomme_shader::ir::Pass,
         index: usize,
-        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
+        view: &dyn Fn(Access) -> Option<backend::TextureHandle>,
         idle: &mut bool,
     ) -> Result<(), String> {
         let resources = pass
             .reads
             .iter()
-            .map(|a| self.view(*a, view).map(backend::BindingResource::Texture))
+            .map(|a| view(*a).map(backend::BindingResource::Texture))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("pass `{}` reads an image the frame lacks", pass.name))?;
         let Some(Some(geometry)) = self.geometry.get_mut(index) else {
@@ -481,65 +383,11 @@ impl Gpu {
             .collect()
     }
 
-    /// The view `access` binds: one mip, or the whole texture.
-    fn view(
-        &self,
-        access: Access,
-        view: &dyn Fn(ResourceId) -> Option<(backend::TextureHandle, backend::Format)>,
-    ) -> Option<backend::TextureHandle> {
-        match (self.owned(access.resource), access.mip) {
-            (Some(_), Some(mip)) => self.mip(access.resource, mip).map(|(h, _)| h),
-            (Some(owned), None) => Some(owned.texture.handle()),
-            (None, _) => view(access.resource).map(|(h, _)| h),
-        }
-    }
-
-    fn make_textures(
-        &mut self,
-        device: &backend::Device,
-        graph: &FrameGraph,
-        frame: &ShaderFrame,
-    ) -> Result<(), String> {
-        let groups = self.passes.iter().flatten().any(|p| p.group.is_some())
-            || self.geometry.iter().flatten().any(|p| p.group.is_some());
-        if groups || self.owned.iter().any(Option::is_some) {
-            // Earlier frames may still use the old textures.
-            device.wait_idle();
-        }
-        self.forget_views(device, true);
-        for (index, resource) in graph.resources.iter().enumerate() {
-            let ResourceKind::Texture(desc) = &resource.kind else {
-                self.owned.push(None);
-                continue;
-            };
-            let (size, mips) = sized(device, &resource.name, desc, frame.screen, frame.output)?;
-            let format = texture_format(desc.format);
-            let usage = usages(graph, ResourceId(index as u32));
-            supported(device, graph, index)?;
-            let texture = backend::Texture::try_new(
-                device,
-                &rhi::TextureDesc {
-                    mip_levels: mips,
-                    ..rhi::TextureDesc::new(&resource.name, size[0], size[1], format, usage)
-                },
-            )?;
-            self.owned.push(Some(Owned {
-                texture,
-                format: backend::texture_format(format),
-                size,
-                mips,
-            }));
-        }
-        self.made_for = Some((frame.screen, frame.output));
-        self.fresh = true;
-        Ok(())
-    }
-
-    /// Drops every bind group, and the textures too if `textures`, after
-    /// the swapchain or the frame size changed: a view made again can have
-    /// a destroyed one's handle, so groups are never kept across that. The
-    /// GPU must be done with them.
-    pub fn forget_views(&mut self, device: &backend::Device, textures: bool) {
+    /// Drops every bind group, after the swapchain changed or the textures
+    /// were made again: a view made again can have a destroyed one's
+    /// handle, so groups are never kept across that. The GPU must be done
+    /// with them.
+    pub fn forget_groups(&mut self, device: &backend::Device) {
         for pass in self.passes.iter_mut().flatten() {
             if let Some((_, group)) = pass.group.take() {
                 group.destroy(device);
@@ -549,12 +397,6 @@ impl Gpu {
             if let Some((_, group)) = pass.group.take() {
                 group.destroy(device);
             }
-        }
-        if textures {
-            for owned in self.owned.drain(..).flatten() {
-                owned.texture.destroy(device);
-            }
-            self.made_for = None;
         }
     }
 
@@ -582,13 +424,15 @@ impl Gpu {
         render.draw(3, 1, 0, 0);
     }
 
-    /// Dispatches compute pass `index`, sized by `dispatch`.
+    /// Dispatches compute pass `index`, whose first write is `target`
+    /// texels.
     pub fn dispatch(
         &self,
         encoder: &backend::CommandEncoder,
         graph: &FrameGraph,
         index: usize,
         frame: &ShaderFrame,
+        target: [u32; 2],
     ) {
         let (Some(pass), Some(engine)) = (self.shader_pass(index), &self.engine) else {
             return;
@@ -599,11 +443,6 @@ impl Gpu {
         let Some(counts) = dispatch_counts(graph, index, frame) else {
             return;
         };
-        let target = graph.passes[index]
-            .writes
-            .first()
-            .and_then(|a| self.mip(a.resource, a.mip.unwrap_or(0)))
-            .map_or(frame.screen, |(_, size)| size);
         encoder.dispatch_groups(
             pipeline,
             &[engine.groups[frame.in_flight], *group],
@@ -617,9 +456,6 @@ impl Gpu {
     }
 
     pub fn destroy(&mut self, device: &backend::Device) {
-        for owned in self.owned.drain(..).flatten() {
-            owned.texture.destroy(device);
-        }
         for pass in self.passes.drain(..).flatten() {
             pass.destroy(device);
         }
@@ -638,82 +474,7 @@ impl Gpu {
         if let Some(layout) = self.engine_layout.take() {
             layout.destroy(device);
         }
-        self.made_for = None;
     }
-}
-
-/// The size and mips texture `name` has at render size `screen` and output
-/// size `output`, or why the device can't make it.
-fn sized(
-    device: &backend::Device,
-    name: &str,
-    desc: &pomme_shader::ir::TextureDesc,
-    screen: [u32; 2],
-    output: [u32; 2],
-) -> Result<([u32; 2], u32), String> {
-    let size = desc.size.resolve(screen, output);
-    let mips = mip_count(desc.mips, size);
-    let chain = mip_count(Mips::Full, size);
-    if mips > chain {
-        return Err(format!(
-            "texture `{name}` has {mips} mips, but at {}×{} it can have {chain}",
-            size[0], size[1]
-        ));
-    }
-    let most = device.max_texture_size_for(texture_format(desc.format));
-    if size.into_iter().any(|v| v > most) {
-        return Err(format!(
-            "texture `{name}` is {}×{} at this frame size; this GPU makes at most {most}×{most}",
-            size[0], size[1]
-        ));
-    }
-    Ok((size, mips))
-}
-
-/// Whether the device can use graph-owned texture `index` as `graph`
-/// does; an error names it otherwise.
-fn supported(device: &backend::Device, graph: &FrameGraph, index: usize) -> Result<(), String> {
-    let resource = &graph.resources[index];
-    let ResourceKind::Texture(desc) = &resource.kind else {
-        return Ok(());
-    };
-    let usage = usages(graph, ResourceId(index as u32));
-    // Copies are linear blits.
-    let filter = usage.contains(rhi::TextureUsages::COPY_SRC);
-    if device.supports(texture_format(desc.format), usage, filter) {
-        Ok(())
-    } else {
-        Err(format!(
-            "this GPU can't use `{}` ({}) as the pack does",
-            resource.name,
-            desc.format.name()
-        ))
-    }
-}
-
-/// Whether the device can use every texture `graph` owns as it does, so
-/// render passes and pipelines for them can be made.
-pub fn check_formats(device: &backend::Device, graph: &FrameGraph) -> Result<(), String> {
-    (0..graph.resources.len()).try_for_each(|index| supported(device, graph, index))
-}
-
-/// Whether every texture `graph` sizes by the frame can be made at render
-/// size `screen` and output size `output`: a tiny window can leave too few
-/// texels for a texture's mips. A fixed-size texture that can't be made
-/// never will be, so it isn't deferred here: making it fails and the pack
-/// unloads.
-pub fn fits(
-    device: &backend::Device,
-    graph: &FrameGraph,
-    screen: [u32; 2],
-    output: [u32; 2],
-) -> bool {
-    graph.resources.iter().all(|r| match &r.kind {
-        ResourceKind::Texture(desc) if desc.size.is_dynamic() => {
-            sized(device, &r.name, desc, screen, output).is_ok()
-        }
-        ResourceKind::Texture(_) | ResourceKind::Engine { .. } => true,
-    })
 }
 
 /// Workgroups a compute pass dispatches, the most every Vulkan device runs
@@ -1282,13 +1043,5 @@ mod tests {
                 assert_eq!(fits, reads == cap, "{}, {reads} reads", class.name());
             }
         }
-    }
-
-    #[test]
-    fn mips_shrink_to_one_texel() {
-        assert_eq!(mip_count(Mips::Full, [1920, 1080]), 11);
-        assert_eq!(mip_count(Mips::Count(3), [1920, 1080]), 3);
-        assert_eq!(mip_size([1920, 1080], 10), [1, 1]);
-        assert_eq!(mip_size([1920, 1080], 1), [960, 540]);
     }
 }

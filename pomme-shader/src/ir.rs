@@ -277,6 +277,8 @@ pub enum Lifetime {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClearValue {
     Color([f32; 4]),
+    /// A color only the engine knows, which changes every frame: the fog's.
+    EngineFog,
     Depth(f32),
 }
 

@@ -3,7 +3,8 @@
 //! accesses each makes, so the compiler derives the transitions and load and
 //! store operations the frame needs. Optional passes change the graph's
 //! shape; each shape is built once. A native shader pack's passes join the
-//! world frame after the clouds ([`NativeGraphs`]).
+//! world frame after the clouds, and an Iris pack's take the place of the
+//! world's ([`PackGraphs`]).
 
 use std::collections::HashMap;
 
@@ -13,7 +14,9 @@ use pomme_shader::ir::{
     ShaderModule, TextureDesc,
 };
 
+use super::textures::{self, Textures};
 use super::{EngineMode, Executor};
+use crate::renderer::rhi::backend;
 
 /// The swapchain image the frame draws into.
 pub const SWAPCHAIN: &str = "swapchain";
@@ -29,8 +32,8 @@ pub const DISTANT_DEPTH: &str = "distant_depth";
 pub struct Shape {
     /// A world frame; the main menu otherwise.
     pub world: bool,
-    /// A shader pack draws the world.
-    pub pack: bool,
+    /// An Iris pack draws the world.
+    pub iris: bool,
     pub distant: bool,
     /// Glowing entities' outlines.
     pub outline: bool,
@@ -51,10 +54,6 @@ pub enum VanillaPass {
     Cull,
     /// GUI item icons baked into their atlas.
     GuiItems,
-    /// A shader pack's own passes.
-    Pack,
-    /// The pack's `final` into the frame.
-    PackFinal,
     Sky,
     /// Solid and cutout chunks.
     Terrain,
@@ -88,8 +87,6 @@ impl VanillaPass {
             Self::Uploads => "uploads",
             Self::Cull => "cull",
             Self::GuiItems => "gui_items",
-            Self::Pack => "pack",
-            Self::PackFinal => "pack_final",
             Self::Sky => "sky",
             Self::Terrain => "terrain",
             Self::Distant => "distant",
@@ -114,8 +111,6 @@ impl VanillaPass {
             "uploads" => Self::Uploads,
             "cull" => Self::Cull,
             "gui_items" => Self::GuiItems,
-            "pack" => Self::Pack,
-            "pack_final" => Self::PackFinal,
             "sky" => Self::Sky,
             "terrain" => Self::Terrain,
             "distant" => Self::Distant,
@@ -143,7 +138,6 @@ impl VanillaPass {
             Self::Uploads
             | Self::Cull
             | Self::GuiItems
-            | Self::Pack
             | Self::Distant
             | Self::Outline
             | Self::Post
@@ -153,9 +147,19 @@ impl VanillaPass {
     }
 }
 
-/// How the vanilla graph's engine passes record.
+/// The engine passes of an Iris pack's graph are named `iris:...`.
+pub const IRIS: &str = "iris:";
+
+/// How the frame's engine passes record. An Iris pack's draw into the
+/// render pass the executor opens, but for the sky: its pass names what two
+/// programs draw into and read, and each run of draws one program takes is
+/// a render pass over that program's buffers alone.
 pub fn mode(name: &str) -> Option<EngineMode> {
-    VanillaPass::from_name(name).map(VanillaPass::mode)
+    match name.strip_prefix(IRIS) {
+        Some("sky") => Some(EngineMode::Commands),
+        Some(_) => Some(EngineMode::Render),
+        None => VanillaPass::from_name(name).map(VanillaPass::mode),
+    }
 }
 
 const CLEAR_COLOR: Option<Load> = Some(Load::Clear(ClearValue::Color([0.0, 0.0, 0.0, 1.0])));
@@ -232,7 +236,7 @@ fn depth_target(resource: ResourceId, load: Option<Load>) -> DepthTarget {
     }
 }
 
-/// Appends a native pack's graph: its textures, shaders and passes, with
+/// Appends a pack's graph: its textures, shaders and passes, with
 /// its engine images joined to the frame's of the same name.
 fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
     let mut ids = Vec::new();
@@ -337,24 +341,30 @@ fn append(b: &mut Builder, pack: &FrameGraph) -> Result<(), String> {
 /// The vanilla frame of `shape`. The frame's color clears to the color the
 /// swapchain's binding gives, the fog color in a world.
 pub fn graph(shape: Shape) -> FrameGraph {
-    with_native(shape, None).expect("only a pack's graph fails to join")
+    with_pack(shape, None).expect("only a pack's graph fails to join")
 }
 
-/// The vanilla frame of `shape` with `native`'s passes after the world's
-/// if `shape.native`.
-fn with_native(shape: Shape, native: Option<&FrameGraph>) -> Result<FrameGraph, String> {
+/// The vanilla frame of `shape` with `pack`'s passes in the place of the
+/// world's if `shape.iris`, or after them if `shape.native`.
+fn with_pack(shape: Shape, pack: Option<&FrameGraph>) -> Result<FrameGraph, String> {
     use VanillaPass as P;
     let mut b = Builder::default();
-    b.graph.label = "vanilla".to_owned();
+    b.graph.label = match pack {
+        Some(pack) => format!("vanilla with {}", pack.label),
+        None => "vanilla".to_owned(),
+    };
     b.pass(P::Uploads);
     if shape.world {
         b.pass(P::Cull);
     }
     b.pass(P::GuiItems);
     if shape.world {
-        if shape.pack {
-            b.pass(P::Pack);
-            b.draw(P::PackFinal, CLEAR_COLOR, CLEAR_DEPTH);
+        // Nothing before the hand draws the frame's depth under an Iris
+        // pack, which has its own.
+        let mut hand_depth = KEEP;
+        if let Some(pack) = pack.filter(|_| shape.iris) {
+            append(&mut b, pack)?;
+            hand_depth = CLEAR_DEPTH;
         } else {
             b.draw(P::Sky, CLEAR_COLOR, CLEAR_DEPTH);
             b.draw(P::Terrain, KEEP, KEEP);
@@ -373,14 +383,11 @@ fn with_native(shape: Shape, native: Option<&FrameGraph>) -> Result<FrameGraph, 
             b.draw(P::Entities, KEEP, KEEP);
             b.draw(P::Translucent, KEEP, KEEP);
             b.draw(P::Clouds, KEEP, KEEP);
-            if shape.native
-                && let Some(pack) = native
-            {
+            if let Some(pack) = pack.filter(|_| shape.native) {
                 append(&mut b, pack)?;
-                b.graph.label = format!("vanilla with {}", pack.label);
             }
         }
-        b.draw(P::Hand, KEEP, KEEP);
+        b.draw(P::Hand, KEEP, hand_depth);
         // Passes after one of their own open the frame again with its depth
         // cleared, as reopening the frame always has.
         if shape.outline {
@@ -407,18 +414,17 @@ fn with_native(shape: Shape, native: Option<&FrameGraph>) -> Result<FrameGraph, 
 /// Every shape the vanilla frame can take, with world-only passes only in a
 /// world.
 fn shapes() -> impl Iterator<Item = Shape> {
-    (0..64u32).filter_map(|bits| {
+    (0..32u32).filter_map(|bits| {
         let bit = |n: u32| bits & (1 << n) != 0;
         let shape = Shape {
             world: bit(0),
-            pack: bit(1),
-            distant: bit(2),
-            outline: bit(3),
-            post: bit(4),
-            blur: bit(5),
-            native: false,
+            distant: bit(1),
+            outline: bit(2),
+            post: bit(3),
+            blur: bit(4),
+            ..Shape::default()
         };
-        let world_only = shape.pack || shape.distant || shape.outline || shape.post;
+        let world_only = shape.distant || shape.outline || shape.post;
         (shape.world || !world_only).then_some(shape)
     })
 }
@@ -427,6 +433,8 @@ fn shapes() -> impl Iterator<Item = Shape> {
 #[derive(Default)]
 pub struct VanillaGraphs {
     built: HashMap<Shape, Executor>,
+    /// The vanilla graphs own none.
+    textures: Textures,
 }
 
 impl VanillaGraphs {
@@ -438,15 +446,15 @@ impl VanillaGraphs {
                     .map_err(|e| format!("vanilla frame {shape:?}: {e}"))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { built })
+        Ok(Self {
+            built,
+            textures: Textures::default(),
+        })
     }
 
-    /// The executor of `shape`; a main menu frame ignores the world-only
-    /// passes.
-    pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
-        if shape.native {
-            return None;
-        }
+    /// The executor of `shape`, and the textures it records over; a main
+    /// menu frame ignores the world-only passes.
+    pub fn get(&mut self, shape: Shape) -> Option<(&mut Executor, &mut Textures)> {
         let shape = if shape.world {
             shape
         } else {
@@ -455,44 +463,86 @@ impl VanillaGraphs {
                 ..Shape::default()
             }
         };
-        self.built.get_mut(&shape)
+        let executor = self.built.get_mut(&shape)?;
+        Some((executor, &mut self.textures))
     }
 }
 
-/// The world frame of every shape with a native pack's passes, built when
-/// the pack is activated. Each executor makes its GPU objects the first
-/// time its shape draws.
-pub struct NativeGraphs {
+/// The world frame of every shape with a pack's passes, built when the pack
+/// is activated, over one set of the pack's textures. Each executor makes
+/// its GPU objects the first time its shape draws.
+pub struct PackGraphs {
+    /// The pack's own graph, before it joins the frame.
+    pack: FrameGraph,
     built: HashMap<Shape, Executor>,
+    textures: Textures,
 }
 
-impl NativeGraphs {
-    pub fn new(pack: &FrameGraph) -> Result<Self, String> {
-        let built = shapes()
-            .filter(|s| s.world && !s.pack)
+impl PackGraphs {
+    /// The frames of a native pack, whose passes run after the world's.
+    pub fn native(pack: FrameGraph) -> Result<Self, String> {
+        let shapes = shapes().filter(|s| s.world).map(|shape| Shape {
+            native: true,
+            ..shape
+        });
+        Self::new(pack, shapes)
+    }
+
+    /// The frames of an Iris pack, which draws the world itself, with no
+    /// distant terrain.
+    pub fn iris(pack: FrameGraph) -> Result<Self, String> {
+        let shapes = shapes()
+            .filter(|s| s.world && !s.distant)
+            .map(|shape| Shape {
+                iris: true,
+                ..shape
+            });
+        Self::new(pack, shapes)
+    }
+
+    fn new(pack: FrameGraph, shapes: impl Iterator<Item = Shape>) -> Result<Self, String> {
+        let built = shapes
             .map(|shape| {
-                let shape = Shape {
-                    native: true,
-                    ..shape
-                };
-                let graph = with_native(shape, Some(pack))?;
+                let graph = with_pack(shape, Some(&pack))?;
                 Executor::new(graph, &mode)
                     .map(|executor| (shape, executor))
                     .map_err(|e| format!("frame {shape:?} with the pack: {e}"))
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { built })
+        Ok(Self {
+            pack,
+            built,
+            textures: Textures::default(),
+        })
     }
 
-    pub fn get(&mut self, shape: Shape) -> Option<&mut Executor> {
-        self.built.get_mut(&shape)
+    /// The executor of `shape`, and the textures it records over.
+    pub fn get(&mut self, shape: Shape) -> Option<(&mut Executor, &mut Textures)> {
+        let executor = self.built.get_mut(&shape)?;
+        Some((executor, &mut self.textures))
     }
 
-    /// Drops every executor's bind groups, and its textures if `textures`.
-    /// The GPU must be done with them.
-    pub fn forget_views(&mut self, device: &crate::renderer::rhi::backend::Device, textures: bool) {
+    /// Whether the device can use the pack's textures as the pack does, and
+    /// make its fixed-size ones. Check it before making pipelines that draw
+    /// into them, which would fail outright.
+    pub fn check_textures(&self, device: &backend::Device) -> Result<(), String> {
+        textures::check(device, &self.pack)
+    }
+
+    /// Whether the pack's textures can be made at frame size `size`.
+    pub fn fits(&self, device: &backend::Device, size: [u32; 2]) -> bool {
+        textures::fits(device, &self.pack, size, size)
+    }
+
+    /// The swapchain was made again, its depth with it, and `resized`: drops
+    /// what names the old views, and the textures of the old size. The GPU
+    /// must be done with them.
+    pub fn swapchain_recreated(&mut self, device: &backend::Device, resized: bool) {
         for executor in self.built.values_mut() {
-            executor.forget_views(device, textures);
+            executor.forget_groups(device);
+        }
+        if resized {
+            self.textures.clear(device);
         }
     }
 
@@ -500,9 +550,9 @@ impl NativeGraphs {
     /// [`Executor::make_pipelines`]).
     pub fn make_pipelines(
         &mut self,
-        device: &crate::renderer::rhi::backend::Device,
-        cache: Option<&crate::renderer::rhi::backend::PipelineCache>,
-        engine: &dyn Fn(&str) -> Option<crate::renderer::rhi::backend::Format>,
+        device: &backend::Device,
+        cache: Option<&backend::PipelineCache>,
+        engine: &dyn Fn(&str) -> Option<backend::Format>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), String> {
         for (shape, executor) in &mut self.built {
@@ -513,11 +563,12 @@ impl NativeGraphs {
         Ok(())
     }
 
-    /// Frees every executor's GPU objects, which the GPU must be done with.
-    pub fn destroy(&mut self, device: &crate::renderer::rhi::backend::Device) {
+    /// Frees the pack's GPU objects, which the GPU must be done with.
+    pub fn destroy(&mut self, device: &backend::Device) {
         for executor in self.built.values_mut() {
             executor.destroy(device);
         }
+        self.textures.clear(device);
     }
 }
 
@@ -565,7 +616,7 @@ mod tests {
     #[test]
     fn every_shape_builds() {
         let graphs = VanillaGraphs::new().expect("every vanilla shape builds");
-        assert_eq!(graphs.built.len(), 34);
+        assert_eq!(graphs.built.len(), 18);
         for shape in shapes() {
             let (graph, plan) = planned(shape);
             assert_eq!(plan.passes.len(), graph.passes.len(), "{shape:?}");
@@ -683,17 +734,74 @@ mod tests {
         assert_eq!(composite.depth.map(|d| d.load), Some(Load::Clear(1.0)));
     }
 
-    /// A shader pack draws its passes outside the frame's render pass, which
-    /// its `final` then opens.
+    fn iris_fixture() -> FrameGraph {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/ingame/fixtures/shaderpacks/pomme_test");
+        let pack = pomme_shader::iris::ShaderPack::open(&path).expect("the fixture opens");
+        pomme_shader::iris::lower::lower(&pack, "minecraft:overworld")
+            .unwrap_or_else(|d| panic!("{d:?}"))
+            .graph
+    }
+
+    /// An Iris pack's passes take the world's place in every shape: its
+    /// `final` clears and draws the frame, and the hand opens it again over
+    /// a depth nothing drew. The sky records its own render passes, and the
+    /// opaque depth copies exactly.
     #[test]
-    fn a_shader_pack_replaces_the_world_passes() {
-        let (_, plan) = planned(Shape {
+    fn an_iris_pack_draws_the_world() {
+        let pack = iris_fixture();
+        let graphs = PackGraphs::iris(pack.clone()).expect("every shape builds");
+        assert_eq!(graphs.built.len(), 8);
+        let shape = Shape {
             world: true,
-            pack: true,
+            iris: true,
             ..Shape::default()
-        });
-        assert_eq!(names(&plan, true), ["pack_final"]);
-        assert_eq!(names(&plan, false), ["hand", "gui"]);
+        };
+        let graph = with_pack(shape, Some(&pack)).expect("the pack joins");
+        let compiled = compile(&graph).expect("the frame compiles");
+        let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
+        let order: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
+        let first: Vec<&str> = order.iter().copied().take(4).collect();
+        assert_eq!(first, ["uploads", "cull", "gui_items", "clear colortex0"]);
+        assert_eq!(order[order.len() - 3..], ["final", "hand", "gui"]);
+
+        let sky = pass(&plan, "sky (gbuffers_skybasic, gbuffers_skytextured)");
+        assert_eq!(sky.mode, EngineMode::Commands);
+        let targets: Vec<Use> = sky.transitions.iter().map(|t| t.to).collect();
+        assert!(targets.iter().all(|u| *u != Use::Undefined), "{targets:?}");
+        assert!(matches!(
+            pass(&plan, "copy depthtex1").step,
+            super::super::plan::Step::Copy { exact: true, .. }
+        ));
+        let last = &plan.groups[pass(&plan, "final").group.expect("it draws").0];
+        assert!(matches!(last.color[0].load, Load::Clear(_)));
+        assert_eq!(last.depth, None);
+        let hand = &plan.groups[pass(&plan, "hand").group.expect("it draws").0];
+        assert_eq!(hand.color[0].load, Load::Keep);
+        assert_eq!(hand.depth.map(|d| d.load), Some(Load::Clear(1.0)));
+    }
+
+    /// Every shape a pack draws keeps the pack's textures at the same
+    /// places, so they share them.
+    #[test]
+    fn a_packs_textures_have_one_place_in_every_shape() {
+        let pack = iris_fixture();
+        let names = |graph: &FrameGraph| -> Vec<String> {
+            graph
+                .resources
+                .iter()
+                .zip(super::super::owned_places(graph))
+                .filter_map(|(r, place)| place.map(|_| r.name.clone()))
+                .collect()
+        };
+        for shape in shapes().filter(|s| s.world) {
+            let shape = Shape {
+                iris: true,
+                ..shape
+            };
+            let graph = with_pack(shape, Some(&pack)).expect("the pack joins");
+            assert_eq!(names(&graph), names(&pack), "{shape:?}");
+        }
     }
 
     #[test]
@@ -715,7 +823,7 @@ mod tests {
             .join("../tests/ingame/fixtures/shaderpacks/pomme_native");
         let source = pomme_shader::source::FolderSource::open(&path).expect("the fixture opens");
         let pack = pomme_shader::native::build(&source).expect("the fixture builds");
-        let mut graphs = NativeGraphs::new(&pack.graph).expect("every shape builds");
+        let mut graphs = PackGraphs::native(pack.graph.clone()).expect("every shape builds");
         assert_eq!(graphs.built.len(), 16);
         let shape = Shape {
             world: true,
@@ -723,7 +831,7 @@ mod tests {
             ..Shape::default()
         };
         assert!(graphs.get(shape).is_some());
-        let graph = with_native(shape, Some(&pack.graph)).expect("the pack joins");
+        let graph = with_pack(shape, Some(&pack.graph)).expect("the pack joins");
         let compiled = compile(&graph).expect("the frame compiles");
         let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
         let order: Vec<&str> = plan.passes.iter().map(|p| p.name.as_str()).collect();
@@ -777,13 +885,13 @@ mod tests {
             .join("../tests/ingame/fixtures/shaderpacks/pomme_geometry");
         let source = pomme_shader::source::FolderSource::open(&path).expect("the fixture opens");
         let pack = pomme_shader::native::build(&source).expect("the fixture builds");
-        NativeGraphs::new(&pack.graph).expect("every shape builds");
+        PackGraphs::native(pack.graph.clone()).expect("every shape builds");
         let shape = Shape {
             world: true,
             native: true,
             ..Shape::default()
         };
-        let graph = with_native(shape, Some(&pack.graph)).expect("the pack joins");
+        let graph = with_pack(shape, Some(&pack.graph)).expect("the pack joins");
         let compiled = compile(&graph).expect("the frame compiles");
         let plan = plan(&graph, &compiled, &mode).expect("the frame plans");
         let opens = names(&plan, true);

@@ -4,8 +4,10 @@
 use pomme_shader::classes::{Class, Source};
 use pomme_shader::graph::Use;
 
+use super::graph::textures::Textures;
 use super::graph::vanilla::{self, VanillaPass};
 use super::graph::{EngineTexture, Hooks, ShaderFrame, Target};
+use super::iris_frame::IrisFrame;
 use super::pipelines::gui_item_atlas::Slot;
 use super::pipelines::menu_overlay::MenuMesh;
 use super::pipelines::shaderpack::{PackBinding, TERRAIN_RECORDS_SET};
@@ -35,8 +37,11 @@ pub(super) struct VanillaFrame<'a, 'm> {
     blurred_in_place: bool,
     /// Distant terrain's image and depth, made before the frame.
     pub distant_targets: Option<[rhi::backend::TextureHandle; 2]>,
-    /// What a native pack's shaders read this frame.
+    /// What a pack's graph sizes its textures by, and a native pack's
+    /// shaders read, this frame.
     pub shader_frame: Option<ShaderFrame>,
+    /// The Iris pack drawing the world, if one does.
+    pub iris: Option<IrisFrame<'a>>,
     /// The CPU time the chunks' draws took to record.
     pub cull_ms: f32,
     /// The GUI's next vertex.
@@ -66,6 +71,7 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             blurred_in_place: false,
             distant_targets,
             shader_frame: None,
+            iris: None,
             cull_ms: 0.0,
             vbase: 0,
         }
@@ -103,9 +109,9 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                     .dispatch_cull(encoder, frame, &frustum, r.camera.anchor(), eye);
                 r.last_timings.sections = r.chunk_buffers.sections_drawn();
                 r.last_timings.triangles = r.chunk_buffers.triangles_drawn();
+                self.prepare_iris(encoder);
             }
             VanillaPass::GuiItems => self.bake_items(encoder),
-            VanillaPass::Pack => r.render_pack_world(encoder, frame, self.mode),
             VanillaPass::Distant => {
                 let RenderMode::World {
                     sky,
@@ -146,8 +152,7 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
                 r.post_effects
                     .blur(&r.ctx.device, encoder, image, r.menu_blur_radius);
             }
-            VanillaPass::PackFinal
-            | VanillaPass::Sky
+            VanillaPass::Sky
             | VanillaPass::Terrain
             | VanillaPass::DistantComposite
             | VanillaPass::Entities
@@ -307,13 +312,6 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
         let r = &mut *self.renderer;
         let anchor = r.camera.anchor();
         match pass {
-            VanillaPass::PackFinal => {
-                // TODO: the block outline, which packs draw through
-                // `gbuffers_line`.
-                if let Some(super::packs::Active::Iris(iris)) = r.packs.active_mut() {
-                    iris.renderer.draw_final(&r.ctx.device, render, frame);
-                }
-            }
             VanillaPass::Sky => {
                 // Vanilla water fog hides the sky dome and clouds; the
                 // framebuffer is cleared to the water fog color, so skipping
@@ -502,7 +500,6 @@ impl<'a, 'm> VanillaFrame<'a, 'm> {
             VanillaPass::Uploads
             | VanillaPass::Cull
             | VanillaPass::GuiItems
-            | VanillaPass::Pack
             | VanillaPass::Distant
             | VanillaPass::Outline
             | VanillaPass::Post
@@ -781,7 +778,25 @@ impl Hooks for VanillaFrame<'_, '_> {
         }
     }
 
+    fn fog_color(&self) -> [f32; 4] {
+        match self.mode {
+            RenderMode::World { sky, .. } => sky.fog_color.extend(1.0).to_array(),
+            RenderMode::MainMenu { .. } => self.clear_color,
+        }
+    }
+
+    fn textures_ready(&mut self, textures: &Textures) -> Result<(), String> {
+        match &mut self.iris {
+            Some(iris) => iris.pack.bind_textures(&self.renderer.ctx.device, textures),
+            None => Ok(()),
+        }
+    }
+
     fn engine_pass(&mut self, name: &str, target: Target<'_>) {
+        if name.starts_with(vanilla::IRIS) {
+            self.iris_pass(name, target);
+            return;
+        }
         let Some(pass) = VanillaPass::from_name(name) else {
             return;
         };
@@ -792,9 +807,11 @@ impl Hooks for VanillaFrame<'_, '_> {
     }
 
     /// A native pack's passes count toward one `native` stamp, after its
-    /// present pass.
+    /// present pass, and an Iris pack's toward one `pack`, after its last.
     fn pass_recorded(&mut self, encoder: &rhi::backend::CommandEncoder, name: &str, engine: bool) {
+        let iris = self.iris.as_ref();
         let stamp = match engine {
+            _ if iris.is_some_and(|i| i.pack.last_step == name) => Some("pack"),
             true => VanillaPass::from_name(name).and_then(stamp),
             false => (name == "present").then_some("native"),
         };

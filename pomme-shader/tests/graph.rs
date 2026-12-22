@@ -1,4 +1,4 @@
-use pomme_shader::graph::{Barrier, LoadOp, StoreOp, Use, compile};
+use pomme_shader::graph::{Barrier, LoadOp, StoreOp, Use, compile, exact_copy};
 use pomme_shader::ir::*;
 
 fn image(name: &str, format: Format, lifetime: Lifetime) -> Resource {
@@ -355,6 +355,7 @@ fn attachments_of_different_sizes_are_an_error() {
 #[test]
 fn a_deep_mip_has_a_size() {
     let deep = TextureDesc {
+        size: Size::fixed(64, 64),
         mips: Mips::Count(40),
         ..TextureDesc::screen(Format::Rgba8Unorm)
     };
@@ -415,12 +416,12 @@ fn depth_copies_are_exact() {
             Barrier {
                 subresource: Access::whole(ResourceId(1)),
                 from: Use::DepthAttachment,
-                to: Use::CopySrc,
+                to: Use::DepthCopySrc,
             },
             Barrier {
                 subresource: Access::whole(ResourceId(2)),
                 from: Use::Undefined,
-                to: Use::CopyDst,
+                to: Use::DepthCopyDst,
             },
         ]
     );
@@ -469,4 +470,97 @@ fn unfilterable_copies_are_exact() {
     // A copy naming a resource the graph lacks is E0107, not a panic.
     graph.passes[1] = copy(9);
     assert_eq!(codes(&graph), ["E0107"]);
+}
+
+/// A mip rounds an odd size down where a texture sized by the frame rounds
+/// it up, so a copy between them isn't exact, whatever even frames say.
+#[test]
+fn a_mip_and_a_half_size_texture_differ() {
+    let half = |e: SizeExpr| SizeExpr::Mul(Box::new(e), Box::new(SizeExpr::Const(0.5)));
+    let graph = FrameGraph {
+        resources: vec![
+            texture(
+                "scene",
+                TextureDesc {
+                    mips: Mips::Count(2),
+                    ..TextureDesc::screen(Format::Rgba16Float)
+                },
+            ),
+            texture(
+                "half",
+                TextureDesc {
+                    size: Size {
+                        width: half(SizeExpr::ScreenWidth),
+                        height: half(SizeExpr::ScreenHeight),
+                    },
+                    ..TextureDesc::screen(Format::Rgba16Float)
+                },
+            ),
+        ],
+        ..FrameGraph::default()
+    };
+    let mip = |mip| Access {
+        mip: Some(mip),
+        ..Access::base(ResourceId(0))
+    };
+    let half = Access::base(ResourceId(1));
+    assert_eq!(exact_copy(&graph, mip(1), half), Some(false));
+    assert_eq!(exact_copy(&graph, mip(0), mip(0)), Some(true));
+    assert_eq!(exact_copy(&graph, half, Access::base(ResourceId(9))), None);
+}
+
+/// Sizes that agree at common resolutions and not at every one don't copy
+/// exactly, which would copy past the smaller one; fixed sizes compare as
+/// they are, mips too.
+#[test]
+fn sizes_that_only_nearly_match_are_no_exact_copy() {
+    let sized = |name: &str, size: Size, mips: u32| {
+        texture(
+            name,
+            TextureDesc {
+                size,
+                mips: Mips::Count(mips),
+                ..TextureDesc::screen(Format::Rgba16Float)
+            },
+        )
+    };
+    let scaled = |by: f64| {
+        let axis = |e| SizeExpr::Mul(Box::new(e), Box::new(SizeExpr::Const(by)));
+        Size {
+            width: axis(SizeExpr::ScreenWidth),
+            height: axis(SizeExpr::ScreenHeight),
+        }
+    };
+    assert_eq!(
+        scaled(0.9997).resolve([2560, 1440], [1, 1]),
+        Size::screen().resolve([2560, 1440], [1, 1])
+    );
+    assert_ne!(
+        scaled(0.9997).resolve([3840, 2160], [1, 1]),
+        Size::screen().resolve([3840, 2160], [1, 1])
+    );
+    let graph = FrameGraph {
+        resources: vec![
+            sized("scene", Size::screen(), 1),
+            sized("nearly", scaled(0.9997), 1),
+            sized("nearly_too", scaled(0.9997), 1),
+            sized("tiny", scaled(0.00039), 1),
+            sized("one", Size::fixed(1, 1), 1),
+            sized("wide", Size::fixed(64, 64), 2),
+            sized("small", Size::fixed(32, 32), 1),
+        ],
+        ..FrameGraph::default()
+    };
+    let base = |id| Access::base(ResourceId(id));
+    let exact = |from, to| exact_copy(&graph, from, to);
+    assert_eq!(exact(base(0), base(1)), Some(false));
+    assert_eq!(exact(base(1), base(0)), Some(false));
+    assert_eq!(exact(base(1), base(2)), Some(true));
+    assert_eq!(exact(base(3), base(4)), Some(false));
+    let wide = |mip| Access {
+        mip: Some(mip),
+        ..base(5)
+    };
+    assert_eq!(exact(wide(1), base(6)), Some(true));
+    assert_eq!(exact(wide(0), base(6)), Some(false));
 }

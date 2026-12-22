@@ -240,7 +240,7 @@ face's directional shade, which vanilla multiplies into the color.
 | E0211 | a pass reads and writes the same mip of a texture |
 | E0212 | a resource is used in a way its kind or format doesn't allow, such as writing an engine image |
 | E0214 | a mip is out of range; `pomme:depth` has only mip 0 |
-| E0215 | the color targets of one pass differ in size |
+| E0215 | the color targets of one pass differ in size, or follow the frame with sizes written differently (`screen / 2` and `screen * 0.5`) |
 | E0217 | a pass samples the depth it tests |
 | E0220 | the present pass is missing, repeated or not last |
 | E0301 | WGSL doesn't parse; type errors name the source types |

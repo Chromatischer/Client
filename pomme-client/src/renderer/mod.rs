@@ -8,6 +8,7 @@ pub(crate) mod fog;
 mod frame;
 pub(crate) mod geometry;
 pub(crate) mod graph;
+mod iris_frame;
 mod native;
 mod pack_cache;
 pub(crate) mod packing;
@@ -48,7 +49,7 @@ use pipelines::book_preview::BookPreviewPipeline;
 use pipelines::chunk::ChunkPipeline;
 use pipelines::clouds::CloudPipeline;
 use pipelines::entity_outline::EntityOutline;
-use pipelines::entity_renderer::{ArmorRenderInfo, DrawTarget, EntityRenderInfo, EntityRenderer};
+use pipelines::entity_renderer::{ArmorRenderInfo, EntityRenderInfo, EntityRenderer};
 use pipelines::entity_shadow::{EntityShadowPipeline, ShadowScene};
 use pipelines::hand::HandPipeline;
 use pipelines::lightmap::{Lightmap, LightmapInfo};
@@ -932,11 +933,8 @@ impl Renderer {
 
     /// Brings the selected shader pack along at the start of a world frame:
     /// starts its build for the frame's dimension, and installs a finished
-    /// one. Returns whether an Iris pack draws the frame.
-    fn pack_draws(&mut self, mode: &RenderMode) -> bool {
-        let RenderMode::World { sky, .. } = mode else {
-            return false;
-        };
+    /// one.
+    fn update_packs(&mut self, sky: &SkyState) {
         let dimension = match sky.skybox {
             crate::world::environment::Skybox::Overworld => "minecraft:overworld",
             crate::world::environment::Skybox::End => "minecraft:the_end",
@@ -955,228 +953,12 @@ impl Renderer {
         self.packs.update(
             device,
             packs::IrisResources {
-                extent: self.swapchain.extent,
                 swapchain_targets: self.swapchain.targets(),
                 atlas: &self.atlas,
                 lightmap: &self.lightmap,
                 block_ids: self.pack_block_ids.as_ref(),
             },
         );
-        self.camera.top_down().is_none()
-            && matches!(self.packs.active(), Some(packs::Active::Iris(_)))
-    }
-
-    /// Draws a world frame's geometry and full-screen passes through the
-    /// shader pack [`Self::pack_draws`] built, before the frame's render pass
-    /// draws its `final`.
-    fn render_pack_world(
-        &mut self,
-        encoder: &rhi::backend::CommandEncoder,
-        frame: usize,
-        mode: &RenderMode,
-    ) {
-        use pipelines::entity_renderer::PackLayer;
-        use pipelines::shaderpack::{PackFrame, PackGeometry, PackRenderer, TERRAIN_RECORDS_SET};
-
-        use crate::shaderpack::programs::Stage;
-        let RenderMode::World {
-            sky,
-            moving_blocks,
-            entities,
-            block_entities,
-            render_distance,
-            hand_light,
-            eyes_in_water,
-            ..
-        } = mode
-        else {
-            return;
-        };
-        // Taken for the frame, so the renderer's other parts can be borrowed.
-        let Some(mut drawing) = self.packs.take_drawing() else {
-            return;
-        };
-        let packs::Active::Iris(iris) = &mut drawing.pack else {
-            self.packs.restore(drawing);
-            return;
-        };
-        let pack = &mut iris.renderer;
-
-        let device = &self.ctx.device;
-        let (view, projection) = self.camera.pack_matrices();
-        let (near, far) = self.camera.planes();
-        let anchor = self.camera.anchor();
-        let eye = self.camera_render_position();
-        let attributes = &sky.attributes;
-        pack.prepare(
-            frame,
-            &PackFrame {
-                view,
-                projection,
-                camera: eye,
-                eye: self.camera.eye_from_anchor(),
-                anchor: anchor.as_ivec3(),
-                day_time: sky.day_time,
-                sun_angle_degrees: attributes.sun_angle,
-                moon_phase: attributes.moon_phase,
-                rain: sky.rain(),
-                fog_color: sky.fog_color,
-                sky_color: attributes.sky_color,
-                fog: [attributes.fog_start_distance, attributes.fog_end_distance],
-                near,
-                far,
-                eye_light: [
-                    f32::from(hand_light.block()) * 16.0,
-                    f32::from(hand_light.sky()) * 16.0,
-                ],
-                eye_in_water: *eyes_in_water,
-                screen_brightness: self.lightmap.brightness(),
-                atlas_size: self.atlas.size,
-                world: self.pack_world.clone(),
-            },
-        );
-        pack.clear(encoder, sky.fog_color);
-        self.moving_block_buffers
-            .upload(device, frame, moving_blocks);
-        let shadow_planes = pack.shadow_view_projection().map(|shadow| {
-            let planes = Camera::planes_from_view_projection(shadow);
-            self.chunk_buffers
-                .dispatch_shadow_cull(device, encoder, frame, &planes, anchor, eye);
-            planes
-        });
-
-        let world = geometry::Terrain {
-            chunks: &self.chunk_buffers,
-            moving_blocks: &self.moving_block_buffers,
-        };
-        const OPAQUE: &[Layer] = &[Layer::Solid, Layer::Cutout];
-        const TRANSLUCENT: &[Layer] = &[Layer::Translucent];
-        let terrain = |pack: &mut PackRenderer, geometry, view, layers: &[Layer]| {
-            if let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry) {
-                for &layer in layers {
-                    world.draw(&pass, frame, layer, view, Some(TERRAIN_RECORDS_SET));
-                }
-                pack.end_geometry(encoder, pass, geometry);
-            }
-        };
-        let cull_distance = entity_cull_distance(*render_distance);
-        let entity_renderer = &mut self.entity_renderer;
-        let mut draw_entities =
-            |pack: &mut PackRenderer, geometry, frustum: &[[f32; 4]; 6], shadow| {
-                if let Some((mut pass, binding)) =
-                    pack.begin_geometry(device, encoder, frame, geometry)
-                {
-                    entity_renderer.pack_binding = Some(binding);
-                    // The camera's were prepared before the frame.
-                    if shadow == DrawTarget::Camera {
-                        entity_renderer.draw_prepared(&mut pass, frame);
-                    } else {
-                        entity_renderer.draw(
-                            &mut pass,
-                            frame,
-                            entities,
-                            frustum,
-                            anchor,
-                            eye,
-                            cull_distance,
-                            shadow,
-                        );
-                    }
-                    entity_renderer.pack_binding = None;
-                    pack.end_geometry(encoder, pass, geometry);
-                }
-            };
-        let particles = &self.particle_pipeline;
-        // Iris draws opaque particles before deferred and translucent ones
-        // after water, where vanilla submits each layer.
-        let draw_particles = |pack: &mut PackRenderer, translucent: bool| {
-            let geometry = if translucent {
-                PackGeometry::ParticlesTranslucent
-            } else {
-                PackGeometry::Particles
-            };
-            if particles.has_layer(translucent)
-                && let Some((pass, _)) = pack.begin_geometry(device, encoder, frame, geometry)
-            {
-                particles.draw_pack(&pass, frame, translucent);
-                pack.end_geometry(encoder, pass, geometry);
-            }
-        };
-        let block_entity_pipeline = &mut self.block_entity_pipeline;
-        let mut draw_block_entities = |pack: &mut PackRenderer, geometry| {
-            if let Some((mut pass, binding)) = pack.begin_geometry(device, encoder, frame, geometry)
-            {
-                block_entity_pipeline.pack_binding = Some(binding);
-                let items = if geometry == PackGeometry::ShadowBlockEntities {
-                    block_entities.items
-                } else {
-                    block_entities.camera()
-                };
-                block_entity_pipeline.draw(&mut pass, frame, anchor, items);
-                block_entity_pipeline.pack_binding = None;
-                pack.end_geometry(encoder, pass, geometry);
-            }
-        };
-
-        // Iris's shadow pass: terrain, entities and block entities from the
-        // sun or moon, `shadowtex1` copied before its translucents.
-        // TODO: `shadowDistanceRenderMul` and `entityShadowDistanceMul`.
-        if let Some(planes) = shadow_planes {
-            terrain(pack, PackGeometry::ShadowTerrain, View::Shadow, OPAQUE);
-            let casters = DrawTarget::Shadow(pack.shadow_casters);
-            draw_entities(pack, PackGeometry::ShadowEntities, &planes, casters);
-            draw_block_entities(pack, PackGeometry::ShadowBlockEntities);
-            pack.copy_opaque_depth(encoder, true);
-            terrain(pack, PackGeometry::ShadowWater, View::Shadow, TRANSLUCENT);
-        }
-        pack.run_full_screen(device, encoder, frame, Stage::Prepare);
-        // Drawn underwater too, as Iris does; the pack fogs it.
-        // TODO: skipped in lava and powder snow, or under an effect that
-        // blocks the sky (`LevelRenderer.addSkyPass`).
-        let draws: Vec<_> = self
-            .sky_pipeline
-            .horizon(sky, *render_distance)
-            .filter(|_| pack.horizon)
-            .into_iter()
-            .chain(
-                self.sky_pipeline
-                    .draws(&self.camera, sky, pack.sun_path_rotation()),
-            )
-            .collect();
-        pack.draw_sky(device, encoder, frame, &self.sky_pipeline, &draws);
-
-        let frustum = self.camera.frustum_planes();
-        terrain(pack, PackGeometry::Terrain, View::Camera, OPAQUE);
-        draw_entities(pack, PackGeometry::Entities, &frustum, DrawTarget::Camera);
-        draw_block_entities(pack, PackGeometry::BlockEntities);
-        // TODO: `separateEntityDraws`, which draws these after translucent
-        // terrain instead.
-        for layer in PackLayer::ALL {
-            if !entity_renderer.has_pack_layer(layer) {
-                continue;
-            }
-            let geometry = layer.geometry();
-            if let Some((mut pass, binding)) = pack.begin_geometry(device, encoder, frame, geometry)
-            {
-                entity_renderer.pack_binding = Some(binding);
-                entity_renderer.draw_pack_layer(&mut pass, frame, layer);
-                entity_renderer.pack_binding = None;
-                pack.end_geometry(encoder, pass, geometry);
-            }
-        }
-        draw_particles(pack, false);
-        pack.copy_opaque_depth(encoder, false);
-        pack.run_full_screen(device, encoder, frame, Stage::Deferred);
-        terrain(pack, PackGeometry::Water, View::Camera, TRANSLUCENT);
-        draw_particles(pack, true);
-        pack.run_full_screen(device, encoder, frame, Stage::Composite);
-        // TODO: weather, clouds, dropped items, thrown items, item frames,
-        // paintings, XP orbs, a burning entity's flames, the block-break
-        // overlay and entity shadows through their `gbuffers_*` programs; the
-        // block outline and chunk borders over the pack's depth; name tags
-        // and sign text through `gbuffers_entities_translucent` (Iris's `TEXT`
-        // and `TEXT_BG`), which needs the glyph atlas as an RGBA 2D texture.
-        self.packs.restore(drawing);
     }
 
     fn recreate_swapchain(&mut self) -> Result<(), RendererError> {
@@ -1269,18 +1051,8 @@ impl Renderer {
         if targets != old_targets {
             self.packs.swapchain_changed(&self.ctx.device);
         }
-        // A native pack's bind groups name the old depth's view, and its
-        // textures the old size; one still building has made neither.
-        match self.packs.active_mut() {
-            Some(packs::Active::Native(pack)) => {
-                pack.swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
-            }
-            Some(packs::Active::Iris(iris)) => {
-                iris.renderer
-                    .resize(&self.ctx.device, self.swapchain.extent);
-            }
-            None => {}
-        }
+        self.packs
+            .swapchain_recreated(&self.ctx.device, self.swapchain.extent != old_extent);
         self.menu_pipeline.set_blur_texture(
             &self.ctx.device,
             self.post_effects.blurred_texture(),
@@ -2823,26 +2595,28 @@ impl Renderer {
         let (shape, distant_targets) = self.frame_shape(frame, &mode, &menu);
 
         let mut graphs = std::mem::take(&mut self.vanilla_graphs);
-        let mut native = if shape.native {
+        let mut drawing = if shape.native || shape.iris {
             self.packs.take_drawing()
         } else {
             None
         };
-        let native_pack = match native.as_mut().map(|drawing| &mut drawing.pack) {
-            Some(packs::Active::Native(pack)) => Some(pack),
-            _ => None,
-        };
         let extent = self.swapchain.extent;
         let view = self.native_view();
-        let (shader_frame, executor) = match native_pack {
-            Some(pack) => (
-                Some(pack.frame(frame, [extent.width, extent.height], view)),
-                pack.graphs().get(shape),
+        let size = [extent.width, extent.height];
+        let (shader_frame, iris, executor) = match drawing.as_mut().map(|d| &mut d.pack) {
+            Some(packs::Active::Native(pack)) => {
+                let shader_frame = pack.frame(frame, size, view);
+                (Some(shader_frame), None, pack.graphs().get(shape))
+            }
+            Some(packs::Active::Iris(pack)) => (
+                Some(graph::ShaderFrame::sized(frame, size, view)),
+                Some(iris_frame::IrisFrame::new(&mut pack.renderer)),
+                pack.graphs.get(shape),
             ),
-            None => (None, graphs.get(shape)),
+            None => (None, None, graphs.get(shape)),
         };
         let recorded = match executor {
-            Some(executor) => {
+            Some((executor, textures)) => {
                 let mut hooks = frame::VanillaFrame::new(
                     self,
                     &mode,
@@ -2854,7 +2628,8 @@ impl Renderer {
                     distant_targets,
                 );
                 hooks.shader_frame = shader_frame;
-                let recorded = executor.execute(&encoder, &mut hooks);
+                hooks.iris = iris;
+                let recorded = executor.execute(&encoder, textures, &mut hooks);
                 let cull_ms = hooks.cull_ms;
                 if shape.world {
                     self.last_timings.cull_ms = cull_ms;
@@ -2862,10 +2637,10 @@ impl Renderer {
                 }
                 recorded
             }
-            None => Err(format!("no vanilla frame graph has shape {shape:?}")),
+            None => Err(format!("no frame graph has shape {shape:?}")),
         };
         self.vanilla_graphs = graphs;
-        if let Some(drawing) = native {
+        if let Some(drawing) = drawing {
             self.packs.restore(drawing);
             if let Err(e) = &recorded {
                 // Draw vanilla from the next frame on.
@@ -2962,6 +2737,7 @@ impl Renderer {
         let RenderMode::World {
             entities,
             item_entities,
+            sky,
             render_distance,
             distant_terrain,
             ..
@@ -2969,23 +2745,23 @@ impl Renderer {
         else {
             return (shape, None);
         };
-        shape.pack = self.pack_draws(mode);
+        self.update_packs(sky);
         // A window too small for the pack's textures draws vanilla until it
         // grows again.
         let extent = self.swapchain.extent;
-        shape.native = !shape.pack
-            && self.camera.top_down().is_none()
-            && matches!(
-                self.packs.active(),
-                Some(packs::Active::Native(p)) if p.fits(&self.ctx.device, [extent.width, extent.height])
-            );
+        let pack = self.packs.active().filter(|pack| {
+            self.camera.top_down().is_none()
+                && pack.fits(&self.ctx.device, [extent.width, extent.height])
+        });
+        shape.iris = matches!(pack, Some(packs::Active::Iris(_)));
+        shape.native = matches!(pack, Some(packs::Active::Native(_)));
         let eye = self.camera_render_position();
         let draws = self.distant_draws(*distant_terrain);
         let mut distant_targets = None;
         // Distant terrain draws after the chunks' solid and cutout passes:
         // bounded by their depth, into its own image, then laid into the
         // frame. Nothing to traverse means nothing to draw or request.
-        if !shape.pack
+        if !shape.iris
             && let Some(distant) = self.distant.as_mut().filter(|_| draws)
         {
             distant.buffers.update_roots(eye);
@@ -3007,11 +2783,11 @@ impl Renderer {
             self.camera.anchor(),
             eye,
             entity_cull_distance(*render_distance),
-            shape.pack,
+            shape.iris,
         );
         // Packs don't draw item entities: the last vanilla frame's outlines
         // stay.
-        let item_outlines = if shape.pack {
+        let item_outlines = if shape.iris {
             self.item_entity_pipeline.has_outlines()
         } else {
             self.item_entity_pipeline.outlines(item_entities)

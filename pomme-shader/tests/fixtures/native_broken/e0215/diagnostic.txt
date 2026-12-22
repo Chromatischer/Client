@@ -3,3 +3,4 @@ error[E0215]: attachments `output` and `half` of pass `draw` differ in size
    |
 14 | [[pass]]
    | ^^^^^^^^
+help: sizes that follow the frame match only if they are written the same, for the same mip

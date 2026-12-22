@@ -110,6 +110,7 @@ fn operations(load: LoadOp, store: StoreOp) -> String {
         LoadOp::Keep => "keep".to_owned(),
         LoadOp::Discard => "discard".to_owned(),
         LoadOp::Clear(ClearValue::Color(c)) => format!("clear {c:?}"),
+        LoadOp::Clear(ClearValue::EngineFog) => "clear fog".to_owned(),
         LoadOp::Clear(ClearValue::Depth(d)) => format!("clear depth {d}"),
     };
     let store = match store {

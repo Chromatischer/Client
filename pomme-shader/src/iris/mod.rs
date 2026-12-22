@@ -79,6 +79,7 @@ pub struct ProgramText {
 }
 
 /// A compiled program: SPIR-V and the interface the renderer binds.
+#[derive(Debug)]
 pub struct CompiledProgram {
     pub path: String,
     pub vertex: Vec<u32>,
