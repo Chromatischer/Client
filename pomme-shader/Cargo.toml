@@ -1,12 +1,22 @@
 [package]
 name = "pomme-shader"
-description = "The frame graph and native shader packs: the graph's IR and the compiler that checks a frame's hazards and derives its barriers and attachment operations, and the front end that reads a native pack into that IR with coded diagnostics."
+description = "The frame graph and shader packs: the graph's IR and the compiler that checks a frame's hazards and derives its barriers and attachment operations, the front end that reads a native pack into that IR with coded diagnostics, and Iris packs read and lowered into it."
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-# WGSL in, SPIR-V out; the client's naga, so both share one build.
-naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
+# WGSL and GLSL in, SPIR-V out. naga 30's `glsl-in` doesn't build without
+# `wgsl-in`.
+naga = { version = "30.0.1", features = ["glsl-in", "wgsl-in", "spv-out"] }
 # The manifest, with the byte span of every value for diagnostics.
 toml_edit = "0.25"
+# Iris packs: their GLSL parsed and rewritten for Vulkan, their custom
+# uniforms' vector math and `random()`, and the zips they ship in.
+fastrand = "2"
+glam = { workspace = true }
+glsl-lang = { version = "0.8.1", features = ["lexer-full"] }
+regex = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }

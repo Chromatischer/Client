@@ -149,7 +149,7 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
-    use crate::shaderpack::properties::parse_ordered;
+    use crate::iris::properties::parse_ordered;
 
     #[test]
     fn lines_read_earlier_lines_and_builtins() {

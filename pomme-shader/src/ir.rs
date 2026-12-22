@@ -165,6 +165,12 @@ impl Format {
         }
     }
 
+    /// Whether some Vulkan devices can't filter it linearly: the 32-bit
+    /// float formats.
+    pub fn unfilterable(self) -> bool {
+        matches!(self, Self::R32Float | Self::Rg32Float | Self::Rgba32Float)
+    }
+
     /// Whether every Vulkan device can write it from a compute shader
     /// without the extended storage formats.
     pub fn storage(self) -> bool {
@@ -335,7 +341,9 @@ pub enum PassKind {
         shader: ShaderId,
         dispatch: Dispatch,
     },
-    /// A filtered blit of one color mip into another, scaled to fit.
+    /// A filtered blit of one color mip into another, scaled to fit. A copy
+    /// into a mip of the same format and size is exact, which depth and the
+    /// unfilterable formats need.
     Copy { from: Access, to: Access },
     /// The engine's geometry of each class in `draws`, in order, through
     /// the class's stages, into the color targets over the depth target.

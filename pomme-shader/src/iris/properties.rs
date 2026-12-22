@@ -49,6 +49,7 @@ pub fn preprocess(text: &str, macros: &BTreeMap<String, String>) -> String {
     let mut macros = macros.clone();
     let mut branches: Vec<Branch> = Vec::new();
     let mut out = String::with_capacity(text.len());
+    let mut budget = MAX_FILE_GROWTH;
     for line in text.lines() {
         let active = branches.last().is_none_or(|b| b.active);
         if let Some(directive) = line.trim_start().strip_prefix('#') {
@@ -113,28 +114,40 @@ pub fn preprocess(text: &str, macros: &BTreeMap<String, String>) -> String {
             }
         }
         if active {
-            out.push_str(&expand(line, &macros));
+            let expanded = expand(line, &macros, budget.min(MAX_LINE_GROWTH));
+            budget -= expanded.len().saturating_sub(line.len()).min(budget);
+            out.push_str(&expanded);
             out.push('\n');
         }
     }
     out
 }
 
+/// The most a line grows by expanding macros; a macro past it stays as its
+/// name, so macros of many copies of each other can't grow exponentially.
+const MAX_LINE_GROWTH: usize = 64 << 10;
+/// The most macros grow a whole file, across its lines.
+const MAX_FILE_GROWTH: usize = 16 << 20;
+
 /// `text` with each macro name replaced by its value, until none are left.
 /// A macro with no value stays as its name, so a condition still reads it
 /// as defined.
-fn expand(text: &str, macros: &BTreeMap<String, String>) -> String {
+/// Expansion grows `text` by at most `budget` bytes.
+fn expand(text: &str, macros: &BTreeMap<String, String>, mut budget: usize) -> String {
     static IDENT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b[A-Za-z_]\w*\b").expect("static regex"));
     let mut text = text.to_owned();
     // Deep enough for macros defined in terms of others, and stops cycles.
     for _ in 0..8 {
         let expanded = IDENT.replace_all(&text, |caps: &regex::Captures| {
-            macros
-                .get(&caps[0])
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .unwrap_or_else(|| caps[0].to_owned())
+            let name = &caps[0];
+            match macros.get(name).filter(|value| !value.is_empty()) {
+                Some(value) if value.len().saturating_sub(name.len()) <= budget => {
+                    budget -= value.len().saturating_sub(name.len());
+                    value.clone()
+                }
+                _ => name.to_owned(),
+            }
         });
         if expanded == text {
             break;
@@ -153,7 +166,7 @@ pub fn condition(text: &str, macros: &BTreeMap<String, String>) -> bool {
         let name = caps.get(1).or(caps.get(2)).map_or("", |m| m.as_str());
         if macros.contains_key(name) { "1" } else { "0" }
     });
-    let text = expand(&text, macros);
+    let text = expand(&text, macros, MAX_LINE_GROWTH);
     let Ok(expr) = Expr::parse(&text, &mut 0) else {
         tracing::warn!("Shader pack: can't read the condition `{text}`");
         return false;
@@ -265,5 +278,23 @@ e = 1
             dimension_folder(&BTreeMap::new(), "minecraft:the_end"),
             "world1"
         );
+    }
+
+    #[test]
+    fn macro_expansion_is_bounded() {
+        let mut macros = BTreeMap::new();
+        macros.insert("A".to_owned(), "B ".repeat(100));
+        macros.insert("B".to_owned(), "C ".repeat(100));
+        macros.insert("C".to_owned(), "D ".repeat(100));
+        let out = preprocess(&"A ".repeat(100), &macros);
+        assert!(out.len() <= 200 + (64 << 10) + 1);
+    }
+
+    #[test]
+    fn macro_growth_is_bounded_per_file() {
+        let mut macros = BTreeMap::new();
+        macros.insert("A".to_owned(), "x".repeat(60 << 10));
+        let out = preprocess(&"A\n".repeat(1000), &macros);
+        assert!(out.len() <= (16 << 20) + 2000);
     }
 }

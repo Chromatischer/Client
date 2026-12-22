@@ -189,13 +189,31 @@ pub fn plan(
                 };
                 (step, EngineMode::Commands)
             }
-            PassKind::Copy { from, to } => (
-                Step::Copy {
-                    from: *from,
-                    to: *to,
-                },
-                EngineMode::Commands,
-            ),
+            PassKind::Copy { from, to } => {
+                // The executor blits color, filtering linearly. The exact
+                // copies the graph also allows, of depth and of 32-bit float
+                // textures, which Iris packs make, aren't recorded yet.
+                let format =
+                    |a: &Access| pomme_shader::graph::texture(graph.resource(a.resource)).format;
+                if let Some(a) = [from, to]
+                    .into_iter()
+                    .find(|a| format(a).is_depth())
+                    .or(format(from).unfilterable().then_some(from))
+                {
+                    return Err(format!(
+                        "copy `{name}` copies `{}` ({}), which the executor can't copy exactly yet",
+                        graph.resource(a.resource).name,
+                        format(a).name()
+                    ));
+                }
+                (
+                    Step::Copy {
+                        from: *from,
+                        to: *to,
+                    },
+                    EngineMode::Commands,
+                )
+            }
             PassKind::Geometry { .. } => (Step::Geometry, EngineMode::Render),
         };
         if mode == EngineMode::Render && cp.color.is_empty() && cp.depth.is_none() {
@@ -739,6 +757,42 @@ mod tests {
         let compiled = compile(&graph).expect("the graph compiles");
         let error = plan(&graph, &compiled, &modes).expect_err("only 2D textures plan");
         assert!(error.contains("cascades"));
+    }
+
+    /// The graph allows exact depth copies, which the executor would blit
+    /// as color, so the planner refuses them.
+    #[test]
+    fn a_depth_copy_is_refused() {
+        let depth = |name: &str| Resource {
+            name: name.into(),
+            kind: ResourceKind::Texture(TextureDesc::screen(Format::Depth32Float)),
+            lifetime: Lifetime::Transient,
+        };
+        let graph = FrameGraph {
+            resources: vec![depth("depthtex0"), depth("depthtex1")],
+            passes: vec![
+                Pass {
+                    depth: Some(DepthTarget {
+                        target: Access::base(ResourceId(0)),
+                        test: false,
+                        write: true,
+                        load: CLEAR_DEPTH,
+                    }),
+                    ..Pass::engine("opaque")
+                },
+                Pass {
+                    kind: PassKind::Copy {
+                        from: Access::base(ResourceId(0)),
+                        to: Access::base(ResourceId(1)),
+                    },
+                    ..Pass::engine("copy depthtex1")
+                },
+            ],
+            ..FrameGraph::default()
+        };
+        let compiled = compile(&graph).expect("an exact depth copy compiles");
+        let error = plan(&graph, &compiled, &modes).expect_err("the executor blits");
+        assert!(error.contains("depthtex0"), "{error}");
     }
 
     #[test]

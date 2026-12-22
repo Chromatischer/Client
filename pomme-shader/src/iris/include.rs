@@ -5,6 +5,12 @@ use super::source::PackSource;
 
 /// Deeper than any pack nests, shallow enough to stop a cycle.
 const MAX_DEPTH: usize = 32;
+/// The largest a program grows with its includes, 16 MiB: a file included twice
+/// by each of a chain of files doubles with each.
+const MAX_EXPANDED: usize = 16 << 20;
+/// The most `#include`s a program expands, so a chain of files each
+/// including the next twice stops even when it adds no text.
+const MAX_INCLUDES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IncludeError {
@@ -12,6 +18,8 @@ pub enum IncludeError {
     Missing { from: String, path: String },
     #[error("{0}: includes nest too deep")]
     TooDeep(String),
+    #[error("{0}: includes grow the program past 16 MiB or 4096 includes")]
+    TooLarge(String),
 }
 
 /// `path`'s source with every `#include` replaced by the file's contents.
@@ -20,8 +28,9 @@ pub fn expand(source: &PackSource, path: &str) -> Result<String, IncludeError> {
         from: "(program)".into(),
         path: path.into(),
     })?;
-    let mut out = String::with_capacity(text.len() * 4);
-    expand_into(source, path, &text, 0, &mut out)?;
+    let mut out = String::with_capacity(text.len().saturating_mul(4).min(MAX_EXPANDED));
+    let mut includes = 0;
+    expand_into(source, path, &text, 0, &mut includes, &mut out)?;
     Ok(out)
 }
 
@@ -30,6 +39,7 @@ fn expand_into(
     path: &str,
     text: &str,
     depth: usize,
+    includes: &mut usize,
     out: &mut String,
 ) -> Result<(), IncludeError> {
     if depth > MAX_DEPTH {
@@ -37,10 +47,17 @@ fn expand_into(
     }
     for line in text.lines() {
         let Some(target) = include_target(line) else {
+            if out.len() + line.len() + 1 > MAX_EXPANDED {
+                return Err(IncludeError::TooLarge(path.into()));
+            }
             out.push_str(line);
             out.push('\n');
             continue;
         };
+        *includes += 1;
+        if *includes > MAX_INCLUDES {
+            return Err(IncludeError::TooLarge(path.into()));
+        }
         let resolved = resolve(path, target);
         let included = source
             .read(&resolved)
@@ -48,7 +65,7 @@ fn expand_into(
                 from: path.into(),
                 path: resolved.clone(),
             })?;
-        expand_into(source, &resolved, &included, depth + 1, out)?;
+        expand_into(source, &resolved, &included, depth + 1, includes, out)?;
     }
     Ok(())
 }
@@ -119,11 +136,51 @@ mod tests {
     }
 
     #[test]
+    fn doubling_includes_stop() {
+        // Each file includes the next twice: 2^30 copies of the last.
+        let mut files: Vec<(String, String)> = (0..30)
+            .map(|i| {
+                let next = format!("#include \"/f{}.glsl\"\n", i + 1);
+                (format!("f{i}.glsl"), next.repeat(2))
+            })
+            .collect();
+        files.push(("f30.glsl".into(), "float x;\n".repeat(64)));
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        assert!(matches!(
+            expand(&pack(&files), "f0.glsl"),
+            Err(IncludeError::TooLarge(_))
+        ));
+    }
+
+    #[test]
     fn cycles_stop() {
         let pack = pack(&[("a.glsl", "#include \"/a.glsl\"\n")]);
         assert!(matches!(
             expand(&pack, "a.glsl"),
             Err(IncludeError::TooDeep(_))
+        ));
+    }
+
+    #[test]
+    fn doubling_includes_of_nothing_stop() {
+        // As above with an empty leaf: no text, but 2^30 includes.
+        let mut files: Vec<(String, String)> = (0..30)
+            .map(|i| {
+                let next = format!("#include \"/f{}.glsl\"\n", i + 1);
+                (format!("f{i}.glsl"), next.repeat(2))
+            })
+            .collect();
+        files.push(("f30.glsl".into(), String::new()));
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        assert!(matches!(
+            expand(&pack(&files), "f0.glsl"),
+            Err(IncludeError::TooLarge(_))
         ));
     }
 }

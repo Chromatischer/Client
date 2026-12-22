@@ -4127,7 +4127,6 @@ dependencies = [
  "freetype-rs",
  "gilrs",
  "glam",
- "glsl-lang",
  "hickory-resolver",
  "image",
  "indexmap",
@@ -4136,7 +4135,6 @@ dependencies = [
  "libmimalloc-sys",
  "md-5",
  "mimalloc",
- "naga",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
@@ -4274,8 +4272,15 @@ dependencies = [
 name = "pomme-shader"
 version = "0.1.0"
 dependencies = [
+ "fastrand",
+ "glam",
+ "glsl-lang",
  "naga",
+ "regex",
+ "thiserror 2.0.21",
  "toml_edit",
+ "tracing",
+ "zip",
 ]
 
 [[package]]

@@ -17,7 +17,7 @@ use glsl_lang::transpiler::glsl::{
 use glsl_lang::visitor::{HostMut, Visit, VisitorMut};
 
 use super::compile::ShaderStage;
-use crate::shaderpack::alpha_test::AlphaTest;
+use crate::iris::alpha_test::AlphaTest;
 
 /// The pack's uniforms block, set 0 binding 0; the prelude's frame data is
 /// binding 1.
@@ -369,7 +369,7 @@ pub fn translate(
         fs.push_str(&format!(
             "layout(location = {index}) out vec4 pomme_FragData{index};\n"
         ));
-        outputs = outputs.max(index + 1);
+        outputs = outputs.max(index.saturating_add(1));
     }
     for (position, (o, location)) in fragment_globals.outputs.iter().enumerate() {
         let location = location.unwrap_or(position as u32);
@@ -377,7 +377,7 @@ pub fn translate(
             "layout(location = {location}) out {} {}{};\n",
             o.ty, o.name, o.array
         ));
-        outputs = outputs.max(location + 1);
+        outputs = outputs.max(location.saturating_add(1));
     }
     fs.push_str(&show(&fragment));
     // Iris tests only `gl_FragData[0]`, not a declared output.
@@ -1189,7 +1189,7 @@ impl VisitorMut for Rewriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shaderpack::glsl::compile;
+    use crate::iris::glsl::compile;
 
     const VS_PRELUDE: Prelude = Prelude {
         decls: "vec4 pomme_Vertex; vec4 pomme_Color; vec4 pomme_MultiTexCoord0; vec3 pomme_Normal;\n\

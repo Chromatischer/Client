@@ -104,6 +104,13 @@ pub struct Context<'a> {
     pub missing: Vec<String>,
 }
 
+/// The most tokens an expression has, which bounds the depth of its
+/// left-leaning operator chains.
+const MAX_TOKENS: usize = 4096;
+/// The deepest an expression nests through parentheses, calls and unary
+/// operators.
+const MAX_DEPTH: usize = 64;
+
 impl Expr {
     /// Parses `text`, numbering its `smooth` calls from `smooth_slots`.
     pub fn parse(text: &str, smooth_slots: &mut usize) -> Result<Self, ExprError> {
@@ -111,6 +118,7 @@ impl Expr {
         let mut parser = Parser {
             tokens,
             at: 0,
+            depth: 0,
             smooth_slots,
         };
         let expr = parser.or()?;
@@ -331,6 +339,9 @@ fn lex(text: &str) -> Result<Vec<Token>, ExprError> {
     let mut tokens = Vec::new();
     let mut rest = text.trim();
     while !rest.is_empty() {
+        if tokens.len() >= MAX_TOKENS {
+            return Err(ExprError(format!("more than {MAX_TOKENS} tokens")));
+        }
         let c = rest.chars().next().expect("not empty");
         let len = if c.is_ascii_digit()
             || (c == '.' && rest[1..].starts_with(|d: char| d.is_ascii_digit()))
@@ -369,6 +380,8 @@ fn bad_number(text: &str) -> ExprError {
 struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
+    /// How deep [`Parser::unary`] is nested.
+    depth: usize,
     smooth_slots: &'a mut usize,
 }
 
@@ -445,7 +458,19 @@ impl Parser<'_> {
         )
     }
 
+    /// Every nesting goes through here: parentheses and calls reach it again
+    /// through [`Parser::primary`].
     fn unary(&mut self) -> Result<Expr, ExprError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(ExprError(format!("nests deeper than {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        let expr = self.unary_operand();
+        self.depth -= 1;
+        expr
+    }
+
+    fn unary_operand(&mut self) -> Result<Expr, ExprError> {
         if self.eat("-") {
             Ok(Expr::Neg(Box::new(self.unary()?)))
         } else if self.eat("!") {
@@ -660,5 +685,24 @@ mod tests {
             &vars,
         );
         assert_eq!(value, Value::Float(0.0));
+    }
+
+    #[test]
+    fn deep_and_long_expressions_are_refused() {
+        let mut slots = 0;
+        let deep = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert!(Expr::parse(&deep, &mut slots).is_err());
+        assert!(Expr::parse(&"-".repeat(100_000), &mut slots).is_err());
+        assert!(Expr::parse(&vec!["1"; 5000].join("+"), &mut slots).is_err());
+        let fine = format!("{}1{}", "(".repeat(20), ")".repeat(20));
+        assert!(Expr::parse(&fine, &mut slots).is_ok());
+    }
+
+    #[test]
+    fn lexing_stops_at_the_token_cap() {
+        // A million tokens would be refused only after all were made.
+        let long = "1+".repeat(500_000) + "1";
+        let error = Expr::parse(&long, &mut 0).unwrap_err();
+        assert!(error.0.contains("tokens"));
     }
 }
